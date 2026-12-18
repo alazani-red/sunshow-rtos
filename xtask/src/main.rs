@@ -587,6 +587,20 @@ fn cmd_verify() -> Result<(), String> {
         return Err("NUCLEO-U5A5ZJ-Q (STM32U5A5) ボード構成の統合テストが失敗しました".into());
     }
 
+    // 非 Cortex-M / MPU なし / Syscall なし / FPU なし（AVR・RISC-V 等向けの最小コア構成）の回帰テスト
+    for pkg in ["sunshow-arch", "sunshow-kernel", "sunshow-subsys"] {
+        let status = Command::new("cargo")
+            .args(["test", "-p", pkg, "--no-default-features"])
+            .current_dir(&root)
+            .status()
+            .map_err(|e| format!("`{pkg}` の --no-default-features テスト起動に失敗: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "`{pkg}` の --no-default-features（アーキテクチャ中立構成）テストが失敗しました"
+            ));
+        }
+    }
+
     println!("=== [4/5] 最小フットプリント (ROM/RAM) バジェット監視 ===");
     cmd_size(true)?;
 
@@ -704,7 +718,40 @@ fn cmd_check_embedded() -> Result<(), String> {
     println!("=== クロスターゲット検証: 外部スターターテンプレート (thumbv8m.main-none-eabihf) ===");
     verify_template_impl(true)?;
 
-    println!("=== 全 Cortex-M ターゲット (M0+ / M4 / M33) の #![no_std] ビルド検証完了 ===");
+    // RISC-V (CAS 命令非搭載 riscv32imc) ターゲットが導入済みであれば、非 Cortex-M コアクレート群も追加検証する
+    let riscv_target = "riscv32imc-unknown-none-elf";
+    if is_rust_target_installed(&root, riscv_target) {
+        println!("=== クロスターゲット検証 (非 Cortex-M / CAS 非搭載): {riscv_target} ===");
+        let arch_agnostic_packages = [
+            "sunshow-arch",
+            "sunshow-hal",
+            "sunshow-kernel",
+            "sunshow-subsys",
+            "sunshow-drivers",
+        ];
+        let mut cmd = Command::new("cargo");
+        cmd.args([
+            "check",
+            "--release",
+            "--no-default-features",
+            "--target",
+            riscv_target,
+        ]);
+        for pkg in &arch_agnostic_packages {
+            cmd.arg("-p").arg(pkg);
+        }
+        let status = cmd
+            .current_dir(&root)
+            .status()
+            .map_err(|e| format!("`{riscv_target}` の cargo check 実行に失敗: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "ターゲット `{riscv_target}` 向けのアーキテクチャ中立ビルド確認に失敗しました"
+            ));
+        }
+    }
+
+    println!("=== 全組み込みターゲットの #![no_std] ビルド検証完了 ===");
     Ok(())
 }
 

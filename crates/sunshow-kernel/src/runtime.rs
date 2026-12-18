@@ -1,15 +1,17 @@
-//! `sunshow_kernel::runtime`: ハードウェア割り込み（`SysTick` / `PendSV` / `SVCall` / Fault）と
+//! `sunshow_kernel::runtime`: ハードウェア割り込み（`SysTick` / `PendSV` / `SVCall` / Fault、または他アーキテクチャのタイマ・トラップ）と
 //! 統合された真のプリエンプティブ実行ランタイム（`KernelRuntime` / `KernelCell`）および
 //! `async/await` Waker と OS スレッド起床を直結する [`TaskWakeBinding`]。
 //!
 //! - 完全 `no-alloc`（ヒープ 0 バイト）・`panic!` 不使用
-//! - 特権タスクのゼロコスト実行と、非特権 MPU 隔離タスクの `SVC` システムコール／ハードウェアフォルト封じ込めを単一ランタイムで統治
-//! - ホスト PC 単体テスト（[`sunshow_arch::HostArch`]）と Cortex-M 実機（[`sunshow_arch::CortexMArch`]）の両方で同一ロジックを検証可能
+//! - 特権タスクのゼロコスト実行と、選択的な非特権 MPU 隔離タスクの `SVC` システムコール／ハードウェアフォルト封じ込めを単一ランタイムで統治
+//! - ホスト PC 単体テスト（[`sunshow_arch::HostArch`]）と組み込み実機（`CortexMArch` 等）の両方で同一ロジックを検証可能
 
+#[cfg(feature = "syscall")]
 use crate::ipc::{
     DEFAULT_MAX_IPC_ENDPOINTS, IpcHandle, IpcSubOp, KernelIpcEndpoint, SyscallTimerReq, TimerSubOp,
     TypedIpcChannel, TypedIpcSignal, noop_syscall_waker, unpack_ipc_arg0,
 };
+#[cfg(feature = "syscall")]
 use crate::sync::{AsyncChannel, AsyncSignal};
 use crate::timer::{DEFAULT_MAX_TIMERS, DelayFuture, TimeoutFuture, TimerTable, with_timeout};
 use crate::{
@@ -20,19 +22,28 @@ use core::cell::UnsafeCell;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::Ordering;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+#[cfg(feature = "mpu")]
 use sunshow_arch::armv8m_mpu::{Armv8mIsolationRegion, TaskMpuSlots};
+#[cfg(feature = "cortex-m")]
 use sunshow_arch::cortex_m::{
-    CORTEX_M_EXCEPTION_FRAME_BYTES, FaultStatusSnapshot, NextTaskContext, SvcallFrame,
+    CORTEX_M_EXCEPTION_FRAME_BYTES, FaultStatusSnapshot, NextTaskContext,
     capture_and_clear_fault_registers, cfsr_bits, clear_psp, fault_cfsr_has_stacking_error,
-    issue_svcall_frame, issue_svcall_result, read_exception_pc_lr_at, read_svcall_frame_at,
-    read_svcall_psp, write_svcall_return_at,
+    read_exception_pc_lr_at,
+};
+#[cfg(feature = "syscall")]
+use sunshow_arch::cortex_m::{
+    SvcallFrame, issue_svcall_frame, issue_svcall_result, read_svcall_frame_at, read_svcall_psp,
+    write_svcall_return_at,
+};
+#[cfg(feature = "cortex-m")]
+use sunshow_arch::{
+    CortexMArch, CortexMStackInit, init_cortex_m_stack, init_cortex_m_stack_with_cushion,
 };
 use sunshow_arch::{
-    Arch, ArchError, CortexMArch, CortexMStackInit, PrivilegeLevel, TicklessClock,
-    atomic_swap_bool, default_task_exit_trap, init_cortex_m_stack,
-    init_cortex_m_stack_with_cushion, scan_painted_stack_peak_used,
+    Arch, ArchError, PortableAtomicBool, PortableAtomicU8, PrivilegeLevel, TaskStackInit,
+    TicklessClock, default_task_exit_trap, scan_painted_stack_peak_used_bytes,
 };
 
 /// タスクエントリ関数の標準シグネチャ（発散関数 `fn() -> !`）。
@@ -42,6 +53,7 @@ pub type TaskEntryFn = fn() -> !;
 pub type FatalFaultHook = fn(CrashRecord) -> !;
 
 /// 非特権／特権タスクから `svc #0` で呼び出す標準カーネルシステムコール番号。
+#[cfg(feature = "syscall")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum SyscallNumber {
@@ -63,6 +75,7 @@ pub enum SyscallNumber {
     IpcOp = 8,
 }
 
+#[cfg(feature = "syscall")]
 impl SyscallNumber {
     #[inline]
     pub const fn from_raw(raw: u32) -> Option<Self> {
@@ -81,6 +94,7 @@ impl SyscallNumber {
 }
 
 /// `SVCall` の `R0` レジスタ経由で返却するエラーコード変換。
+#[cfg(feature = "syscall")]
 #[inline]
 pub const fn encode_syscall_result(res: Result<(), KernelError>) -> u32 {
     match res {
@@ -102,6 +116,7 @@ pub const fn encode_syscall_result(res: Result<(), KernelError>) -> u32 {
 }
 
 /// `SVCall` の `R0` 戻り値から [`Result<(), KernelError>`] を復元する。
+#[cfg(feature = "syscall")]
 #[inline]
 pub const fn decode_syscall_result(code: u32) -> Result<(), KernelError> {
     match code {
@@ -123,18 +138,21 @@ pub const fn decode_syscall_result(code: u32) -> Result<(), KernelError> {
 }
 
 /// `svc #0` システムコールを発行して現在のタスクを `ticks` の間スリープさせる（非特権タスクから呼出可）。
+#[cfg(feature = "syscall")]
 #[inline]
 pub fn syscall_sleep_ticks(ticks: u32) -> Result<(), KernelError> {
     decode_syscall_result(issue_svcall_result(SyscallNumber::SleepTicks as u32, ticks))
 }
 
 /// `svc #0` システムコールを発行して現在のタスクから自発的に CPU を譲る（非特権タスクから呼出可）。
+#[cfg(feature = "syscall")]
 #[inline]
 pub fn syscall_yield_now() -> Result<(), KernelError> {
     decode_syscall_result(issue_svcall_result(SyscallNumber::YieldNow as u32, 0))
 }
 
 /// `svc #0` システムコールを発行して現在のタスクを `Blocked` 状態へ遷移させる（非特権タスクから呼出可）。
+#[cfg(feature = "syscall")]
 #[inline]
 pub fn syscall_block_current() -> Result<(), KernelError> {
     decode_syscall_result(issue_svcall_result(SyscallNumber::BlockCurrent as u32, 0))
@@ -144,6 +162,7 @@ pub fn syscall_block_current() -> Result<(), KernelError> {
 ///
 /// 非特権タスクが自身の MPU 書き込み許可領域外のアドレス（特権カーネル変数等）を渡した場合、
 /// カーネルのポインタ境界検査により [`KernelError::MemoryAccessDenied`] で安全に拒否される。
+#[cfg(feature = "syscall")]
 #[inline]
 pub fn syscall_read_ticks_to_ptr(out_ticks: *mut u64) -> Result<(), KernelError> {
     decode_syscall_result(issue_svcall_frame(SvcallFrame {
@@ -155,6 +174,7 @@ pub fn syscall_read_ticks_to_ptr(out_ticks: *mut u64) -> Result<(), KernelError>
 }
 
 /// `svc #0` システムコール経由で現在の 64-bit システムティック数を安全に取得する（非特権タスクから呼出可）。
+#[cfg(feature = "syscall")]
 #[inline]
 pub fn syscall_now_ticks() -> Result<u64, KernelError> {
     let mut ticks: u64 = 0;
@@ -163,6 +183,7 @@ pub fn syscall_now_ticks() -> Result<u64, KernelError> {
 }
 
 /// `svc #0` 4 引数システムコール経由で MPU 境界検査付きのメモリコピーを要求する。
+#[cfg(feature = "syscall")]
 #[inline]
 pub fn syscall_copy_checked(
     dst: *mut u8,
@@ -184,12 +205,30 @@ pub fn idle_task_entry<A: Arch>() -> ! {
     }
 }
 
+/// 任意の CPU アーキテクチャ [`Arch`] 向けにバイト配列から初期タスクスタックフレームとカナリアペイントを構築する。
+#[inline]
+pub fn prepare_arch_task_stack<A: Arch>(
+    stack_bytes: &mut [u8],
+    entry: TaskEntryFn,
+    guard_cushion_bytes: usize,
+) -> Result<TaskStackInit, ArchError> {
+    A::init_task_stack(
+        stack_bytes,
+        entry as *const () as usize,
+        0,
+        default_task_exit_trap as *const () as usize,
+        guard_cushion_bytes,
+    )
+}
+
 /// Cortex-M 実機向けの標準最低優先度 Idle タスク関数（`WFI` 省電力ループ）。
+#[cfg(feature = "cortex-m")]
 pub fn cortex_m_idle_task() -> ! {
     idle_task_entry::<CortexMArch>()
 }
 
 /// タスクエントリ関数 `entry` 用の Cortex-M 初期スタックフレームを構築する。
+#[cfg(feature = "cortex-m")]
 #[inline]
 pub fn prepare_task_stack(
     stack_words: &mut [u32],
@@ -204,6 +243,7 @@ pub fn prepare_task_stack(
 }
 
 /// ARMv8-M `PSPLIM` 下限クッション付きの Cortex-M 初期タスクスタックフレームを構築する。
+#[cfg(feature = "cortex-m")]
 #[inline]
 pub fn prepare_task_stack_with_cushion(
     stack_words: &mut [u32],
@@ -225,6 +265,7 @@ pub fn prepare_task_stack_with_cushion(
 ///
 /// # Safety
 /// `saved_psp` は `init_cortex_m_stack` または `pendsv_trampoline` が退避した有効な 16-word スタック領域を指していること。
+#[cfg(feature = "cortex-m")]
 #[inline]
 pub unsafe fn inspect_saved_task_pc(saved_psp: usize) -> u32 {
     // SAFETY: 呼び出し元が標準整数退避フレームの妥当性を保証する。
@@ -238,6 +279,7 @@ pub unsafe fn inspect_saved_task_pc(saved_psp: usize) -> u32 {
 ///
 /// # Safety
 /// `saved_psp` は `fpu_active` に対応する有効な退避スタックフレームを指していること。
+#[cfg(feature = "cortex-m")]
 #[inline]
 pub unsafe fn inspect_saved_task_pc_ext(saved_psp: usize, fpu_active: bool) -> u32 {
     if saved_psp != 0 && (saved_psp & 0x3) == 0 {
@@ -250,6 +292,7 @@ pub unsafe fn inspect_saved_task_pc_ext(saved_psp: usize, fpu_active: bool) -> u
 }
 
 /// Cortex-M の `CFSR` / `MMFAR` / `BFAR` スナップショットから正確な [`FaultKind`]・違反アドレス・発生 `PC` を分類する。
+#[cfg(feature = "cortex-m")]
 pub const fn classify_fault_snapshot(
     default_kind: FaultKind,
     snap: &FaultStatusSnapshot,
@@ -285,20 +328,33 @@ pub struct DispatchedTask {
     pub stack_ptr: usize,
     pub privilege: PrivilegeLevel,
     pub stack_limit: usize,
+    #[cfg(feature = "fpu")]
     pub fpu_active: bool,
+    #[cfg(feature = "mpu")]
     pub mpu_slots: Option<TaskMpuSlots>,
 }
 
+#[cfg(feature = "cortex-m")]
 impl DispatchedTask {
     /// Cortex-M `PendSV` トランポリンへ返却する [`NextTaskContext`] に変換する。
     #[inline]
     pub const fn to_cortex_m_context(self) -> NextTaskContext {
+        #[cfg(feature = "fpu")]
+        let next_fpu_active = self.fpu_active;
+        #[cfg(not(feature = "fpu"))]
+        let next_fpu_active = false;
+
+        #[cfg(feature = "mpu")]
+        let next_mpu_slots = self.mpu_slots;
+        #[cfg(not(feature = "mpu"))]
+        let next_mpu_slots = None;
+
         NextTaskContext {
             next_psp: self.stack_ptr,
             next_control: self.privilege.cortex_m_control_bits(),
             next_psplim: self.stack_limit,
-            next_fpu_active: self.fpu_active,
-            next_mpu_slots: self.mpu_slots,
+            next_fpu_active,
+            next_mpu_slots,
         }
     }
 }
@@ -385,8 +441,11 @@ pub struct KernelRuntime<const MAX_TASKS: usize, const MAX_TIMERS: usize = DEFAU
     contained_fault_count: u32,
     tickless_suppressed_ticks: u64,
     tickless_sleep_entries: u32,
+    #[cfg(feature = "mpu")]
     common_mpu_slots: TaskMpuSlots,
+    #[cfg(feature = "mpu")]
     mpu_partition_active: bool,
+    #[cfg(feature = "syscall")]
     ipc_endpoints: [Option<&'static dyn KernelIpcEndpoint>; DEFAULT_MAX_IPC_ENDPOINTS],
 }
 
@@ -409,8 +468,11 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
             contained_fault_count: 0,
             tickless_suppressed_ticks: 0,
             tickless_sleep_entries: 0,
+            #[cfg(feature = "mpu")]
             common_mpu_slots: TaskMpuSlots::empty(),
+            #[cfg(feature = "mpu")]
             mpu_partition_active: false,
+            #[cfg(feature = "syscall")]
             ipc_endpoints: [None; DEFAULT_MAX_IPC_ENDPOINTS],
         }
     }
@@ -461,29 +523,28 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
     }
 
     /// パーティション型動的 MPU モードを有効化し、全非特権タスク共通の静的リージョンスロット（Region `0..=3`）を登録する。
+    #[cfg(feature = "mpu")]
     pub fn configure_mpu_partition(&mut self, common_slots: TaskMpuSlots) {
         self.common_mpu_slots = common_slots;
         self.mpu_partition_active = true;
     }
 
     /// 単一プロファイル MPU 利用時などに、非特権タスクの `SVC` ポインタ境界検査基準となる共通スロットを登録する。
+    #[cfg(feature = "mpu")]
     pub fn set_shared_mpu_whitelist(&mut self, slots: TaskMpuSlots) {
         self.common_mpu_slots = slots;
     }
 
-    /// 初期構築済みスタック（`initial_psp` および `stack_limit`）を持つタスクを登録する。
+    /// 初期構築済みスタック（[`TaskStackInit`] または `CortexMStackInit`）を持つタスクを登録する。
     pub fn spawn_task(
         &mut self,
         priority: Priority,
         privilege: PrivilegeLevel,
-        stack: CortexMStackInit,
+        stack: impl Into<TaskStackInit>,
     ) -> Result<TaskId, KernelError> {
-        let id = self.scheduler.spawn_task_with_limit(
-            priority,
-            privilege,
-            stack.initial_psp,
-            stack.stack_limit,
-        )?;
+        let id = self
+            .scheduler
+            .spawn_task_with_stack(priority, privilege, stack.into())?;
         let _ = self.scheduler.mark_task_stack_painted(id, true);
         Ok(id)
     }
@@ -494,37 +555,38 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
     /// 登録時に以下を静的/構成時検証し、不整合があれば起動前に [`KernelError::InvalidMpuConfig`] で拒否する：
     /// 1. 32B アライメント・W^X（書き込み可能かつ実行可能の禁止）・タスク内リージョン重複なし
     /// 2. 共通 MPU リージョン（`common_mpu_slots`）とのアドレス重複なし（PMSAv8 Overlap Fault 防止）
-    /// 3. タスク自身の初期スタック領域（`stack_limit .. initial_psp + 64`）が RW 許可リージョン内に完全に収まっていること
+    /// 3. タスク自身の初期スタック領域（`stack_limit .. stack_top`）が RW 許可リージョン内に完全に収まっていること
+    #[cfg(feature = "mpu")]
     pub fn spawn_isolated_task(
         &mut self,
         priority: Priority,
-        stack: CortexMStackInit,
+        stack: impl Into<TaskStackInit>,
         task_regions: &[Armv8mIsolationRegion],
     ) -> Result<TaskId, KernelError> {
+        let stack = stack.into();
         let slots = TaskMpuSlots::from_regions(task_regions)
             .map_err(|_| KernelError::InvalidMpuConfig)?;
         if self.mpu_partition_active && slots.overlaps_with(&self.common_mpu_slots) {
             return Err(KernelError::InvalidMpuConfig);
         }
-        // 初期 16-word フレーム (64B) および stack_limit までのスタック領域が RW 許可されていることを事前検証
-        let Some(frame_top) = stack.initial_psp.checked_add(64) else {
+        // 初期フレームおよび stack_limit までのスタック領域が RW 許可されていることを事前検証
+        if stack.stack_top < stack.initial_sp {
             return Err(KernelError::InvalidMpuConfig);
-        };
-        let check_base = if stack.stack_limit != 0 && stack.stack_limit <= stack.initial_psp {
+        }
+        let check_base = if stack.stack_limit != 0 && stack.stack_limit <= stack.initial_sp {
             stack.stack_limit
         } else {
-            stack.initial_psp
+            stack.initial_sp
         };
-        let check_len = frame_top - check_base;
+        let check_len = stack.stack_top - check_base;
         if !slots.allows_access(check_base, check_len, true, false) {
             return Err(KernelError::InvalidMpuConfig);
         }
 
-        let id = self.scheduler.spawn_task_full(
+        let id = self.scheduler.spawn_task_with_stack_and_mpu(
             priority,
             PrivilegeLevel::Unprivileged,
-            stack.initial_psp,
-            stack.stack_limit,
+            stack,
             Some(slots),
         )?;
         let _ = self.scheduler.mark_task_stack_painted(id, true);
@@ -535,11 +597,12 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
     ///
     /// # Safety
     /// 対象タスク `id` が現在 CPU 上で実行中でなく、有効な退避スタックポインタを保持していること。
+    #[cfg(feature = "cortex-m")]
     #[inline]
     pub unsafe fn saved_task_pc(&self, id: TaskId) -> u32 {
         if let Some(tcb) = self.scheduler.task(id) {
             // SAFETY: 呼び出し元がサスペンド状態の退避スタック妥当性を保証し、fpu_active で正確にオフセットを選択する。
-            unsafe { inspect_saved_task_pc_ext(tcb.stack_ptr, tcb.fpu_active) }
+            unsafe { inspect_saved_task_pc_ext(tcb.stack_ptr, tcb.is_fpu_active()) }
         } else {
             0
         }
@@ -568,29 +631,39 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
         match tcb.privilege {
             PrivilegeLevel::Privileged => Ok(()),
             PrivilegeLevel::Unprivileged => {
-                if let Some(ref slots) = tcb.mpu_slots {
-                    if slots.allows_access(addr, len, writable, false) {
-                        return Ok(());
-                    }
-                    if !writable && self.common_mpu_slots.allows_access(addr, len, false, false) {
-                        return Ok(());
-                    }
-                    Err(KernelError::MemoryAccessDenied)
-                } else if self.mpu_partition_active {
-                    // パーティション MPU 有効時に専用スロット未割当の非特権タスクは共通 RO 領域の読み取りのみ許可
-                    if !writable && self.common_mpu_slots.allows_access(addr, len, false, false) {
-                        Ok(())
-                    } else {
+                #[cfg(feature = "mpu")]
+                {
+                    if let Some(ref slots) = tcb.mpu_slots {
+                        if slots.allows_access(addr, len, writable, false) {
+                            return Ok(());
+                        }
+                        if !writable && self.common_mpu_slots.allows_access(addr, len, false, false)
+                        {
+                            return Ok(());
+                        }
                         Err(KernelError::MemoryAccessDenied)
-                    }
-                } else if !self.common_mpu_slots.is_empty() {
-                    // 単一静的 MPU ホワイトリスト登録時
-                    if self.common_mpu_slots.allows_access(addr, len, writable, false) {
-                        Ok(())
+                    } else if self.mpu_partition_active {
+                        // パーティション MPU 有効時に専用スロット未割当の非特権タスクは共通 RO 領域の読み取りのみ許可
+                        if !writable && self.common_mpu_slots.allows_access(addr, len, false, false)
+                        {
+                            Ok(())
+                        } else {
+                            Err(KernelError::MemoryAccessDenied)
+                        }
+                    } else if !self.common_mpu_slots.is_empty() {
+                        // 単一静的 MPU ホワイトリスト登録時
+                        if self.common_mpu_slots.allows_access(addr, len, writable, false) {
+                            Ok(())
+                        } else {
+                            Err(KernelError::MemoryAccessDenied)
+                        }
                     } else {
-                        Err(KernelError::MemoryAccessDenied)
+                        Ok(())
                     }
-                } else {
+                }
+                #[cfg(not(feature = "mpu"))]
+                {
+                    let _ = writable;
                     Ok(())
                 }
             }
@@ -598,6 +671,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
     }
 
     /// 非特権タスクの `SVCall` ハードウェア例外フレーム（`psp .. psp + 32`）自体が正当なスタック／MPU RW 領域内にあるか検証する。
+    #[cfg(feature = "cortex-m")]
     pub fn validate_caller_psp_frame(&self, psp: usize) -> Result<(), KernelError> {
         if (psp & 0x3) != 0 {
             return Err(KernelError::MemoryAccessDenied);
@@ -620,18 +694,21 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
     }
 
     /// フォルトハンドラ等から現在実行中タスクの `PSP` 例外フレーム（`[PSP .. PSP + 32)`）を安全に読み取れるか判定する。
+    #[cfg(feature = "cortex-m")]
     #[inline]
     pub fn is_valid_exception_psp_frame(&self, psp: usize) -> bool {
         self.validate_caller_psp_frame(psp).is_ok()
     }
 
     /// 全タスク待機時のフォールバックとなる最低優先度（`Priority(255)`・特権）Idle タスクを登録する。
-    pub fn spawn_idle_task(&mut self, stack: CortexMStackInit) -> Result<TaskId, KernelError> {
-        let id = self.scheduler.spawn_task_with_limit(
+    pub fn spawn_idle_task(
+        &mut self,
+        stack: impl Into<TaskStackInit>,
+    ) -> Result<TaskId, KernelError> {
+        let id = self.scheduler.spawn_task_with_stack(
             Priority(u8::MAX),
             PrivilegeLevel::Privileged,
-            stack.initial_psp,
-            stack.stack_limit,
+            stack.into(),
         )?;
         let _ = self.scheduler.mark_task_stack_painted(id, true);
         self.idle_task = Some(id);
@@ -674,6 +751,12 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
             (None, Some(b)) => Some(b),
             (None, None) => None,
         }
+    }
+
+    /// アーキテクチャ中立のコンテキストスイッチハンドラ（AVR / RISC-V / Cortex-M 共通）。
+    #[inline]
+    pub fn on_context_switch(&mut self, saved_sp: usize) -> PendSvOutcome {
+        self.on_pendsv_ext(saved_sp, false)
     }
 
     /// `PendSV` コンテキストスイッチハンドラ（整数フレーム互換ラッパー）。
@@ -730,6 +813,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
             return PendSvOutcome::NoRunnableTask;
         }
 
+        #[cfg(feature = "mpu")]
         let mpu_slots = match tcb.privilege {
             PrivilegeLevel::Privileged => None,
             PrivilegeLevel::Unprivileged => {
@@ -749,12 +833,15 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
             stack_ptr: tcb.stack_ptr,
             privilege: tcb.privilege,
             stack_limit: tcb.stack_limit,
+            #[cfg(feature = "fpu")]
             fpu_active: tcb.fpu_active,
+            #[cfg(feature = "mpu")]
             mpu_slots,
         })
     }
 
     /// `SVCall` 例外経由で要求されたシステムコール（2引数互換）を現在実行中タスクに対して処理する。
+    #[cfg(feature = "syscall")]
     pub fn handle_svcall(
         &mut self,
         syscall_id: u32,
@@ -770,6 +857,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
 
     /// 静的 [`KernelIpcEndpoint`]（[`AsyncChannel`] / [`AsyncSignal`]）を登録し、非特権タスクへ配布可能な [`IpcHandle`] を返す。
     /// 同一オブジェクトが既に登録済みの場合は既存ハンドルを冪等に返す。
+    #[cfg(feature = "syscall")]
     pub fn register_ipc_endpoint(
         &mut self,
         endpoint: &'static dyn KernelIpcEndpoint,
@@ -793,6 +881,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
     }
 
     /// `SVCall` 例外経由で要求された 4 引数システムコールをポインタ境界検査付きで処理する。
+    #[cfg(feature = "syscall")]
     pub fn handle_svcall_frame(
         &mut self,
         frame: SvcallFrame,
@@ -806,6 +895,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
 
     /// カーネル側で信頼済みタスク起床 [`Waker`] ファクトリを注入して 4 引数 `SVCall` を処理し、
     /// クリティカルセクション外で実行すべき相手側起床 `Waker` を分離返却する。
+    #[cfg(feature = "syscall")]
     pub fn handle_svcall_frame_with_waker(
         &mut self,
         frame: SvcallFrame,
@@ -873,13 +963,13 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
                     if let Err(e) = self.validate_task_buffer(
                         caller,
                         flag_addr,
-                        core::mem::size_of::<AtomicBool>(),
+                        core::mem::size_of::<PortableAtomicBool>(),
                         false,
                     ) {
                         return (Err(e), None);
                     }
-                    // SAFETY: 呼び出し元タスクの読み取り許可領域内の `AtomicBool`（1 バイト整列）であることを確認済み。
-                    let flag = unsafe { &*(flag_addr as *const AtomicBool) };
+                    // SAFETY: 呼び出し元タスクの読み取り許可領域内の 1 バイト整列 `PortableAtomicBool`（`AtomicBool` と透過互換）であることを確認済み。
+                    let flag = unsafe { &*(flag_addr as *const PortableAtomicBool) };
                     flag.load(Ordering::Acquire)
                 } else {
                     false
@@ -1182,13 +1272,11 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
     pub fn restart_task(
         &mut self,
         id: TaskId,
-        fresh_stack: CortexMStackInit,
+        fresh_stack: impl Into<TaskStackInit>,
     ) -> Result<PreemptDecision, KernelError> {
-        let dec = self.scheduler.restart_faulted_task_with_limit(
-            id,
-            fresh_stack.initial_psp,
-            fresh_stack.stack_limit,
-        )?;
+        let dec = self
+            .scheduler
+            .restart_faulted_task_with_stack(id, fresh_stack.into())?;
         let _ = self.scheduler.mark_task_stack_painted(id, true);
         Ok(dec)
     }
@@ -1205,10 +1293,32 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
     }
 
     /// 全登録タスクのスタック・ハイウォーターマーク、ディスパッチ回数、優先度状態、および
-    /// システム全体の CPU 稼働率／Tickless 省電力サマリを一括収集する（ヒープ 0 バイト）。
+    /// システム全体の CPU 稼働率／Tickless 省電力サマリを一括収集する（ヒープ 0 バイト・1B 整列互換）。
     pub fn collect_diagnostics(
         &self,
         out_tasks: &mut [Option<TaskDiagSnapshot>; MAX_TASKS],
+    ) -> (KernelDiagSummary, usize) {
+        self.collect_diagnostics_inner(out_tasks, |limit, top| {
+            // SAFETY: 呼び出し元のペイント済み有効タスクスタック範囲をバイト単位で走査する。
+            unsafe { scan_painted_stack_peak_used_bytes(limit, top) }
+        })
+    }
+
+    /// 指定した CPU アーキテクチャ [`Arch`] の高速カナリア走査を用いて診断サマリを一括収集する。
+    pub fn collect_diagnostics_with<A: Arch>(
+        &self,
+        out_tasks: &mut [Option<TaskDiagSnapshot>; MAX_TASKS],
+    ) -> (KernelDiagSummary, usize) {
+        self.collect_diagnostics_inner(out_tasks, |limit, top| {
+            // SAFETY: `prepare_task_stack*` / `prepare_arch_task_stack` でペイント済みの有効スタック範囲を走査する。
+            unsafe { A::scan_stack_peak_used(limit, top) }
+        })
+    }
+
+    fn collect_diagnostics_inner(
+        &self,
+        out_tasks: &mut [Option<TaskDiagSnapshot>; MAX_TASKS],
+        scan_stack: impl Fn(usize, usize) -> usize,
     ) -> (KernelDiagSummary, usize) {
         *out_tasks = [None; MAX_TASKS];
         let mut count = 0usize;
@@ -1246,8 +1356,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
                 current_used
             };
             let canary_peak = if tcb.stack_painted && capacity > 0 {
-                // SAFETY: `prepare_task_stack*` によりペイントされた有効なタスクスタック範囲 `[stack_limit .. stack_top)` を走査する。
-                (unsafe { scan_painted_stack_peak_used(tcb.stack_limit, tcb.stack_top) }) as u32
+                scan_stack(tcb.stack_limit, tcb.stack_top) as u32
             } else {
                 0
             };
@@ -1257,15 +1366,19 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
                 psp_peak
             };
 
+            #[cfg(feature = "mpu")]
+            let has_mpu_isolation = tcb.mpu_slots.is_some()
+                || (tcb.privilege == PrivilegeLevel::Unprivileged && self.mpu_partition_active);
+            #[cfg(not(feature = "mpu"))]
+            let has_mpu_isolation = false;
+
             if let Some(dst) = out_tasks.get_mut(count) {
                 *dst = Some(TaskDiagSnapshot {
                     id: tcb.id,
                     base_priority: tcb.base_priority,
                     effective_priority: tcb.priority,
                     privilege: tcb.privilege,
-                    has_mpu_isolation: tcb.mpu_slots.is_some()
-                        || (tcb.privilege == PrivilegeLevel::Unprivileged
-                            && self.mpu_partition_active),
+                    has_mpu_isolation,
                     is_idle,
                     state: tcb.state,
                     dispatch_count: tcb.dispatch_count,
@@ -1304,8 +1417,9 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
 
 /// 静的配置して割り込みハンドラおよび各タスクから安全に操作できる統合プリエンプティブ・カーネルハンドル。
 ///
-/// 64 バイト境界整列により、下位 6 ビットへ [`TaskId`]（`0..64`）をタグ付けしたヒープ 0 バイトのカーネル内 [`Waker`] を生成する。
-#[repr(align(64))]
+/// `syscall` feature 有効時は 64 バイト境界整列により、下位 6 ビットへ [`TaskId`]（`0..64`）をタグ付けした
+/// ヒープ 0 バイトのカーネル内 [`Waker`] を生成する。`syscall` 無効時は不要なアライメントパディングを省く。
+#[cfg_attr(feature = "syscall", repr(align(64)))]
 pub struct KernelCell<
     A: Arch,
     const MAX_TASKS: usize,
@@ -1463,7 +1577,7 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize>
         self.advance_ticks(1);
     }
 
-    /// ハードウェア [`TicklessClock`]（Cortex-M [`sunshow_arch::cortex_m::SysTickTickless`] や `LPTIM` 等）と連動し、
+    /// ハードウェア [`TicklessClock`]（Cortex-M `SysTickTickless` や `LPTIM` / `RTC` 等）と連動し、
     /// 割り込み取りこぼしゼロで動的インターバル抑制スリープ（Tickless Idle）を 1 サイクル実行する。
     ///
     /// 実際に抑制スリープ中に経過して進められたシステムティック数を返す。
@@ -1545,7 +1659,22 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize>
         &self,
         out_tasks: &mut [Option<TaskDiagSnapshot>; MAX_TASKS],
     ) -> (KernelDiagSummary, usize) {
-        self.with(|rt| rt.collect_diagnostics(out_tasks))
+        self.with(|rt| rt.collect_diagnostics_with::<A>(out_tasks))
+    }
+
+    /// アーキテクチャ中立のコンテキストスイッチエントリ（AVR / RISC-V / Cortex-M 共通）。
+    /// 特権タスクがスタック下限を突破していた場合は `on_fatal` フェイルセーフフックへ移行する。
+    #[inline]
+    pub fn on_context_switch(
+        &self,
+        saved_sp: usize,
+        on_fatal: FatalFaultHook,
+    ) -> Option<DispatchedTask> {
+        match self.with(|rt| rt.on_context_switch(saved_sp)) {
+            PendSvOutcome::Dispatched(dispatched) => Some(dispatched),
+            PendSvOutcome::FatalStackOverflow(record) => on_fatal(record),
+            PendSvOutcome::NoRunnableTask => None,
+        }
     }
 
     /// Idle タスクのエントリループから呼び出し、[`TicklessClock`] 連動の省電力 Tickless Idle を永続実行する。
@@ -1556,11 +1685,13 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize>
     }
 
     /// パーティション型動的 MPU モードを有効化し、共通静的スロット（Region `0..=3`）を登録する。
+    #[cfg(feature = "mpu")]
     pub fn configure_mpu_partition(&self, common_slots: TaskMpuSlots) {
         self.with(|rt| rt.configure_mpu_partition(common_slots));
     }
 
     /// 単一プロファイル利用時の非特権 `SVC` ポインタ境界検査ホワイトリストを登録する。
+    #[cfg(feature = "mpu")]
     pub fn set_shared_mpu_whitelist(&self, slots: TaskMpuSlots) {
         self.with(|rt| rt.set_shared_mpu_whitelist(slots));
     }
@@ -1570,31 +1701,36 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize>
         &self,
         priority: Priority,
         privilege: PrivilegeLevel,
-        stack: CortexMStackInit,
+        stack: impl Into<TaskStackInit>,
     ) -> Result<TaskId, KernelError> {
         self.with(|rt| rt.spawn_task(priority, privilege, stack))
     }
 
     /// タスク固有の動的 PMSAv8 MPU リージョン群を持つ非特権隔離タスクを検証・登録する。
+    #[cfg(feature = "mpu")]
     pub fn spawn_isolated_task(
         &self,
         priority: Priority,
-        stack: CortexMStackInit,
+        stack: impl Into<TaskStackInit>,
         task_regions: &[Armv8mIsolationRegion],
     ) -> Result<TaskId, KernelError> {
         self.with(|rt| rt.spawn_isolated_task(priority, stack, task_regions))
     }
 
     /// 標準の最低優先度 Idle タスクを登録する。
-    pub fn spawn_idle_task(&self, stack: CortexMStackInit) -> Result<TaskId, KernelError> {
+    pub fn spawn_idle_task(
+        &self,
+        stack: impl Into<TaskStackInit>,
+    ) -> Result<TaskId, KernelError> {
         self.with(|rt| rt.spawn_idle_task(stack))
     }
 
     /// 現在実行中のタスクを `duration_ticks` だけスリープさせ、即座に他タスクへコンテキストスイッチする。
     ///
-    /// 特権タスクからは直接スケジューラ操作＋PendSV 起票を行い、
-    /// 非特権タスクからは自動的に `svc #0` システムコールを発行する。
+    /// 特権タスクからは直接スケジューラ操作＋コンテキストスイッチ起票を行い、
+    /// `syscall` feature 有効時の非特権タスクからは自動的に `svc #0` システムコールを発行する。
     pub fn sleep_current(&self, duration_ticks: u64) {
+        #[cfg(feature = "syscall")]
         if A::is_unprivileged_thread() {
             let clamped = if duration_ticks > (u32::MAX as u64) {
                 u32::MAX
@@ -1619,15 +1755,17 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize>
 
     /// 現在実行中のタスクから自発的に CPU を譲る（特権・非特権両対応）。
     pub fn yield_current(&self) {
+        #[cfg(feature = "syscall")]
         if A::is_unprivileged_thread() {
             let _ = syscall_yield_now();
-        } else {
-            A::pend_context_switch();
+            return;
         }
+        A::pend_context_switch();
     }
 
     /// 現在実行中のタスクを `Blocked` 状態へ遷移させてサスペンドする（特権・非特権両対応）。
     pub fn block_current(&self) {
+        #[cfg(feature = "syscall")]
         if A::is_unprivileged_thread() {
             let _ = syscall_block_current();
             return;
@@ -1654,7 +1792,11 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize>
     }
 
     /// `Faulted` 停止中の隔離タスクを新しい初期スタックで再起動する。
-    pub fn restart_task(&self, id: TaskId, fresh_stack: CortexMStackInit) -> Result<(), KernelError> {
+    pub fn restart_task(
+        &self,
+        id: TaskId,
+        fresh_stack: impl Into<TaskStackInit>,
+    ) -> Result<(), KernelError> {
         let decision = self.with(|rt| rt.restart_task(id, fresh_stack))?;
         if decision == PreemptDecision::ContextSwitchNeeded {
             A::pend_context_switch();
@@ -1703,6 +1845,7 @@ impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
     }
 
     /// 静的 [`AsyncChannel`] をシステムコール IPC エンドポイントとして登録し、非特権タスクへ配布可能な [`TypedIpcChannel`] を返す。
+    #[cfg(feature = "syscall")]
     pub fn register_ipc_channel<T: Copy + Send + 'static, const N: usize, const MW: usize>(
         &self,
         channel: &'static AsyncChannel<A, T, N, MW>,
@@ -1712,6 +1855,7 @@ impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
     }
 
     /// 静的 [`AsyncSignal`] をシステムコール IPC エンドポイントとして登録し、非特権タスクへ配布可能な [`TypedIpcSignal`] を返す。
+    #[cfg(feature = "syscall")]
     pub fn register_ipc_signal<T: Copy + Send + 'static, const MW: usize>(
         &self,
         signal: &'static AsyncSignal<A, T, MW>,
@@ -1721,6 +1865,7 @@ impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
     }
 
     /// 指定タスクにカーネル IPC／非同期タイマ起床通知を配送し、必要に応じて即座にプリエンプトを要求する（ISR 呼出可）。
+    #[cfg(feature = "syscall")]
     pub fn notify_task_ipc(&self, id: TaskId) {
         let decision = self.with(|rt| rt.scheduler_mut().mark_ipc_notified(id));
         if decision == Ok(PreemptDecision::ContextSwitchNeeded) {
@@ -1729,6 +1874,7 @@ impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
     }
 
     /// カーネル内部の信頼済み VTable とタグ付きポインタから、指定タスク専用のゼロアロケーション起床 [`Waker`] を生成する。
+    #[cfg(feature = "syscall")]
     pub fn task_ipc_waker(&'static self, task_id: TaskId) -> Waker {
         const TAG_MASK: usize = 0x3F;
 
@@ -1779,6 +1925,7 @@ impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
     }
 
     /// 4 引数 `SVCall` フレームを評価し、クリティカルセクション外での相手タスク `Waker` 起床およびプリエンプト起票まで一括実行する。
+    #[cfg(feature = "syscall")]
     pub fn dispatch_svcall_frame(
         &'static self,
         frame: SvcallFrame,
@@ -1796,7 +1943,7 @@ impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
     }
 
     /// 64-bit ホスト単体テスト用：本 `KernelCell` を `svc #0` システムコール発行先として接続する。
-    #[cfg(not(target_arch = "arm"))]
+    #[cfg(all(feature = "syscall", not(target_arch = "arm")))]
     pub fn install_host_svcall_bridge(&'static self) {
         fn bridge_fn<A: Arch + 'static, const N: usize, const MT: usize>(
             frame: SvcallFrame,
@@ -1814,6 +1961,7 @@ impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
     }
 }
 
+#[cfg(feature = "cortex-m")]
 impl<const MAX_TASKS: usize, const MAX_TIMERS: usize>
     KernelCell<CortexMArch, MAX_TASKS, MAX_TIMERS>
 {
@@ -1861,46 +2009,50 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize>
     }
 
     /// Cortex-M `SVCall` 例外ハンドラエントリ（`PSP` フレーム自身の境界検査を実行後、4 引数システムコールを処理し `R0` へ返却）。
+    /// `syscall` feature 無効時は no-op となる。
     ///
     /// # Safety
     /// Cortex-M `SVCall` Handler モード内から呼び出すこと。
     #[inline]
     pub unsafe fn on_cortex_m_svcall(&'static self) {
-        // SAFETY: SVCall Handler モード内で現在の PSP 値を読み取る。
-        let Some(psp) = (unsafe { read_svcall_psp() }) else {
-            return;
-        };
+        #[cfg(feature = "syscall")]
+        {
+            // SAFETY: SVCall Handler モード内で現在の PSP 値を読み取る。
+            let Some(psp) = (unsafe { read_svcall_psp() }) else {
+                return;
+            };
 
-        let outcome = self.with(|rt| {
-            // 非特権タスクが不正な PSP を設定してカーネルに戻り値書き戻しをさせようとした場合は即座にフォルト封じ込めする
-            if rt.validate_caller_psp_frame(psp).is_err() {
-                let _ = rt.handle_active_fault(FaultKind::MpuAccessViolation, psp as u32, 0);
-                return Err(());
-            }
-            // SAFETY: PSP .. PSP + 32 が呼び出し元タスクの有効な RW 領域内であることを確認済み。
-            let frame = unsafe { read_svcall_frame_at(psp) };
-            Ok(rt.handle_svcall_frame_with_waker(frame, |id| self.task_ipc_waker(id)))
-        });
+            let outcome = self.with(|rt| {
+                // 非特権タスクが不正な PSP を設定してカーネルに戻り値書き戻しをさせようとした場合は即座にフォルト封じ込めする
+                if rt.validate_caller_psp_frame(psp).is_err() {
+                    let _ = rt.handle_active_fault(FaultKind::MpuAccessViolation, psp as u32, 0);
+                    return Err(());
+                }
+                // SAFETY: PSP .. PSP + 32 が呼び出し元タスクの有効な RW 領域内であることを確認済み。
+                let frame = unsafe { read_svcall_frame_at(psp) };
+                Ok(rt.handle_svcall_frame_with_waker(frame, |id| self.task_ipc_waker(id)))
+            });
 
-        match outcome {
-            Err(()) => {
-                // SAFETY: 不正 PSP を破棄し次タスクへコンテキストスイッチする。
-                unsafe {
-                    clear_psp();
-                }
-                CortexMArch::pend_context_switch();
-            }
-            Ok((res, to_wake)) => {
-                if let Some(w) = to_wake {
-                    w.wake();
-                }
-                let ret_code = encode_syscall_result(res.map(|_| ()));
-                // SAFETY: コンテキストスイッチ起票前かつ検証済みの PSP[0] (R0) へ戻り値を書き戻す。
-                unsafe {
-                    write_svcall_return_at(psp, ret_code);
-                }
-                if matches!(res, Ok(PreemptDecision::ContextSwitchNeeded)) {
+            match outcome {
+                Err(()) => {
+                    // SAFETY: 不正 PSP を破棄し次タスクへコンテキストスイッチする。
+                    unsafe {
+                        clear_psp();
+                    }
                     CortexMArch::pend_context_switch();
+                }
+                Ok((res, to_wake)) => {
+                    if let Some(w) = to_wake {
+                        w.wake();
+                    }
+                    let ret_code = encode_syscall_result(res.map(|_| ()));
+                    // SAFETY: コンテキストスイッチ起票前かつ検証済みの PSP[0] (R0) へ戻り値を書き戻す。
+                    unsafe {
+                        write_svcall_return_at(psp, ret_code);
+                    }
+                    if matches!(res, Ok(PreemptDecision::ContextSwitchNeeded)) {
+                        CortexMArch::pend_context_switch();
+                    }
                 }
             }
         }
@@ -1993,8 +2145,8 @@ pub struct TaskWakeBinding<
     const MAX_TIMERS: usize = DEFAULT_MAX_TIMERS,
 > {
     kernel: &'static KernelCell<A, MAX_TASKS, MAX_TIMERS>,
-    bound_task: AtomicU8,
-    woken: AtomicBool,
+    bound_task: PortableAtomicU8,
+    woken: PortableAtomicBool,
 }
 
 impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
@@ -2005,8 +2157,8 @@ impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
     pub const fn new(kernel: &'static KernelCell<A, MAX_TASKS, MAX_TIMERS>) -> Self {
         Self {
             kernel,
-            bound_task: AtomicU8::new(Self::UNBOUND),
-            woken: AtomicBool::new(true),
+            bound_task: PortableAtomicU8::new(Self::UNBOUND),
+            woken: PortableAtomicBool::new(true),
         }
     }
 
@@ -2028,7 +2180,7 @@ impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
     /// 起床フラグを検査してクリアする。
     #[inline]
     pub fn take_woken(&self) -> bool {
-        atomic_swap_bool(&self.woken, false)
+        self.woken.swap(false, Ordering::AcqRel)
     }
 
     /// 起床通知が届いている場合のみ `Future` を 1 ステップ `poll` する。
@@ -2063,6 +2215,7 @@ impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
         if timeout_ticks == Some(0) {
             return;
         }
+        #[cfg(feature = "syscall")]
         if A::is_unprivileged_thread() {
             let clamped = timeout_ticks.map(|t| {
                 if t > (u32::MAX as u64) {
@@ -2071,7 +2224,7 @@ impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
                     t as u32
                 }
             });
-            let _ = crate::ipc::syscall_wait_until_flag(&self.woken, clamped);
+            let _ = crate::ipc::syscall_wait_until_portable_flag(&self.woken, clamped);
             return;
         }
 
@@ -2146,6 +2299,7 @@ impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
 /// 段階的フォルト封じ込め・外部割り込みを [`KernelCell`] へ一括結線する標準カーネル起動マクロ。
 ///
 /// 外部リポジトリ（Out-of-Tree アプリ）からも追加クレート `use` なしで利用できるよう完全衛生パスで展開される。
+#[cfg(feature = "cortex-m")]
 #[macro_export]
 macro_rules! define_preemptive_kernel_boot {
     (

@@ -224,6 +224,7 @@ impl<A: Arch, T: Copy, const MAX_WAITERS: usize> AsyncSignal<A, T, MAX_WAITERS> 
     }
 
     /// 非ブロッキングで値をセットし、起床対象となった最高優先度ウェイタの [`Waker`] があれば返す。
+    #[cfg(feature = "syscall")]
     pub(crate) fn signal_collect_waker(&self, val: T) -> Option<Waker> {
         A::with_critical(|| {
             // SAFETY: クリティカルセクション内で排他アクセスする。
@@ -234,6 +235,7 @@ impl<A: Arch, T: Copy, const MAX_WAITERS: usize> AsyncSignal<A, T, MAX_WAITERS> 
     }
 
     /// 値の非ブロッキング取得を試み、空かつ `wait` が指定されていれば同クリティカルセクション内でアトミックにウェイタ登録する。
+    #[cfg(feature = "syscall")]
     pub(crate) fn try_take_or_register(
         &self,
         wait: Option<(&mut Option<u32>, Priority, &Waker)>,
@@ -258,6 +260,7 @@ impl<A: Arch, T: Copy, const MAX_WAITERS: usize> AsyncSignal<A, T, MAX_WAITERS> 
     }
 
     /// 登録済みウェイタトークンをキャンセルし、必要なら次ウェイタへのバトンパス [`Waker`] を返す。
+    #[cfg(feature = "syscall")]
     pub(crate) fn cancel_wait_token(&self, token: u32) -> Option<Waker> {
         A::with_critical(|| {
             // SAFETY: クリティカルセクション内でキャンセルとバトンパス判定を行う。
@@ -431,6 +434,7 @@ impl<A: Arch, T: Copy, const N: usize, const MAX_WAITERS: usize>
     }
 
     /// 非ブロッキング送信を試み、満杯かつ `wait` が指定されていれば同クリティカルセクション内で送信ウェイタ登録する。
+    #[cfg(feature = "syscall")]
     pub(crate) fn try_send_or_register(
         &self,
         item: T,
@@ -464,6 +468,7 @@ impl<A: Arch, T: Copy, const N: usize, const MAX_WAITERS: usize>
     }
 
     /// 非ブロッキング受信を試み、空かつ `wait` が指定されていれば同クリティカルセクション内で受信ウェイタ登録する。
+    #[cfg(feature = "syscall")]
     pub(crate) fn try_recv_or_register(
         &self,
         wait: Option<(&mut Option<u32>, Priority, &Waker)>,
@@ -493,6 +498,7 @@ impl<A: Arch, T: Copy, const N: usize, const MAX_WAITERS: usize>
     }
 
     /// 送信待機トークンをキャンセルし、必要ならバトンパス [`Waker`] を返す。
+    #[cfg(feature = "syscall")]
     pub(crate) fn cancel_send_wait_token(&self, token: u32) -> Option<Waker> {
         A::with_critical(|| {
             // SAFETY: クリティカルセクション内で送信ウェイタ除去とバトンパス判定を行う。
@@ -507,6 +513,7 @@ impl<A: Arch, T: Copy, const N: usize, const MAX_WAITERS: usize>
     }
 
     /// 受信待機トークンをキャンセルし、必要ならバトンパス [`Waker`] を返す。
+    #[cfg(feature = "syscall")]
     pub(crate) fn cancel_recv_wait_token(&self, token: u32) -> Option<Waker> {
         A::with_critical(|| {
             // SAFETY: クリティカルセクション内で受信ウェイタ除去とバトンパス判定を行う。

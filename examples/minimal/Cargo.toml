@@ -17,14 +17,19 @@ bench = false
 [features]
 default = ["board-nucleo-f401re", "shell"]
 board-nucleo-f401re = []
-board-nucleo-u5a5zj-q = ["sunshow-arch/mpu"]
+board-nucleo-u5a5zj-q = [
+    "sunshow-arch/mpu",
+    "sunshow-kernel/mpu",
+    "sunshow-kernel/syscall",
+    "sunshow-kernel/fpu",
+]
 shell = []
 bare-metal = []
 
 [dependencies]
 sunshow-arch = { path = "../../crates/sunshow-arch" }
 sunshow-hal = { path = "../../crates/sunshow-hal" }
-sunshow-kernel = { path = "../../crates/sunshow-kernel" }
+sunshow-kernel = { path = "../../crates/sunshow-kernel", default-features = false, features = ["cortex-m"] }
 sunshow-subsys = { path = "../../crates/sunshow-subsys" }
 
 [build-dependencies]

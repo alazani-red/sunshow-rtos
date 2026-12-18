@@ -1,21 +1,224 @@
 #![no_std]
 //! `sunshow-arch`: CPU アーキテクチャ依存操作の抽象化レイヤ。
 //!
-//! ARM Cortex-M（ARMv6-M / v7E-M / v8-M）およびホスト PC テスト環境を
-//! 共通の [`Arch`] トレイト境界で分離し、将来的な RISC-V 等の追加を容易にする。
+//! ARM Cortex-M（ARMv6-M / v7E-M / v8-M）、ホスト PC テスト環境、および将来の
+//! RISC-V / AVR 等の複数アーキテクチャを共通の [`Arch`] トレイト境界で分離する。
 
 #[cfg(any(test, feature = "std-test"))]
 extern crate std;
 
+#[cfg(feature = "cortex-m")]
 pub mod armv8m_mpu;
+#[cfg(feature = "cortex-m")]
 pub mod cortex_m;
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-#[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+#[cfg(not(target_has_atomic = "8"))]
+use core::cell::UnsafeCell;
+#[cfg(not(target_arch = "avr"))]
+use core::sync::atomic::{AtomicBool, AtomicU8};
+#[cfg(all(target_has_atomic = "ptr", not(any(test, feature = "std-test"))))]
 use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::Ordering;
 
-/// ARMv6-M（Cortex-M0+：CAS / `LDREX` 命令非搭載）と ARMv7-M / v8-M / ホストの両方で動作する
+/// 現在のコンパイルターゲットに応じた最小クリティカルセクション（割り込みマスク）内でクロージャを実行する。
+///
+/// - ARM Cortex-M（`target_arch = "arm"` かつ `cortex-m` feature 有効）：`CortexMArch::with_critical`
+/// - その他のターゲット／ホストテスト環境：[`HostArch::with_critical`]
+#[inline]
+pub fn with_target_critical<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(all(target_arch = "arm", feature = "cortex-m"))]
+    {
+        CortexMArch::with_critical(f)
+    }
+    #[cfg(not(all(target_arch = "arm", feature = "cortex-m")))]
+    {
+        HostArch::with_critical(f)
+    }
+}
+
+/// CAS 命令や 8-bit アトミック型をネイティブに持たないターゲット（ARMv6-M・RISC-V IMC・8-bit AVR 等）を含む
+/// 全アーキテクチャで動作するゼロ外部依存のポータブル 1 バイト原子フラグ。
+///
+/// - `target_has_atomic = "8"` のターゲット（ARMv7/v8-M・RISC-V IMAC・ホスト等）：`core::sync::atomic::AtomicBool` をロックフリーで使用。
+/// - 上記以外のシングルコア組み込みターゲット：`UnsafeCell<bool>` と [`with_target_critical`] により割り込み安全な操作を提供。
+#[repr(transparent)]
+pub struct PortableAtomicBool {
+    #[cfg(target_has_atomic = "8")]
+    inner: core::sync::atomic::AtomicBool,
+    #[cfg(not(target_has_atomic = "8"))]
+    inner: UnsafeCell<bool>,
+}
+
+// SAFETY: `target_has_atomic = "8"` 環境では `core::sync::atomic::AtomicBool` が `Sync` を保証する。
+// 非搭載ターゲットはシングルコア組み込み環境であり、`load`/`store` は単一バイトの volatile アクセス＋コンパイラフェンス、
+// `swap` は `with_target_critical` による割り込みマスク下で排他実行されるためデータ競合しない。
+#[cfg(not(target_has_atomic = "8"))]
+unsafe impl Sync for PortableAtomicBool {}
+
+impl PortableAtomicBool {
+    #[inline]
+    pub const fn new(v: bool) -> Self {
+        #[cfg(target_has_atomic = "8")]
+        {
+            Self {
+                inner: core::sync::atomic::AtomicBool::new(v),
+            }
+        }
+        #[cfg(not(target_has_atomic = "8"))]
+        {
+            Self {
+                inner: UnsafeCell::new(v),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn load(&self, order: Ordering) -> bool {
+        #[cfg(target_has_atomic = "8")]
+        {
+            self.inner.load(order)
+        }
+        #[cfg(not(target_has_atomic = "8"))]
+        {
+            // SAFETY: シングルコア環境で 1 バイトの volatile 読み取りは不可分であり、フェンスで再配置を防ぐ。
+            let val = unsafe { core::ptr::read_volatile(self.inner.get()) };
+            if !matches!(order, Ordering::Relaxed) {
+                core::sync::atomic::compiler_fence(Ordering::Acquire);
+            }
+            val
+        }
+    }
+
+    #[inline]
+    pub fn store(&self, val: bool, order: Ordering) {
+        #[cfg(target_has_atomic = "8")]
+        {
+            self.inner.store(val, order);
+        }
+        #[cfg(not(target_has_atomic = "8"))]
+        {
+            if !matches!(order, Ordering::Relaxed) {
+                core::sync::atomic::compiler_fence(Ordering::Release);
+            }
+            // SAFETY: シングルコア環境で 1 バイトの volatile 書き込みは不可分。
+            unsafe {
+                core::ptr::write_volatile(self.inner.get(), val);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn swap(&self, new_val: bool, order: Ordering) -> bool {
+        #[cfg(target_has_atomic = "8")]
+        {
+            self.inner.swap(new_val, order)
+        }
+        #[cfg(not(target_has_atomic = "8"))]
+        {
+            let _ = order;
+            with_target_critical(|| {
+                // SAFETY: 割り込みマスクによるクリティカルセクション内で排他的に Read-Modify-Write を実行する。
+                unsafe {
+                    let ptr = self.inner.get();
+                    let prev = core::ptr::read_volatile(ptr);
+                    core::ptr::write_volatile(ptr, new_val);
+                    prev
+                }
+            })
+        }
+    }
+}
+
+/// CAS 命令や 8-bit アトミック型をネイティブに持たないターゲットを含む全アーキテクチャ対応のポータブル `u8` 原子セル。
+#[repr(transparent)]
+pub struct PortableAtomicU8 {
+    #[cfg(target_has_atomic = "8")]
+    inner: core::sync::atomic::AtomicU8,
+    #[cfg(not(target_has_atomic = "8"))]
+    inner: UnsafeCell<u8>,
+}
+
+// SAFETY: `PortableAtomicBool` と同一の理由によりシングルコア割り込みマスク下でデータ競合しない。
+#[cfg(not(target_has_atomic = "8"))]
+unsafe impl Sync for PortableAtomicU8 {}
+
+impl PortableAtomicU8 {
+    #[inline]
+    pub const fn new(v: u8) -> Self {
+        #[cfg(target_has_atomic = "8")]
+        {
+            Self {
+                inner: core::sync::atomic::AtomicU8::new(v),
+            }
+        }
+        #[cfg(not(target_has_atomic = "8"))]
+        {
+            Self {
+                inner: UnsafeCell::new(v),
+            }
+        }
+    }
+
+    #[inline]
+    pub fn load(&self, order: Ordering) -> u8 {
+        #[cfg(target_has_atomic = "8")]
+        {
+            self.inner.load(order)
+        }
+        #[cfg(not(target_has_atomic = "8"))]
+        {
+            // SAFETY: シングルコア環境で 1 バイトの volatile 読み取りは不可分であり、フェンスで再配置を防ぐ。
+            let val = unsafe { core::ptr::read_volatile(self.inner.get()) };
+            if !matches!(order, Ordering::Relaxed) {
+                core::sync::atomic::compiler_fence(Ordering::Acquire);
+            }
+            val
+        }
+    }
+
+    #[inline]
+    pub fn store(&self, val: u8, order: Ordering) {
+        #[cfg(target_has_atomic = "8")]
+        {
+            self.inner.store(val, order);
+        }
+        #[cfg(not(target_has_atomic = "8"))]
+        {
+            if !matches!(order, Ordering::Relaxed) {
+                core::sync::atomic::compiler_fence(Ordering::Release);
+            }
+            // SAFETY: シングルコア環境で 1 バイトの volatile 書き込みは不可分。
+            unsafe {
+                core::ptr::write_volatile(self.inner.get(), val);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn swap(&self, new_val: u8, order: Ordering) -> u8 {
+        #[cfg(target_has_atomic = "8")]
+        {
+            self.inner.swap(new_val, order)
+        }
+        #[cfg(not(target_has_atomic = "8"))]
+        {
+            let _ = order;
+            with_target_critical(|| {
+                // SAFETY: 割り込みマスクによるクリティカルセクション内で排他的に Read-Modify-Write を実行する。
+                unsafe {
+                    let ptr = self.inner.get();
+                    let prev = core::ptr::read_volatile(ptr);
+                    core::ptr::write_volatile(ptr, new_val);
+                    prev
+                }
+            })
+        }
+    }
+}
+
+/// ARMv6-M（Cortex-M0+：CAS / `LDREX` 命令非搭載）・RISC-V IMC・ARMv7/v8-M・ホストで動作する
 /// `AtomicBool` のアトミックスワップヘルパ。
+#[cfg(not(target_arch = "avr"))]
 #[inline]
 pub fn atomic_swap_bool(cell: &AtomicBool, new_val: bool) -> bool {
     #[cfg(target_has_atomic = "8")]
@@ -24,7 +227,7 @@ pub fn atomic_swap_bool(cell: &AtomicBool, new_val: bool) -> bool {
     }
     #[cfg(not(target_has_atomic = "8"))]
     {
-        CortexMArch::with_critical(|| {
+        with_target_critical(|| {
             let prev = cell.load(Ordering::Acquire);
             cell.store(new_val, Ordering::Release);
             prev
@@ -32,7 +235,8 @@ pub fn atomic_swap_bool(cell: &AtomicBool, new_val: bool) -> bool {
     }
 }
 
-/// ARMv6-M（Cortex-M0+）と ARMv7-M / v8-M / ホストの両方で動作する `AtomicU8` のアトミックスワップヘルパ。
+/// ARMv6-M（Cortex-M0+）・RISC-V IMC・ARMv7/v8-M・ホストで動作する `AtomicU8` のアトミックスワップヘルパ。
+#[cfg(not(target_arch = "avr"))]
 #[inline]
 pub fn atomic_swap_u8(cell: &AtomicU8, new_val: u8) -> u8 {
     #[cfg(target_has_atomic = "8")]
@@ -41,7 +245,7 @@ pub fn atomic_swap_u8(cell: &AtomicU8, new_val: u8) -> u8 {
     }
     #[cfg(not(target_has_atomic = "8"))]
     {
-        CortexMArch::with_critical(|| {
+        with_target_critical(|| {
             let prev = cell.load(Ordering::Acquire);
             cell.store(new_val, Ordering::Release);
             prev
@@ -101,8 +305,50 @@ pub enum ArchError {
 /// タスク専用 MPU アリーナ内部で安全に受け止め、隣接カーネル RAM への越境書き込みを物理的に防ぐ。
 pub const MIN_ISOLATED_PSPLIM_CUSHION_BYTES: usize = 128;
 
-/// スタック・ハイウォーターマーク（最大スタック消費量）計測用に未使用スタック領域へ事前充填するカナリア値。
+/// スタック・ハイウォーターマーク（最大スタック消費量）計測用に未使用スタック領域へ事前充填するカナリア値（32-bit ワード版）。
 pub const STACK_PAINT_CANARY: u32 = 0xA5A5_A5A5;
+
+/// スタック・ハイウォーターマーク計測用のバイト単位カナリアパターン（1B 整列の 8-bit/16-bit アーキテクチャ互換）。
+pub const STACK_PAINT_CANARY_BYTE: u8 = 0xA5;
+
+/// Cortex-M 標準整数初期スタックフレームのバイトサイズ（16 words = 64 バイト）。
+pub const CORTEX_M_INITIAL_FRAME_BYTES: usize = 64;
+
+/// アーキテクチャ非依存の初期タスクスタック構成結果。
+///
+/// Cortex-M の `PSP` / `PSPLIM` だけでなく、RISC-V や 8-bit AVR 等の任意の初期フレーム長・スタック境界を統一表現する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskStackInit {
+    /// 初回コンテキストスイッチでロードするスタックポインタ（Cortex-M の `PSP`、AVR / RISC-V の `SP`）。
+    pub initial_sp: usize,
+    /// スタック下限ガードアドレス（ARMv8-M の `PSPLIM` またはソフトウェア水位監視の下端）。
+    pub stack_limit: usize,
+    /// タスクスタックの上端アドレス（スタック容量および使用量算出基準）。
+    pub stack_top: usize,
+}
+
+impl TaskStackInit {
+    #[inline]
+    pub const fn new(initial_sp: usize, stack_limit: usize, stack_top: usize) -> Self {
+        Self {
+            initial_sp,
+            stack_limit,
+            stack_top,
+        }
+    }
+
+    /// 初期フレームサイズ（`stack_top - initial_sp` バイト）を返す。
+    #[inline]
+    pub const fn initial_frame_bytes(&self) -> usize {
+        self.stack_top.saturating_sub(self.initial_sp)
+    }
+
+    /// 有効スタック総容量（`stack_top - stack_limit` バイト）を返す。
+    #[inline]
+    pub const fn capacity_bytes(&self) -> usize {
+        self.stack_top.saturating_sub(self.stack_limit)
+    }
+}
 
 /// Cortex-M タスクスタックの構成結果（初期 PSP と ARMv8-M 用 PSPLIM 下限アドレス）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,14 +359,33 @@ pub struct CortexMStackInit {
     pub stack_limit: usize,
 }
 
+impl CortexMStackInit {
+    /// アーキテクチャ中立の [`TaskStackInit`] へ変換する。
+    #[inline]
+    pub const fn into_task_stack(self) -> TaskStackInit {
+        TaskStackInit {
+            initial_sp: self.initial_psp,
+            stack_limit: self.stack_limit,
+            stack_top: self.initial_psp.saturating_add(CORTEX_M_INITIAL_FRAME_BYTES),
+        }
+    }
+}
+
+impl From<CortexMStackInit> for TaskStackInit {
+    #[inline]
+    fn from(value: CortexMStackInit) -> Self {
+        value.into_task_stack()
+    }
+}
+
 /// デフォルトのタスク終了トラップ関数（タスク関数が万一リターンした場合に安全に待機させる）。
 pub fn default_task_exit_trap() -> ! {
     loop {
-        #[cfg(target_arch = "arm")]
+        #[cfg(all(target_arch = "arm", feature = "cortex-m"))]
         {
             CortexMArch::wait_for_interrupt();
         }
-        #[cfg(not(target_arch = "arm"))]
+        #[cfg(not(all(target_arch = "arm", feature = "cortex-m")))]
         {
             core::hint::spin_loop();
         }
@@ -132,6 +397,7 @@ pub fn default_task_exit_trap() -> ! {
 /// スタックレイアウト（上位アドレスから下位アドレスへ成長）：
 /// - ハードウェア自動復帰フレーム (8 words): `[R0, R1, R2, R3, R12, LR, PC, xPSR]`
 /// - ソフトウェア退避フレーム (8 words): `[R4, R5, R6, R7, R8, R9, R10, R11]`
+#[cfg(feature = "cortex-m")]
 pub fn init_cortex_m_stack(
     stack_words: &mut [u32],
     entry_fn: usize,
@@ -146,6 +412,7 @@ pub fn init_cortex_m_stack(
 ///
 /// 非特権 MPU 隔離タスクでは、`PSPLIM` 到達時の例外エントリ処理やハンドラ遷移余地として
 /// スタック下端にクッション（例：128〜256 バイト）を確保できる。
+#[cfg(feature = "cortex-m")]
 pub fn init_cortex_m_stack_with_cushion(
     stack_words: &mut [u32],
     entry_fn: usize,
@@ -240,16 +507,53 @@ pub unsafe fn scan_painted_stack_peak_used(stack_limit: usize, stack_top: usize)
     (total_words - untouched_words) * core::mem::size_of::<u32>()
 }
 
-/// CPU 依存機能（割り込み制御・コンテキストスイッチ起票・省電力待機・MPU 設定）の抽象トレイト。
+/// [`STACK_PAINT_CANARY_BYTE`]（`0xA5`）でペイント済みのタスクスタック領域 `[stack_limit .. stack_top)` を
+/// バイト単位で下端から走査し、最大スタック消費量（High-Water Mark、バイト単位）を返す。
+///
+/// 4 バイト整列を要求しないため、8-bit AVR や 16-bit マイコンを含む任意のアーキテクチャで利用できる。
+///
+/// # Safety
+/// `stack_limit .. stack_top` は有効な読み取り可能スタックメモリ範囲を指していること。
+pub unsafe fn scan_painted_stack_peak_used_bytes(stack_limit: usize, stack_top: usize) -> usize {
+    if stack_limit == 0 || stack_top <= stack_limit {
+        return 0;
+    }
+    let total_bytes = stack_top - stack_limit;
+    let base_ptr = stack_limit as *const u8;
+    let mut untouched_bytes = 0usize;
+    while untouched_bytes < total_bytes {
+        // SAFETY: 呼び出し元が `[stack_limit .. stack_top)` の有効な読み取り可能メモリ範囲を保証している。
+        let val = unsafe { core::ptr::read_volatile(base_ptr.add(untouched_bytes)) };
+        if val != STACK_PAINT_CANARY_BYTE {
+            break;
+        }
+        untouched_bytes += 1;
+    }
+    total_bytes - untouched_bytes
+}
+
+/// CPU 依存機能（割り込み制御・コンテキストスイッチ起票・省電力待機・スタック初期化・MPU 設定）の抽象トレイト。
 pub trait Arch {
     /// 割り込みマスク状態を保持するトークン型。
     type InterruptState: Copy;
+
+    /// タスクスタック上端・下限に要求されるバイトアライメント（Cortex-M: 8、RISC-V: 16、AVR: 1）。
+    const STACK_ALIGNMENT: usize = 4;
+
+    /// タスク起動時に初期スタックフレームが消費するバイト数（Cortex-M: 64B 等）。
+    const INITIAL_FRAME_BYTES: usize = CORTEX_M_INITIAL_FRAME_BYTES;
 
     /// 割り込みをマスクしてクリティカルセクションに入り、以前の状態を返す。
     fn enter_critical() -> Self::InterruptState;
 
     /// クリティカルセクションを抜け、割り込み状態を復元する。
     fn exit_critical(state: Self::InterruptState);
+
+    /// 緊急フェイルセーフ・パニックハンドラ向けに、全マスク可能割り込みを即座に遮断する。
+    #[inline]
+    fn disable_all_interrupts() {
+        let _ = Self::enter_critical();
+    }
 
     /// クリティカルセクション内でクロージャを実行するヘルパ。
     #[inline]
@@ -279,7 +583,7 @@ pub trait Arch {
     /// コンテキストスイッチ（Cortex-M における PendSV 等）を保留・要求する。
     fn pend_context_switch();
 
-    /// 次の割り込みが発生するまで CPU を省電力待機（WFI 等）させる。
+    /// 次の割り込みが発生するまで CPU を省電力待機（WFI / sleep 等）させる。
     fn wait_for_interrupt();
 
     /// 現在 CPU が非特権 Thread モード（`IPSR == 0` かつ `CONTROL.nPRIV == 1`）で実行中かを返す。
@@ -293,11 +597,32 @@ pub trait Arch {
 
     /// 非特権隔離タスク向けの MPU リージョンを構成する。
     fn configure_mpu(regions: &[MpuRegion]) -> Result<(), ArchError>;
+
+    /// 任意のバイトスライス上にアーキテクチャ固有の初期タスクスタックフレームとカナリアペイントを構築する。
+    fn init_task_stack(
+        stack_bytes: &mut [u8],
+        entry_fn: usize,
+        arg0: usize,
+        exit_fn: usize,
+        guard_cushion_bytes: usize,
+    ) -> Result<TaskStackInit, ArchError> {
+        let _ = (stack_bytes, entry_fn, arg0, exit_fn, guard_cushion_bytes);
+        Err(ArchError::StackTooSmall)
+    }
+
+    /// ペイント済みスタック領域 `[stack_limit .. stack_top)` から最大スタック消費量（バイト）を走査する。
+    ///
+    /// # Safety
+    /// `stack_limit .. stack_top` は有効な読み取り可能スタックメモリ範囲を指していること。
+    unsafe fn scan_stack_peak_used(stack_limit: usize, stack_top: usize) -> usize {
+        // SAFETY: 呼び出し元が `[stack_limit .. stack_top)` の有効性を保証している。
+        unsafe { scan_painted_stack_peak_used_bytes(stack_limit, stack_top) }
+    }
 }
 
 /// カーネルの Tickless Idle 省電力制御と連動する動的インターバルタイマ抽象トレイト。
 ///
-/// Cortex-M 標準の 24-bit `SysTick`（[`cortex_m::SysTickTickless`]）や、
+/// Cortex-M 標準の 24-bit `SysTick`（`cortex_m::SysTickTickless`）や、
 /// Stop モード中も動作する低消費電力タイマ（`LPTIM` / `RTC` 等）を統一インターフェースで差し替え可能にする。
 pub trait TicklessClock {
     /// ハードウェアカウンタが 1 回で連続抑制可能な最大ティック数を返す。
@@ -324,11 +649,11 @@ std::thread_local! {
     static TLS_HOST_UNMASK_ISR: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-#[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+#[cfg(all(target_has_atomic = "ptr", not(any(test, feature = "std-test"))))]
 static HOST_CRITICAL_DEPTH: AtomicUsize = AtomicUsize::new(0);
 #[cfg(not(any(test, feature = "std-test")))]
-static HOST_SWITCH_PENDED: AtomicBool = AtomicBool::new(false);
-#[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+static HOST_SWITCH_PENDED: PortableAtomicBool = PortableAtomicBool::new(false);
+#[cfg(all(target_has_atomic = "ptr", not(any(test, feature = "std-test"))))]
 static HOST_PENDING_UNMASK_ISR: AtomicUsize = AtomicUsize::new(0);
 
 impl HostArch {
@@ -340,7 +665,7 @@ impl HostArch {
         }
         #[cfg(not(any(test, feature = "std-test")))]
         {
-            atomic_swap_bool(&HOST_SWITCH_PENDED, false)
+            HOST_SWITCH_PENDED.swap(false, Ordering::AcqRel)
         }
     }
 
@@ -350,11 +675,11 @@ impl HostArch {
         {
             TLS_HOST_CRITICAL_DEPTH.with(|c| c.get() > 0)
         }
-        #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+        #[cfg(all(target_has_atomic = "ptr", not(any(test, feature = "std-test"))))]
         {
             HOST_CRITICAL_DEPTH.load(Ordering::SeqCst) > 0
         }
-        #[cfg(all(target_arch = "arm", not(any(test, feature = "std-test"))))]
+        #[cfg(all(not(target_has_atomic = "ptr"), not(any(test, feature = "std-test"))))]
         {
             false
         }
@@ -367,11 +692,11 @@ impl HostArch {
         {
             TLS_HOST_UNMASK_ISR.with(|c| c.set(addr));
         }
-        #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+        #[cfg(all(target_has_atomic = "ptr", not(any(test, feature = "std-test"))))]
         {
             HOST_PENDING_UNMASK_ISR.store(addr, Ordering::SeqCst);
         }
-        #[cfg(all(target_arch = "arm", not(any(test, feature = "std-test"))))]
+        #[cfg(all(not(target_has_atomic = "ptr"), not(any(test, feature = "std-test"))))]
         {
             let _ = addr;
         }
@@ -380,6 +705,8 @@ impl HostArch {
 
 impl Arch for HostArch {
     type InterruptState = usize;
+    const STACK_ALIGNMENT: usize = 8;
+    const INITIAL_FRAME_BYTES: usize = CORTEX_M_INITIAL_FRAME_BYTES;
 
     fn enter_critical() -> Self::InterruptState {
         #[cfg(any(test, feature = "std-test"))]
@@ -390,11 +717,11 @@ impl Arch for HostArch {
                 prev
             })
         }
-        #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+        #[cfg(all(target_has_atomic = "ptr", not(any(test, feature = "std-test"))))]
         {
             HOST_CRITICAL_DEPTH.fetch_add(1, Ordering::SeqCst)
         }
-        #[cfg(all(target_arch = "arm", not(any(test, feature = "std-test"))))]
+        #[cfg(all(not(target_has_atomic = "ptr"), not(any(test, feature = "std-test"))))]
         {
             0
         }
@@ -414,7 +741,7 @@ impl Arch for HostArch {
                     }
                 })
             }
-            #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+            #[cfg(all(target_has_atomic = "ptr", not(any(test, feature = "std-test"))))]
             {
                 let prev = HOST_CRITICAL_DEPTH.fetch_sub(1, Ordering::SeqCst);
                 if prev == 1 {
@@ -423,7 +750,7 @@ impl Arch for HostArch {
                     0
                 }
             }
-            #[cfg(all(target_arch = "arm", not(any(test, feature = "std-test"))))]
+            #[cfg(all(not(target_has_atomic = "ptr"), not(any(test, feature = "std-test"))))]
             {
                 0usize
             }
@@ -465,6 +792,42 @@ impl Arch for HostArch {
         }
         Ok(())
     }
+
+    fn init_task_stack(
+        stack_bytes: &mut [u8],
+        entry_fn: usize,
+        arg0: usize,
+        exit_fn: usize,
+        guard_cushion_bytes: usize,
+    ) -> Result<TaskStackInit, ArchError> {
+        let _ = (entry_fn, arg0, exit_fn);
+        let base_addr = stack_bytes.as_ptr() as usize;
+        let raw_top = base_addr
+            .checked_add(stack_bytes.len())
+            .ok_or(ArchError::StackTooSmall)?;
+        let stack_top = raw_top & !(Self::STACK_ALIGNMENT - 1);
+        let cushioned_base = base_addr
+            .checked_add(guard_cushion_bytes)
+            .ok_or(ArchError::StackTooSmall)?;
+        let stack_limit =
+            (cushioned_base + (Self::STACK_ALIGNMENT - 1)) & !(Self::STACK_ALIGNMENT - 1);
+        let initial_sp = stack_top
+            .checked_sub(Self::INITIAL_FRAME_BYTES)
+            .ok_or(ArchError::StackTooSmall)?;
+        if stack_limit >= initial_sp || initial_sp < base_addr {
+            return Err(ArchError::StackTooSmall);
+        }
+
+        let frame_start_offset = initial_sp - base_addr;
+        let frame_end_offset = stack_top - base_addr;
+        for byte in &mut stack_bytes[..frame_start_offset] {
+            *byte = STACK_PAINT_CANARY_BYTE;
+        }
+        for byte in &mut stack_bytes[frame_start_offset..frame_end_offset] {
+            *byte = 0;
+        }
+        Ok(TaskStackInit::new(initial_sp, stack_limit, stack_top))
+    }
 }
 
 /// ARM Cortex-M（v6-M / v7E-M / v8-M）向けアーキテクチャ実装。
@@ -473,8 +836,10 @@ impl Arch for HostArch {
 ///   通常クリティカルセクションに `BASEPRI_MAX = 0x80` を用い、ゼロ遅延ハードウェア割り込み（`0x00..=0x7F`）を一切マスクしない。
 ///   一方、`WFI` スリープ前後（[`Arch::enter_wfi_critical`]）では `WFI` 起床イベント生成を保証するため `PRIMASK` を用いる。
 /// - **ARMv6-M / ARMv8-M Baseline**（Cortex-M0+ / M23）：`PRIMASK`（`cpsid i` / `cpsie i`）を用いる。
+#[cfg(feature = "cortex-m")]
 pub struct CortexMArch;
 
+#[cfg(feature = "cortex-m")]
 impl CortexMArch {
     /// 緊急フェイルセーフ・パニックハンドラ向けに、ゼロ遅延帯（`< 0x80`）を含む全設定可能割り込みを即座に遮断する。
     #[inline]
@@ -489,8 +854,16 @@ impl CortexMArch {
     }
 }
 
+#[cfg(feature = "cortex-m")]
 impl Arch for CortexMArch {
     type InterruptState = u32;
+    const STACK_ALIGNMENT: usize = 8;
+    const INITIAL_FRAME_BYTES: usize = CORTEX_M_INITIAL_FRAME_BYTES;
+
+    #[inline]
+    fn disable_all_interrupts() {
+        CortexMArch::disable_all_interrupts();
+    }
 
     #[inline]
     fn enter_critical() -> Self::InterruptState {
@@ -663,11 +1036,85 @@ impl Arch for CortexMArch {
         }
         Ok(())
     }
+
+    fn init_task_stack(
+        stack_bytes: &mut [u8],
+        entry_fn: usize,
+        arg0: usize,
+        exit_fn: usize,
+        guard_cushion_bytes: usize,
+    ) -> Result<TaskStackInit, ArchError> {
+        let base_addr = stack_bytes.as_ptr() as usize;
+        let aligned_start = (base_addr + 3) & !0x3;
+        let head_skip = aligned_start.saturating_sub(base_addr);
+        if head_skip >= stack_bytes.len() {
+            return Err(ArchError::StackTooSmall);
+        }
+        let usable = &mut stack_bytes[head_skip..];
+        let word_count = usable.len() / core::mem::size_of::<u32>();
+        if word_count < 17 {
+            return Err(ArchError::StackTooSmall);
+        }
+        // SAFETY: `usable.as_mut_ptr()` は 4 バイト整列済みであり、`word_count * 4 <= usable.len()` を満たす。
+        let words = unsafe { core::slice::from_raw_parts_mut(usable.as_mut_ptr() as *mut u32, word_count) };
+        let cm = init_cortex_m_stack_with_cushion(
+            words,
+            entry_fn,
+            arg0 as u32,
+            exit_fn as u32,
+            guard_cushion_bytes,
+        )?;
+        Ok(cm.into_task_stack())
+    }
+
+    unsafe fn scan_stack_peak_used(stack_limit: usize, stack_top: usize) -> usize {
+        // SAFETY: 呼び出し元が 4 バイト整列済みタスクスタック領域の有効性を保証している。
+        unsafe { scan_painted_stack_peak_used(stack_limit, stack_top) }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_atomics_load_store_and_swap() {
+        let flag = PortableAtomicBool::new(false);
+        assert!(!flag.load(Ordering::Acquire));
+        flag.store(true, Ordering::Release);
+        assert!(flag.load(Ordering::Acquire));
+        assert!(flag.swap(false, Ordering::AcqRel));
+        assert!(!flag.swap(true, Ordering::AcqRel));
+        assert!(flag.load(Ordering::Acquire));
+
+        let byte = PortableAtomicU8::new(0x12);
+        assert_eq!(byte.load(Ordering::Acquire), 0x12);
+        byte.store(0x34, Ordering::Release);
+        assert_eq!(byte.swap(0x56, Ordering::AcqRel), 0x34);
+        assert_eq!(byte.load(Ordering::Acquire), 0x56);
+    }
+
+    #[test]
+    fn host_arch_generic_byte_stack_init_and_unaligned_canary_scan() {
+        let mut buf = [0xDDu8; 192];
+        let init = HostArch::init_task_stack(&mut buf, 0x1000, 7, 0x2000, 16).unwrap();
+        assert_eq!(init.initial_frame_bytes(), HostArch::INITIAL_FRAME_BYTES);
+        assert_eq!(init.initial_sp & 0x7, 0);
+        assert_eq!(init.stack_limit & 0x7, 0);
+        assert!(init.stack_limit < init.initial_sp);
+
+        // SAFETY: `init` は `buf` 内の有効なペイント済みスタック領域を指す。
+        let peak_initial = unsafe { HostArch::scan_stack_peak_used(init.stack_limit, init.stack_top) };
+        assert_eq!(peak_initial, HostArch::INITIAL_FRAME_BYTES);
+
+        // 1 バイト単位の非 4B 整列書き込みでもバイト走査カナリアが正確に水位を検出すること
+        let probe_depth = HostArch::INITIAL_FRAME_BYTES + 13;
+        unsafe {
+            core::ptr::write_volatile((init.stack_top - probe_depth) as *mut u8, 0x42);
+        }
+        let peak_after = unsafe { scan_painted_stack_peak_used_bytes(init.stack_limit, init.stack_top) };
+        assert_eq!(peak_after, probe_depth);
+    }
 
     #[test]
     fn host_critical_section_and_pend_switch() {
@@ -703,6 +1150,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cortex-m")]
     #[test]
     fn cortex_m_stack_frame_layout_and_bounds() {
         let mut tiny = [0u32; 8];
@@ -749,5 +1197,18 @@ mod tests {
             init_cortex_m_stack_with_cushion(&mut stack, 0x0800_0400, 0, 0x0800_00AA, 256),
             Err(ArchError::StackTooSmall)
         );
+
+        // `Arch::init_task_stack` バイトスライス API 経由でも同一の 8B 整列 64B フレームが構築されること
+        let mut raw_bytes = [0xEEu8; 256];
+        let generic =
+            CortexMArch::init_task_stack(&mut raw_bytes, 0x0800_0400, 0x55, 0x0800_00AA, 32)
+                .unwrap();
+        assert_eq!(generic.initial_sp & 0x7, 0);
+        assert_eq!(generic.stack_limit & 0x7, 0);
+        assert_eq!(generic.initial_frame_bytes(), CORTEX_M_INITIAL_FRAME_BYTES);
+        // SAFETY: `generic` は `raw_bytes` 内の有効なペイント済み領域を指す。
+        let generic_peak =
+            unsafe { CortexMArch::scan_stack_peak_used(generic.stack_limit, generic.stack_top) };
+        assert_eq!(generic_peak, CORTEX_M_INITIAL_FRAME_BYTES);
     }
 }

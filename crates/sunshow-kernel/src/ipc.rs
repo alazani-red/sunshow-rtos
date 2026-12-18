@@ -15,10 +15,11 @@ use core::future::Future;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
+#[cfg(not(target_arch = "avr"))]
 use core::sync::atomic::AtomicBool;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-use sunshow_arch::Arch;
 use sunshow_arch::cortex_m::{SvcallFrame, issue_svcall_frame};
+use sunshow_arch::{Arch, PortableAtomicBool};
 
 /// [`crate::KernelRuntime`] が標準で登録可能なシステムコール IPC エンドポイント最大数。
 pub const DEFAULT_MAX_IPC_ENDPOINTS: usize = 8;
@@ -70,15 +71,18 @@ pub struct SyscallTimerReq {
 /// `IpcOp` の `arg0` に `(handle, sub_op, item_size)` を 32-bit パックする。
 #[inline]
 pub const fn pack_ipc_arg0(handle: IpcHandle, op: IpcSubOp, item_size: usize) -> usize {
-    (handle.0 as usize) | ((op as usize) << 8) | ((item_size & 0xFFFF) << 16)
+    let packed: u32 =
+        (handle.0 as u32) | ((op as u32) << 8) | (((item_size as u32) & 0xFFFF) << 16);
+    packed as usize
 }
 
 /// `IpcOp` の `arg0` から `(handle_idx, sub_op, item_size)` を展開する。
 #[inline]
 pub const fn unpack_ipc_arg0(arg0: usize) -> (usize, Option<IpcSubOp>, usize) {
-    let handle = arg0 & 0xFF;
-    let op = IpcSubOp::from_u8(((arg0 >> 8) & 0xFF) as u8);
-    let size = (arg0 >> 16) & 0xFFFF;
+    let raw = arg0 as u32;
+    let handle = (raw & 0xFF) as usize;
+    let op = IpcSubOp::from_u8(((raw >> 8) & 0xFF) as u8);
+    let size = ((raw >> 16) & 0xFFFF) as usize;
     (handle, op, size)
 }
 
@@ -713,9 +717,28 @@ pub fn syscall_wait_notification(timeout_ticks: Option<u32>) -> Result<(), Kerne
 
 /// 非特権タスクの許可メモリ上の `flag`（`AtomicBool`）およびカーネル通知を `SVCall` 内でアトミック検査し、
 /// 未通知なら `Blocked` / `Sleeping` へ遷移する（TOCTOU 競合ゼロ）。
+#[cfg(not(target_arch = "avr"))]
 #[inline]
 pub fn syscall_wait_until_flag(
     flag: &AtomicBool,
+    timeout_ticks: Option<u32>,
+) -> Result<(), KernelError> {
+    syscall_wait_until_flag_addr((flag as *const AtomicBool) as usize, timeout_ticks)
+}
+
+/// 非特権タスクの許可メモリ上の [`PortableAtomicBool`] およびカーネル通知を `SVCall` 内でアトミック検査し、
+/// 未通知なら `Blocked` / `Sleeping` へ遷移する（TOCTOU 競合ゼロ）。
+#[inline]
+pub fn syscall_wait_until_portable_flag(
+    flag: &PortableAtomicBool,
+    timeout_ticks: Option<u32>,
+) -> Result<(), KernelError> {
+    syscall_wait_until_flag_addr((flag as *const PortableAtomicBool) as usize, timeout_ticks)
+}
+
+#[inline]
+fn syscall_wait_until_flag_addr(
+    flag_addr: usize,
     timeout_ticks: Option<u32>,
 ) -> Result<(), KernelError> {
     let (ticks, has_to) = match timeout_ticks {
@@ -724,7 +747,7 @@ pub fn syscall_wait_until_flag(
     };
     decode_syscall_result(issue_svcall_frame(SvcallFrame {
         id: SyscallNumber::WaitNotification as u32,
-        arg0: (flag as *const AtomicBool) as usize,
+        arg0: flag_addr,
         arg1: ticks,
         arg2: has_to,
     }))

@@ -6,11 +6,18 @@ rust-version.workspace = true
 license.workspace = true
 description = "Minimal preemptive kernel, in-task async executor, and fault containment core for sunshow-rtos"
 
+[features]
+default = ["cortex-m", "mpu", "syscall", "fpu"]
+cortex-m = ["sunshow-arch/cortex-m"]
+mpu = ["cortex-m"]
+syscall = ["cortex-m"]
+fpu = []
+
 [dependencies]
-sunshow-arch = { path = "../sunshow-arch" }
+sunshow-arch = { path = "../sunshow-arch", default-features = false }
 
 [dev-dependencies]
-sunshow-arch = { path = "../sunshow-arch", features = ["std-test"] }
+sunshow-arch = { path = "../sunshow-arch", default-features = false, features = ["std-test"] }
 
 [lints]
 workspace = true

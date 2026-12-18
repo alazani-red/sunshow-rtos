@@ -10,6 +10,7 @@
 #[cfg(test)]
 extern crate std;
 
+#[cfg(feature = "syscall")]
 pub mod ipc;
 pub mod runtime;
 pub mod sync;
@@ -18,20 +19,31 @@ pub mod timer;
 #[doc(hidden)]
 pub use sunshow_arch as __arch;
 
+#[cfg(feature = "syscall")]
 pub use ipc::{
     DEFAULT_MAX_IPC_ENDPOINTS, IpcHandle, IpcRecvFuture, IpcSendFuture, IpcSignalWaitFuture,
     IpcSubOp, KernelIpcEndpoint, SyscallDelayFuture, SyscallTimeoutFuture, SyscallTimerReq,
     TimerSubOp, TypedIpcChannel, TypedIpcSignal, noop_syscall_waker, syscall_block_on,
-    syscall_delay_ticks, syscall_sleep_until, syscall_wait_notification, syscall_wait_until_flag,
-    with_syscall_timeout,
+    syscall_delay_ticks, syscall_sleep_until, syscall_wait_notification,
+    syscall_wait_until_portable_flag, with_syscall_timeout,
 };
+#[cfg(all(feature = "syscall", not(target_arch = "avr")))]
+pub use ipc::syscall_wait_until_flag;
 pub use runtime::{
     ContainedFaultNotice, CriticalCell, DispatchedTask, FatalFaultHook, FaultResolution,
-    KernelCell, KernelRuntime, PendSvOutcome, SyscallNumber, TaskEntryFn, TaskWakeBinding,
-    classify_fault_snapshot, cortex_m_idle_task, decode_syscall_result, encode_syscall_result,
-    idle_task_entry, inspect_saved_task_pc, inspect_saved_task_pc_ext, prepare_task_stack,
-    prepare_task_stack_with_cushion, syscall_block_current, syscall_copy_checked,
-    syscall_now_ticks, syscall_read_ticks_to_ptr, syscall_sleep_ticks, syscall_yield_now,
+    KernelCell, KernelRuntime, PendSvOutcome, TaskEntryFn, TaskWakeBinding, idle_task_entry,
+    prepare_arch_task_stack,
+};
+#[cfg(feature = "cortex-m")]
+pub use runtime::{
+    classify_fault_snapshot, cortex_m_idle_task, inspect_saved_task_pc, inspect_saved_task_pc_ext,
+    prepare_task_stack, prepare_task_stack_with_cushion,
+};
+#[cfg(feature = "syscall")]
+pub use runtime::{
+    SyscallNumber, decode_syscall_result, encode_syscall_result, syscall_block_current,
+    syscall_copy_checked, syscall_now_ticks, syscall_read_ticks_to_ptr, syscall_sleep_ticks,
+    syscall_yield_now,
 };
 pub use sync::{
     AsyncChannel, AsyncSignal, ChannelRecvFuture, ChannelSendFuture, MutexLockFuture,
@@ -42,13 +54,15 @@ pub use timer::{DEFAULT_MAX_TIMERS, DelayFuture, TimeoutFuture, TimerTable, with
 use core::future::Future;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-pub use sunshow_arch::{
-    Arch, PrivilegeLevel, STACK_PAINT_CANARY, TicklessClock, scan_painted_stack_peak_used,
-};
+#[cfg(feature = "mpu")]
 use sunshow_arch::armv8m_mpu::TaskMpuSlots;
-use sunshow_arch::atomic_swap_bool;
+pub use sunshow_arch::{
+    Arch, CORTEX_M_INITIAL_FRAME_BYTES, PortableAtomicBool, PortableAtomicU8, PrivilegeLevel,
+    STACK_PAINT_CANARY, STACK_PAINT_CANARY_BYTE, TaskStackInit, TicklessClock,
+    scan_painted_stack_peak_used, scan_painted_stack_peak_used_bytes,
+};
 
 /// タスク識別子。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +305,7 @@ pub struct TaskControlBlock {
     /// スタックメモリ実体が [`STACK_PAINT_CANARY`] でペイント済みか（実メモリ走査可否フラグ）。
     pub stack_painted: bool,
     /// 現在スタック上に FPU 拡張フレーム（`S16..S31` + 26-word HW フレーム）が退避されているか。
+    #[cfg(feature = "fpu")]
     pub fpu_active: bool,
     /// カーネル管理の IPC または非同期タイマ起床通知が到着済みか（`WaitNotification` TOCTOU 競合防止フラグ）。
     pub(crate) ipc_notified: bool,
@@ -299,10 +314,24 @@ pub struct TaskControlBlock {
     /// このタスクが実行中（`current`）の状態で経過した累積ティック数。
     pub run_ticks: u32,
     /// 非特権タスク固有の動的 PMSAv8 MPU スロット（Region `4..=7` 切替・`SVC` 境界検査用）。
+    #[cfg(feature = "mpu")]
     pub mpu_slots: Option<TaskMpuSlots>,
 }
 
 impl TaskControlBlock {
+    /// 現在このタスクの退避スタック上に FPU 拡張フレームが存在するかを返す（`fpu` feature 無効時は常に `false`）。
+    #[inline]
+    pub const fn is_fpu_active(&self) -> bool {
+        #[cfg(feature = "fpu")]
+        {
+            self.fpu_active
+        }
+        #[cfg(not(feature = "fpu"))]
+        {
+            false
+        }
+    }
+
     fn recompute_effective_priority(&mut self) {
         if self.held_mutexes == 0 {
             self.mutex_keys = [0; MAX_HELD_MUTEXES_PER_TASK];
@@ -341,13 +370,26 @@ pub struct TaskDiagSnapshot {
 }
 
 impl TaskDiagSnapshot {
-    /// 最大スタック消費率（`0..=100` %）を FPU 不使用で整数算出する。
+    /// 最大スタック消費率（`0..=100` %）を FPU および 64-bit 除算不使用で整数算出する。
     #[inline]
     pub const fn stack_peak_percent(&self) -> u8 {
         if self.stack_capacity_bytes == 0 {
             return 0;
         }
-        let pct = ((self.stack_peak_bytes as u64) * 100) / (self.stack_capacity_bytes as u64);
+        if self.stack_peak_bytes >= self.stack_capacity_bytes {
+            return 100;
+        }
+        let pct = match self.stack_peak_bytes.checked_mul(100) {
+            Some(scaled) => scaled / self.stack_capacity_bytes,
+            None => {
+                let div = self.stack_capacity_bytes / 100;
+                if div == 0 {
+                    100
+                } else {
+                    self.stack_peak_bytes / div
+                }
+            }
+        };
         if pct > 100 { 100 } else { pct as u8 }
     }
 
@@ -455,7 +497,14 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         if sp != 0 && (tcb.min_stack_ptr == 0 || sp < tcb.min_stack_ptr) {
             tcb.min_stack_ptr = sp;
         }
-        tcb.fpu_active = fpu_active;
+        #[cfg(feature = "fpu")]
+        {
+            tcb.fpu_active = fpu_active;
+        }
+        #[cfg(not(feature = "fpu"))]
+        {
+            let _ = fpu_active;
+        }
         Ok(())
     }
 
@@ -469,6 +518,7 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
     }
 
     /// 指定タスクに動的 PMSAv8 MPU スロット（Region `4..=7` 用）を設定する。
+    #[cfg(feature = "mpu")]
     pub fn set_task_mpu_slots(
         &mut self,
         id: TaskId,
@@ -499,22 +549,27 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         initial_sp: usize,
         stack_limit: usize,
     ) -> Result<TaskId, KernelError> {
-        self.spawn_task_full(priority, privilege, initial_sp, stack_limit, None)
+        self.spawn_task_with_stack(
+            priority,
+            privilege,
+            TaskStackInit::new(
+                initial_sp,
+                stack_limit,
+                initial_sp.saturating_add(CORTEX_M_INITIAL_FRAME_BYTES),
+            ),
+        )
     }
 
-    /// スタック下限ガードおよびタスク固有動的 MPU スロットを指定して新しいタスクを登録する。
-    pub fn spawn_task_full(
+    /// アーキテクチャ中立の [`TaskStackInit`]（正確な `initial_sp` / `stack_limit` / `stack_top`）でタスクを登録する。
+    pub fn spawn_task_with_stack(
         &mut self,
         priority: Priority,
         privilege: PrivilegeLevel,
-        initial_sp: usize,
-        stack_limit: usize,
-        mpu_slots: Option<TaskMpuSlots>,
+        stack: TaskStackInit,
     ) -> Result<TaskId, KernelError> {
         for (idx, slot) in self.tasks.iter_mut().enumerate() {
             if slot.is_none() {
                 let id = TaskId(idx as u8);
-                let stack_top = initial_sp.saturating_add(64);
                 *slot = Some(TaskControlBlock {
                     id,
                     base_priority: priority,
@@ -524,21 +579,59 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
                     mutex_boosts: [Priority(u8::MAX); MAX_HELD_MUTEXES_PER_TASK],
                     privilege,
                     state: TaskState::Ready,
-                    stack_ptr: initial_sp,
-                    stack_limit,
-                    stack_top,
-                    min_stack_ptr: initial_sp,
+                    stack_ptr: stack.initial_sp,
+                    stack_limit: stack.stack_limit,
+                    stack_top: stack.stack_top,
+                    min_stack_ptr: stack.initial_sp,
                     stack_painted: false,
+                    #[cfg(feature = "fpu")]
                     fpu_active: false,
                     ipc_notified: false,
                     dispatch_count: 0,
                     run_ticks: 0,
-                    mpu_slots,
+                    #[cfg(feature = "mpu")]
+                    mpu_slots: None,
                 });
                 return Ok(id);
             }
         }
         Err(KernelError::TaskTableFull)
+    }
+
+    /// スタック下限ガードおよびタスク固有動的 MPU スロットを指定して新しいタスクを登録する。
+    #[cfg(feature = "mpu")]
+    pub fn spawn_task_full(
+        &mut self,
+        priority: Priority,
+        privilege: PrivilegeLevel,
+        initial_sp: usize,
+        stack_limit: usize,
+        mpu_slots: Option<TaskMpuSlots>,
+    ) -> Result<TaskId, KernelError> {
+        self.spawn_task_with_stack_and_mpu(
+            priority,
+            privilege,
+            TaskStackInit::new(
+                initial_sp,
+                stack_limit,
+                initial_sp.saturating_add(CORTEX_M_INITIAL_FRAME_BYTES),
+            ),
+            mpu_slots,
+        )
+    }
+
+    /// [`TaskStackInit`] およびタスク固有動的 MPU スロットを指定して新しいタスクを登録する。
+    #[cfg(feature = "mpu")]
+    pub fn spawn_task_with_stack_and_mpu(
+        &mut self,
+        priority: Priority,
+        privilege: PrivilegeLevel,
+        stack: TaskStackInit,
+        mpu_slots: Option<TaskMpuSlots>,
+    ) -> Result<TaskId, KernelError> {
+        let id = self.spawn_task_with_stack(priority, privilege, stack)?;
+        self.set_task_mpu_slots(id, mpu_slots)?;
+        Ok(id)
     }
 
     /// [`PriorityMutex`] 獲得時にオーナーの保持カウントをインクリメントする（キー省略互換版）。
@@ -1047,9 +1140,12 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
             return Err(KernelError::InvalidTaskId);
         };
         tcb.stack_ptr = reset_sp;
-        tcb.stack_top = reset_sp.saturating_add(64);
+        tcb.stack_top = reset_sp.saturating_add(CORTEX_M_INITIAL_FRAME_BYTES);
         tcb.min_stack_ptr = reset_sp;
-        tcb.fpu_active = false;
+        #[cfg(feature = "fpu")]
+        {
+            tcb.fpu_active = false;
+        }
         tcb.ipc_notified = false;
         tcb.held_mutexes = 0;
         tcb.recompute_effective_priority();
@@ -1065,6 +1161,22 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         reset_sp: usize,
         stack_limit: usize,
     ) -> Result<PreemptDecision, KernelError> {
+        self.restart_faulted_task_with_stack(
+            id,
+            TaskStackInit::new(
+                reset_sp,
+                stack_limit,
+                reset_sp.saturating_add(CORTEX_M_INITIAL_FRAME_BYTES),
+            ),
+        )
+    }
+
+    /// `Faulted` 状態の隔離タスクをアーキテクチャ中立の [`TaskStackInit`] で再起動し、プリエンプション要否を返す。
+    pub fn restart_faulted_task_with_stack(
+        &mut self,
+        id: TaskId,
+        stack: TaskStackInit,
+    ) -> Result<PreemptDecision, KernelError> {
         let idx = id.0 as usize;
         let current_prio = self
             .current
@@ -1075,11 +1187,14 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         let Some(Some(tcb)) = self.tasks.get_mut(idx) else {
             return Err(KernelError::InvalidTaskId);
         };
-        tcb.stack_ptr = reset_sp;
-        tcb.stack_limit = stack_limit;
-        tcb.stack_top = reset_sp.saturating_add(64);
-        tcb.min_stack_ptr = reset_sp;
-        tcb.fpu_active = false;
+        tcb.stack_ptr = stack.initial_sp;
+        tcb.stack_limit = stack.stack_limit;
+        tcb.stack_top = stack.stack_top;
+        tcb.min_stack_ptr = stack.initial_sp;
+        #[cfg(feature = "fpu")]
+        {
+            tcb.fpu_active = false;
+        }
         tcb.ipc_notified = false;
         tcb.held_mutexes = 0;
         tcb.recompute_effective_priority();
@@ -1096,7 +1211,7 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
 
 /// タスク（スレッド）内で動作する、`alloc` 不使用の極小 `async/await` Executor 起床フラグ。
 pub struct AtomicWakeFlag {
-    woken: AtomicBool,
+    woken: PortableAtomicBool,
 }
 
 impl Default for AtomicWakeFlag {
@@ -1108,7 +1223,7 @@ impl Default for AtomicWakeFlag {
 impl AtomicWakeFlag {
     pub const fn new() -> Self {
         Self {
-            woken: AtomicBool::new(true),
+            woken: PortableAtomicBool::new(true),
         }
     }
 
@@ -1118,7 +1233,7 @@ impl AtomicWakeFlag {
 
     /// 起床通知が立っている場合のみ `Future` を 1 ステップ `poll` する。
     pub fn poll_if_woken<F: Future>(&self, future: Pin<&mut F>) -> Option<Poll<F::Output>> {
-        if !atomic_swap_bool(&self.woken, false) {
+        if !self.woken.swap(false, Ordering::AcqRel) {
             return None;
         }
         let waker = self.as_waker();
@@ -1132,7 +1247,7 @@ impl AtomicWakeFlag {
         f1: Pin<&mut F1>,
         f2: Pin<&mut F2>,
     ) -> Option<(Poll<F1::Output>, Poll<F2::Output>)> {
-        if !atomic_swap_bool(&self.woken, false) {
+        if !self.woken.swap(false, Ordering::AcqRel) {
             return None;
         }
         let waker = self.as_waker();
@@ -1156,7 +1271,7 @@ impl AtomicWakeFlag {
             |_| {},
         );
         let raw = RawWaker::new(self as *const Self as *const (), &VTABLE);
-        // SAFETY: VTABLE の各関数はスレッドセーフな AtomicBool のみを操作し、契約を満たす。
+        // SAFETY: VTABLE の各関数は割り込み安全な `PortableAtomicBool` のみを操作し、契約を満たす。
         unsafe { Waker::from_raw(raw) }
     }
 }
@@ -1360,6 +1475,8 @@ impl<T, const N: usize> Drop for FixedSlab<T, N> {
 mod tests {
     use super::*;
     use core::pin::pin;
+    #[cfg(feature = "cortex-m")]
+    use core::sync::atomic::AtomicBool;
     use sunshow_arch::HostArch;
 
     #[test]
@@ -1458,6 +1575,7 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "cortex-m", feature = "syscall"))]
     #[test]
     fn integrated_kernel_runtime_pendsv_svcall_fault_and_task_wake_binding() {
         static TEST_KERNEL: KernelCell<HostArch, 4> = KernelCell::new();
@@ -1568,6 +1686,7 @@ mod tests {
         assert!(HostArch::take_pended_switch());
     }
 
+    #[cfg(all(feature = "cortex-m", feature = "mpu", feature = "syscall", feature = "fpu"))]
     #[test]
     fn fpu_context_flag_per_task_mpu_svc_confused_deputy_and_stack_guard() {
         use sunshow_arch::armv8m_mpu::{Armv8mIsolationRegion, MemoryKind};
@@ -1784,6 +1903,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cortex-m")]
     #[test]
     fn priority_inheritance_mutex_prevents_inversion_and_recovers_faulted_owner() {
         struct SharedBusState {
@@ -2021,6 +2141,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cortex-m")]
     #[test]
     fn async_timers_delay_sleep_until_with_timeout_and_tickless_next_wake() {
         static TMR_KERNEL: KernelCell<HostArch, 4, 4> = KernelCell::new();
@@ -2171,6 +2292,7 @@ mod tests {
         assert_eq!(DROPPED_COUNT.load(Ordering::SeqCst), 5);
     }
 
+    #[cfg(feature = "cortex-m")]
     #[test]
     fn tickless_idle_hardware_systick_suppresses_ticks_and_wakes_async_timer() {
         use sunshow_arch::cortex_m::{SysTickRegs, SysTickTickless};
@@ -2247,6 +2369,7 @@ mod tests {
         assert_eq!(TL_WAKE.poll_if_woken(delay40.as_mut()), Some(Poll::Ready(())));
     }
 
+    #[cfg(feature = "cortex-m")]
     #[test]
     fn kernel_diagnostics_measures_stack_watermark_cpu_busy_permille_and_tickless_savings() {
         use sunshow_arch::cortex_m::{SysTickRegs, SysTickTickless};
@@ -2355,6 +2478,7 @@ mod tests {
         assert_eq!(snaps[1].unwrap().stack_peak_bytes, 64);
     }
 
+    #[cfg(feature = "cortex-m")]
     #[test]
     fn priority_mutex_multi_lock_partial_release_and_waiter_cancel_demote_accurately() {
         static MULTI_PI_KERNEL: KernelCell<HostArch, 6, 4> = KernelCell::new();
@@ -2459,6 +2583,7 @@ mod tests {
         drop(guard_b);
     }
 
+    #[cfg(feature = "cortex-m")]
     #[test]
     fn tickless_idle_early_irq_unmask_observes_updated_ticks_and_expired_timers() {
         use core::sync::atomic::{AtomicU64, AtomicUsize};
@@ -2602,6 +2727,7 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "cortex-m", feature = "mpu"))]
     #[test]
     fn crash_record_crc32_uninit_clear_multi_fault_queue_and_psp_frame_bounds() {
         use sunshow_arch::armv8m_mpu::{Armv8mIsolationRegion, MemoryKind};
@@ -2702,6 +2828,7 @@ mod tests {
         assert!(n2.record.is_valid());
     }
 
+    #[cfg(all(feature = "cortex-m", feature = "mpu", feature = "syscall"))]
     #[test]
     fn unprivileged_syscall_ipc_channel_signal_async_timers_and_confused_deputy_guard() {
         use sunshow_arch::armv8m_mpu::{Armv8mIsolationRegion, MemoryKind};
@@ -2863,5 +2990,95 @@ mod tests {
         SANDBOX_SIG.signal(555);
         assert_eq!(sig_ipc.try_take(), Ok(555));
         sunshow_arch::cortex_m::set_host_svcall_hook(None);
+    }
+
+    #[test]
+    fn arch_agnostic_kernel_runtime_context_switch_and_byte_stack_diagnostics() {
+        static AG_KERNEL: KernelCell<HostArch, 4, 4> = KernelCell::new();
+        static AG_WAKE: TaskWakeBinding<HostArch, 4, 4> = TaskWakeBinding::new(&AG_KERNEL);
+        static AG_CH: AsyncChannel<HostArch, u16, 4> = AsyncChannel::new();
+
+        fn fatal_unreachable(_: CrashRecord) -> ! {
+            unreachable!("fatal fault hook must not trigger in normal execution")
+        }
+
+        AG_KERNEL.reset();
+        let _ = HostArch::take_pended_switch();
+
+        // 1. バイト配列から任意の Arch（ここでは HostArch）向けの初期スタックを構築し登録できること
+        let mut work_stack = [0xCCu8; 256];
+        let mut idle_stack = [0xCCu8; 160];
+        let work_init = prepare_arch_task_stack::<HostArch>(&mut work_stack, dummy_forever, 16)
+            .expect("work stack init");
+        let idle_init = prepare_arch_task_stack::<HostArch>(&mut idle_stack, dummy_forever, 0)
+            .expect("idle stack init");
+
+        let work_id = AG_KERNEL
+            .spawn_task(Priority(1), PrivilegeLevel::Privileged, work_init)
+            .unwrap();
+        let idle_id = AG_KERNEL.spawn_idle_task(idle_init).unwrap();
+        AG_WAKE.bind_task(work_id);
+
+        // 2. アーキテクチャ中立の on_context_switch でディスパッチされること
+        let d0 = AG_KERNEL.on_context_switch(0, fatal_unreachable).unwrap();
+        assert_eq!(d0.id, work_id);
+        assert_eq!(d0.stack_ptr, work_init.initial_sp);
+
+        // 3. タスク内 async チャネル + DelayFuture + TaskWakeBinding が非 Cortex-M/非 Syscall 構成でも完全動作すること
+        let mut recv_fut = pin!(AG_CH.recv());
+        let mut delay_fut = pin!(AG_KERNEL.delay_ticks(5));
+        assert_eq!(
+            AG_WAKE.poll_pair_if_woken(recv_fut.as_mut(), delay_fut.as_mut()),
+            Some((Poll::Pending, Poll::Pending))
+        );
+        AG_WAKE.wait_until_woken(None);
+        assert!(HostArch::take_pended_switch());
+
+        let d1 = AG_KERNEL
+            .on_context_switch(work_init.initial_sp, fatal_unreachable)
+            .unwrap();
+        assert_eq!(d1.id, idle_id);
+
+        // 5 ticks 進めると DelayFuture が起床し、チャネル送信でデータも届くこと
+        AG_KERNEL.advance_ticks(5);
+        AG_CH.try_send(0x4809).unwrap();
+        let d2 = AG_KERNEL
+            .on_context_switch(idle_init.initial_sp, fatal_unreachable)
+            .unwrap();
+        assert_eq!(d2.id, work_id);
+        assert_eq!(
+            AG_WAKE.poll_pair_if_woken(recv_fut.as_mut(), delay_fut.as_mut()),
+            Some((Poll::Ready(0x4809), Poll::Ready(())))
+        );
+
+        // 4. 非 4B 整列のバイト単位スタック消費もカナリア走査と 32-bit stack_peak_percent() で正確に観測できること
+        let extra_depth = HostArch::INITIAL_FRAME_BYTES + 27;
+        // SAFETY: `work_init.stack_top - extra_depth` は `work_stack` 内の有効なペイント済み領域を指す。
+        unsafe {
+            core::ptr::write_volatile((work_init.stack_top - extra_depth) as *mut u8, 0x77);
+        }
+        let mut snaps = [None; 4];
+        let (summary, count) = AG_KERNEL.collect_diagnostics(&mut snaps);
+        assert_eq!(count, 2);
+        assert_eq!(summary.uptime_ticks, 5);
+        let work_snap = snaps[0].unwrap();
+        assert_eq!(work_snap.stack_peak_bytes, extra_depth as u32);
+        let expected_pct = ((extra_depth as u32) * 100 / work_snap.stack_capacity_bytes) as u8;
+        assert_eq!(work_snap.stack_peak_percent(), expected_pct);
+
+        // 5. stack_peak_percent() の極端な境界値（0 容量・超過・大きな u32 値）で 64-bit 演算なしでも正確に算出されること
+        let mut edge = work_snap;
+        edge.stack_capacity_bytes = 0;
+        assert_eq!(edge.stack_peak_percent(), 0);
+        edge.stack_capacity_bytes = 100;
+        edge.stack_peak_bytes = 150;
+        assert_eq!(edge.stack_peak_percent(), 100);
+        edge.stack_capacity_bytes = 100_000_000;
+        edge.stack_peak_bytes = 50_000_000;
+        assert_eq!(edge.stack_peak_percent(), 50);
+
+        // 6. MPU / Syscall 無効化時は KernelCell の不要な 64B アライメント強制が解除されること
+        #[cfg(not(feature = "syscall"))]
+        assert!(core::mem::align_of::<KernelCell<HostArch, 4, 4>>() < 64);
     }
 }

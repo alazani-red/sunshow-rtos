@@ -5,7 +5,6 @@
 //! - 完全 `#![no_std]`・`no-alloc`（ヒープ 0 バイト）・`panic!` 不使用
 //! - CAS 命令を使わず ARMv6-M（Cortex-M0+）から ARMv8-M（Cortex-M33）まで全ターゲットで動作
 
-use core::sync::atomic::{AtomicU8, Ordering};
 use sunshow_hal::{
     AsyncI2cBus, AsyncSerialRead, AsyncSerialWrite, AsyncSpiDevice, AsyncWaitPin, DigitalInput,
     DigitalOutput, HalError, I2cBus, NonBlockingSerialHw, SpiBus, SpiDevice, SpiOperation,
@@ -230,7 +229,7 @@ impl<A: Arch, H: NonBlockingSerialHw, const TX_CAP: usize, const RX_CAP: usize> 
 
 /// EXTI 等の外部ピン割り込みとタスク内 `async/await` を直結する非同期エッジ通知チャネル。
 pub struct InterruptEdgeNotifier<A: Arch> {
-    last_edges: AtomicU8,
+    last_edges: CriticalCell<A, u8>,
     signal: AsyncSignal<A, u8>,
 }
 
@@ -246,7 +245,7 @@ impl<A: Arch> InterruptEdgeNotifier<A> {
 
     pub const fn new() -> Self {
         Self {
-            last_edges: AtomicU8::new(0),
+            last_edges: CriticalCell::new(0),
             signal: AsyncSignal::new(),
         }
     }
@@ -261,20 +260,17 @@ impl<A: Arch> InterruptEdgeNotifier<A> {
             mask |= Self::EDGE_FALLING;
         }
         if mask != 0 {
-            A::with_critical(|| {
-                let prev = self.last_edges.load(Ordering::Relaxed);
-                self.last_edges.store(prev | mask, Ordering::Release);
+            self.last_edges.with(|edges| {
+                *edges |= mask;
             });
             self.signal.signal(mask);
         }
     }
 
     fn take_matching_edge(&self, required_mask: u8) -> bool {
-        A::with_critical(|| {
-            let cur = self.last_edges.load(Ordering::Acquire);
-            if (cur & required_mask) != 0 {
-                self.last_edges
-                    .store(cur & !required_mask, Ordering::Release);
+        self.last_edges.with(|edges| {
+            if (*edges & required_mask) != 0 {
+                *edges &= !required_mask;
                 true
             } else {
                 false

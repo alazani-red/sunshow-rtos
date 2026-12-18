@@ -8,7 +8,7 @@ description = "Standard OS subsystems for sunshow-rtos (Interactive Shell, Logic
 
 [dependencies]
 sunshow-hal = { path = "../sunshow-hal" }
-sunshow-kernel = { path = "../sunshow-kernel" }
+sunshow-kernel = { path = "../sunshow-kernel", default-features = false }
 
 [lints]
 workspace = true

@@ -7,8 +7,9 @@ license.workspace = true
 description = "CPU architecture abstraction layer for sunshow-rtos (ARM Cortex-M & Host test port)"
 
 [features]
-default = []
-mpu = []
+default = ["cortex-m"]
+cortex-m = []
+mpu = ["cortex-m"]
 std-test = []
 
 [lints]

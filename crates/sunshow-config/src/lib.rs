@@ -190,6 +190,61 @@ pub struct PartitionSpec {
     pub read_only: bool,
 }
 
+/// `board.toml` の `[board].arch` から分類されるターゲット CPU アーキテクチャファミリー。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetArchFamily {
+    /// ARM Cortex-M（`armv6m`, `armv7m`, `armv7em`, `armv8m.base`, `armv8m.main`, `cortex-m*` 等）。
+    CortexM,
+    /// 32-bit RISC-V（`riscv32`, `riscv32imc`, `riscv32imac` 等）。
+    RiscV32,
+    /// 8-bit AVR（`avr`, `avr-mega0`, `avrxt` 等）。
+    Avr,
+    /// 未分類またはカスタムアーキテクチャ。
+    Other,
+}
+
+impl TargetArchFamily {
+    /// `[board].arch` 文字列からアーキテクチャファミリーを分類する（大文字小文字を区別しない）。
+    pub fn from_arch_str(arch: &str) -> Self {
+        let lower = arch.trim().to_ascii_lowercase();
+        if lower.starts_with("armv6m")
+            || lower.starts_with("armv7m")
+            || lower.starts_with("armv7em")
+            || lower.starts_with("armv8m")
+            || lower.starts_with("cortex-m")
+            || lower.starts_with("thumbv")
+        {
+            Self::CortexM
+        } else if lower.starts_with("riscv32") || lower.starts_with("rv32") {
+            Self::RiscV32
+        } else if lower == "avr" || lower.starts_with("avr-") || lower.starts_with("avrxt") {
+            Self::Avr
+        } else {
+            Self::Other
+        }
+    }
+
+    /// システムスタック最低余白（`min_msp_stack_bytes`）の許容下限およびデフォルト値を返す。
+    pub const fn stack_headroom_bounds(self, total_ram_bytes: u64) -> (u32, u32) {
+        match self {
+            Self::Avr => {
+                let min_bytes = 64u32;
+                let default_bytes = if total_ram_bytes > 512 { 128u32 } else { 64u32 };
+                (min_bytes, default_bytes)
+            }
+            Self::CortexM | Self::RiscV32 | Self::Other => {
+                let min_bytes = 256u32;
+                let default_bytes = if total_ram_bytes > 1024 {
+                    1024u32
+                } else {
+                    256u32
+                };
+                (min_bytes, default_bytes)
+            }
+        }
+    }
+}
+
 /// バリデーション完了後の構造化ボード＆OS設定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedBoardSummary {
@@ -292,6 +347,7 @@ impl RawConfig {
             .get("arch")
             .cloned()
             .unwrap_or_else(|| "unknown".into());
+        let arch_family = TargetArchFamily::from_arch_str(&arch);
         let flash_origin = parse_opt_hex_addr(board_sec, "board", "flash_origin", "0x08000000")?;
         let flash_origin_u32 = parse_u32_dec_or_hex("board", "flash_origin", &flash_origin)?;
         let flash_kb = parse_opt_u32(board_sec, "board", "flash_kb", 64)?;
@@ -324,7 +380,8 @@ impl RawConfig {
         };
 
         let total_ram_bytes = u64::from(ram_kb) * 1024;
-        let default_msp_bytes = if total_ram_bytes > 1024 { 1024u32 } else { 256u32 };
+        let (min_stack_headroom, default_msp_bytes) =
+            arch_family.stack_headroom_bounds(total_ram_bytes);
 
         let kernel = if let Some(ksec) = self.sections.get("kernel") {
             let tick_hz = parse_opt_u32(ksec, "kernel", "tick_hz", 1000)?;
@@ -353,7 +410,7 @@ impl RawConfig {
             }
             let min_msp_u32 =
                 parse_opt_u32(ksec, "kernel", "min_msp_stack_bytes", default_msp_bytes)?;
-            if min_msp_u32 < 256 || u64::from(min_msp_u32) >= total_ram_bytes {
+            if min_msp_u32 < min_stack_headroom || u64::from(min_msp_u32) >= total_ram_bytes {
                 return Err(ConfigError::InvalidValue {
                     section: "kernel".into(),
                     key: "min_msp_stack_bytes".into(),
@@ -722,7 +779,9 @@ impl RawConfig {
                     value: boot_header_bytes.to_string(),
                 })?;
             // Cortex-M VTOR は最小 128 バイト境界整列が必須。
-            if image_vtor & 0x7F != 0 {
+            if matches!(arch_family, TargetArchFamily::CortexM | TargetArchFamily::Other)
+                && image_vtor & 0x7F != 0
+            {
                 return Err(ConfigError::InvalidValue {
                     section: "board".into(),
                     key: "boot_header_bytes".into(),
@@ -748,7 +807,9 @@ impl RawConfig {
                         key: "boot_header_bytes".into(),
                         value: boot_header_bytes.to_string(),
                     })?;
-            if image_vtor & 0x7F != 0 {
+            if matches!(arch_family, TargetArchFamily::CortexM | TargetArchFamily::Other)
+                && image_vtor & 0x7F != 0
+            {
                 return Err(ConfigError::InvalidValue {
                     section: "board".into(),
                     key: "boot_header_bytes".into(),
@@ -1034,7 +1095,7 @@ impl ValidatedBoardSummary {
 
         let _ = writeln!(
             out,
-            "static BOARD_TAKEN: ::core::sync::atomic::AtomicBool = ::core::sync::atomic::AtomicBool::new(false);\n"
+            "static BOARD_TAKEN: ::sunshow_arch::PortableAtomicBool = ::sunshow_arch::PortableAtomicBool::new(false);\n"
         );
         let _ = writeln!(out, "impl BoardResources {{");
         let _ = writeln!(
@@ -1047,7 +1108,7 @@ impl ValidatedBoardSummary {
         );
         let _ = writeln!(
             out,
-            "        if ::sunshow_arch::atomic_swap_bool(&BOARD_TAKEN, true) {{"
+            "        if BOARD_TAKEN.swap(true, ::core::sync::atomic::Ordering::AcqRel) {{"
         );
         let _ = writeln!(
             out,
@@ -1283,6 +1344,25 @@ impl ValidatedBoardSummary {
         }
     }
 
+    /// このボードのターゲット CPU アーキテクチャファミリーを返す。
+    #[inline]
+    pub fn arch_family(&self) -> TargetArchFamily {
+        TargetArchFamily::from_arch_str(&self.arch)
+    }
+
+    /// ターゲットアーキテクチャに応じたリンカスクリプトを生成する。
+    ///
+    /// - ARM Cortex-M（および互換 `Other`）：`Some(sunshow_link.x)`
+    /// - AVR / RISC-V：ツールチェーン標準またはアーキテクチャ専用リンカスクリプトへ委譲するため `None`（将来拡張ポイント）
+    pub fn generate_linker_script(&self) -> Option<String> {
+        match self.arch_family() {
+            TargetArchFamily::CortexM | TargetArchFamily::Other => {
+                Some(self.generate_cortex_m_linker_script())
+            }
+            TargetArchFamily::Avr | TargetArchFamily::RiscV32 => None,
+        }
+    }
+
     /// Cortex-M ベアメタル起動用の最小リンカスクリプト（`sunshow_link.x`）を生成する。
     /// `.uninit` セクションを `.bss` ゼロクリア対象から分離し、リセットを跨ぐ `CrashRecord` 保持に対応するほか、
     /// 例外ハンドラ用 MSP スタック最低余白（`min_msp_stack_bytes`）をリンク時 `ASSERT` で強制保護する。
@@ -1421,13 +1501,13 @@ pub fn build_firmware_config(board_or_path: &str, overlay_rel_path: Option<&str>
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
     fs::write(out_dir.join("board_gen.rs"), validated.generate_rust_code())
         .expect("write OUT_DIR/board_gen.rs");
-    fs::write(out_dir.join("memory.x"), validated.generate_memory_x())
-        .expect("write OUT_DIR/memory.x");
-    fs::write(
-        out_dir.join("sunshow_link.x"),
-        validated.generate_cortex_m_linker_script(),
-    )
-    .expect("write OUT_DIR/sunshow_link.x");
+
+    if let Some(link_script) = validated.generate_linker_script() {
+        fs::write(out_dir.join("memory.x"), validated.generate_memory_x())
+            .expect("write OUT_DIR/memory.x");
+        fs::write(out_dir.join("sunshow_link.x"), link_script)
+            .expect("write OUT_DIR/sunshow_link.x");
+    }
 
     println!("cargo:rustc-link-search={}", out_dir.display());
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm") {
@@ -2093,6 +2173,89 @@ min_msp_stack_bytes = 98304
         );
         assert!(matches!(
             bad_msp.validate(),
+            Err(ConfigError::InvalidValue { ref key, .. }) if key == "min_msp_stack_bytes"
+        ));
+    }
+
+    #[test]
+    fn multi_arch_board_validation_and_portable_codegen_for_avr_and_riscv() {
+        assert_eq!(
+            TargetArchFamily::from_arch_str("armv6m"),
+            TargetArchFamily::CortexM
+        );
+        assert_eq!(
+            TargetArchFamily::from_arch_str("armv8m.main"),
+            TargetArchFamily::CortexM
+        );
+        assert_eq!(
+            TargetArchFamily::from_arch_str("riscv32imc"),
+            TargetArchFamily::RiscV32
+        );
+        assert_eq!(
+            TargetArchFamily::from_arch_str("avr-mega0"),
+            TargetArchFamily::Avr
+        );
+
+        // ATmega4809 相当（48KB Flash / 6KB SRAM）のボード定義がバリデーション・ポータブルコード生成を通過すること
+        let avr_cfg = RawConfig::parse_toml(
+            r#"
+[board]
+name = "avr_eval_4809"
+mcu = "ATmega4809"
+arch = "avr-mega0"
+flash_origin = "0x00000000"
+flash_kb = 48
+ram_origin = "0x00002800"
+ram_kb = 6
+
+[kernel]
+tick_hz = 1000
+max_tasks = 4
+max_timers = 4
+mpu_enabled = false
+min_msp_stack_bytes = 96
+
+[gpio.status_led]
+pin = "PF5"
+mode = "output_push_pull"
+
+[uart.console]
+peripheral = "USART3"
+tx = "PB0"
+rx = "PB1"
+af = 0
+baudrate = 115200
+tx_buf_bytes = 32
+rx_buf_bytes = 32
+"#,
+        )
+        .unwrap();
+
+        let avr_validated = avr_cfg.validate().unwrap();
+        assert_eq!(avr_validated.arch_family(), TargetArchFamily::Avr);
+        assert_eq!(avr_validated.kernel.min_msp_stack_bytes, 96);
+        // AVR では Cortex-M 専用リンカスクリプトを生成せずツールチェーン側へ委譲する
+        assert!(avr_validated.generate_linker_script().is_none());
+
+        // 生成 Rust コードは 8-bit AVR でもコンパイル可能な PortableAtomicBool を使用する
+        let avr_code = avr_validated.generate_rust_code();
+        assert!(avr_code.contains("::sunshow_arch::PortableAtomicBool::new(false)"));
+        assert!(avr_code.contains("BOARD_TAKEN.swap(true, ::core::sync::atomic::Ordering::AcqRel)"));
+        assert!(!avr_code.contains("::core::sync::atomic::AtomicBool"));
+
+        // AVR で 64B 未満のスタック余白は拒否されること
+        let mut avr_too_small = avr_cfg;
+        avr_too_small.apply_overlay(
+            &RawConfig::parse_toml(
+                r#"
+[kernel]
+min_msp_stack_bytes = 32
+"#,
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            avr_too_small.validate(),
             Err(ConfigError::InvalidValue { ref key, .. }) if key == "min_msp_stack_bytes"
         ));
     }
