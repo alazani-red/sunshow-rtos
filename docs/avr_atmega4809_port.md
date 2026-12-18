@@ -103,14 +103,86 @@ avr-objcopy -O ihex -R .eeprom \
   target/avr-none/release/atmega4809_fw.hex
 ```
 
-### 3.3 UPDI 書き込み（Curiosity Nano / SerialUPDI / PICkit / Atmel-ICE）
-```bash
-# 例 1: Microchip pymcuprog（Curiosity Nano オンボード nEDBG / SerialUPDI）
-pymcuprog write -t nedbg -d atmega4809 -f target/avr-none/release/atmega4809_fw.hex --erase --verify
+### 3.3 PICkit 4 による UPDI 書き込み・ハードウェアデバッグ（Neovim + Bloom + `avr-gdb`）
 
-# 例 2: avrdude 7.x+（SerialUPDI 経由）
-avrdude -c serialupdi -p m4809 -P /dev/ttyUSB0 -U flash:w:target/avr-none/release/atmega4809_fw.hex:i
+#### A. PICkit 4 ↔ ATmega4809 UPDI 結線（8-pin SIL コネクタ、DS50002751 準拠）
+Pin 1 側の `▲` マークを基準に、標準 UPDI では **Pin 2・3・4 の 3 本** を接続します（ターゲット電源は外部から供給）。
+
+| PICkit 4 ピン | 信号名 | ATmega4809 側 | 備考 |
+| :---: | :--- | :--- | :--- |
+| **Pin 2** | `TVDD` (`VTG`) | `VDD` | **必須**（ターゲット電圧センス用。未接続だと検出不可） |
+| **Pin 3** | `GND` | `GND` | 基準電位 |
+| **Pin 4** | `PGD` (`DATA`) | `UPDI` | UPDI 単線データ／デバッグ信号 |
+
+#### B. `avrdude` による単体書き込み（`cargo xtask flash-avr4809`）
+```bash
+# ビルド〜PICkit 4 (pickit4_updi) UPDI 書き込みを一括実行
+cargo xtask flash-avr4809
+
+# PICkit 4 が直前まで PIC モードだった場合は一度だけ AVR (EDBG) モードへ切替
+avrdude -c pickit4_updi -P usb -x mode=avr
+
+# その他プログラマを使う場合
+cargo xtask flash-avr4809 --programmer serialupdi --port /dev/ttyUSB0
+pymcuprog write -t nedbg -d atmega4809 -f target/avr-none/release/atmega4809_fw.hex --erase --verify
 ```
+> ※ コンテナから PICkit 4 に直接書き込む場合は `podman run ... --device=/dev/bus/usb` を付与します。Linux ホスト上で一般ユーザーからアクセスするには Microchip VID `0x04d8` 向け `udev` ルールを設定してください。
+
+#### C. Neovim + Bloom + `avr-gdb` による実機ステップデバッグ
+1. **DWARF デバッグシンボル付き ELF をビルド**（`[profile.avr-debug]` により Flash 実サイズは 8.7 KB のまま増やさず、ELF 側のみにソース行・変数シンボルを保持）：
+   ```bash
+   # 専用コンテナ利用時
+   podman run --rm -v "$(pwd):/work" -w /work localhost/sunshow-rtos-avr:latest \
+     cargo xtask build-avr4809 --debug-info
+   # 生成 ELF: target/avr-none/avr-debug/atmega4809_fw.elf
+   ```
+2. **ホスト側で `avr-gdb` と [Bloom](https://bloom.oscillate.io/) を起動**（Bloom v2 は PICkit 4 の AVR モード切替も自動実行）：
+   ```bash
+   # avr-gdb 導入（初回のみ）: Fedora は `sudo dnf install avr-gdb` / Debian は `sudo apt install gdb-avr`
+   cd examples/atmega4809_app
+   bloom    # 同ディレクトリの bloom.yaml を読み込み :1442 で GDB サーバ起動
+   ```
+   （設定雛形：[`examples/atmega4809_app/bloom.yaml`](../examples/atmega4809_app/bloom.yaml)。ペリフェラル監視 GUI が欲しい場合のみ `insight.activate_on_startup: true` に変更します。）
+3. **Neovim から接続して `load`（書き込み）＆デバッグ**：
+   - **方法 1（追加プラグイン不要・組み込み `Termdebug`）**：
+     ```vim
+     :packadd termdebug
+     :let g:termdebugger = "avr-gdb"
+     :Termdebug target/avr-none/avr-debug/atmega4809_fw.elf
+     ```
+     開いた GDB ウィンドウで以下を実行（Bloom 経由で書き込みまで完結します）：
+     ```gdb
+     target remote :1442
+     load
+     break ctrl_task_entry
+     continue
+     ```
+   - **方法 2（`nvim-dap` 利用時、`avr-gdb` 14+ のネイティブ DAP アダプタ）**：
+     ```lua
+     local dap = require("dap")
+     dap.adapters.avr_gdb = {
+       type = "executable",
+       command = "avr-gdb",
+       args = { "--interpreter=dap" },
+     }
+     dap.configurations.rust = dap.configurations.rust or {}
+     table.insert(dap.configurations.rust, {
+       name = "ATmega4809 (PICkit 4 via Bloom)",
+       type = "avr_gdb",
+       request = "attach",
+       program = "${workspaceFolder}/target/avr-none/avr-debug/atmega4809_fw.elf",
+       target = "127.0.0.1:1442",
+       cwd = "${workspaceFolder}",
+     })
+     ```
+   - **RTOS デバッグに便利な GDB 確認例**：
+     ```gdb
+     # 現在の SP / SREG と ATmega4809 CPUINT.STATUS (0x0111: bit0 = LVL0EX) を確認
+     info registers sp sreg
+     x/1bx 0x800111
+     # カーネル静的状態・タスクスタック先頭を確認
+     p sunshow_atmega4809_app::bootstrap::KERNEL
+     ```
 
 ---
 

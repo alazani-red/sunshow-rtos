@@ -1,0 +1,30 @@
+# Bloom v2 設定ファイル（MPLAB PICkit 4 + ATmega4809 UPDI + avr-gdb / Neovim 用）
+#
+# 使い方:
+#   1. リポジトリルートで DWARF 付き ELF をビルド:
+#      cargo xtask build-avr4809 --debug-info
+#   2. 本ディレクトリで Bloom GDB サーバを起動:
+#      cd examples/atmega4809_app && bloom
+#   3. Neovim (Termdebug / nvim-dap) または avr-gdb から `target remote :1442` で接続し `load` で書き込み＆デバッグ
+
+environments:
+  default:
+    shutdown_post_debug_session: false
+
+    tool:
+      name: "mplab_pickit_4"
+
+    target:
+      name: "atmega4809"
+      physical_interface: "updi"
+      hardware_breakpoints: true
+
+    server:
+      name: "avr_gdb_rsp"
+      ip_address: "127.0.0.1"
+      port: 1442
+
+# Neovim + avr-gdb のヘッドレス運用を既定としています。
+# レジスタ・GPIO・SRAM を GUI で監視したい場合は true に変更してください。
+insight:
+  activate_on_startup: false

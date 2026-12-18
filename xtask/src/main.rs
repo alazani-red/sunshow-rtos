@@ -121,7 +121,8 @@ fn main() -> ExitCode {
         "test-template" => cmd_test_template(),
         "build-f446re" => cmd_build_f446re(),
         "flash-f446re" => cmd_flash_f446re(),
-        "build-avr4809" => cmd_build_avr4809(),
+        "build-avr4809" => cmd_build_avr4809(&args[1..]),
+        "flash-avr4809" => cmd_flash_avr4809(&args[1..]),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -156,7 +157,10 @@ sunshow-rtos xtask 開発ワークフロー CLI
   cargo xtask test-template              外部アプリ用テンプレート (templates/app-starter) の独立ビルド・テスト検証
   cargo xtask build-f446re               NUCLEO-F446RE 実機書き込み用 ARM ELF / BIN をビルド
   cargo xtask flash-f446re               NUCLEO-F446RE 実機へ st-flash (--connect-under-reset) で書き込み
-  cargo xtask build-avr4809              ATmega4809 実機書き込み用 AVR ELF / Intel HEX をビルド (nightly + avr-gcc)"
+  cargo xtask build-avr4809 [--debug-info]
+                                         ATmega4809 実機用 AVR ELF / HEX をビルド (--debug-info で DWARF 付き生成)
+  cargo xtask flash-avr4809 [--programmer <p>] [--port <dev>] [--debug-info]
+                                         ATmega4809 実機へ avrdude で UPDI 書き込み (既定: pickit4_updi)"
     );
 }
 
@@ -844,20 +848,40 @@ fn cmd_flash_f446re() -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_build_avr4809() -> Result<(), String> {
+fn cmd_build_avr4809(args: &[String]) -> Result<(), String> {
+    let mut debug_info = false;
+    for arg in args {
+        match arg.as_str() {
+            "--debug-info" | "-g" => debug_info = true,
+            other => {
+                return Err(format!(
+                    "`build-avr4809` に未知の引数 `{other}` が指定されました（有効なオプション: `--debug-info` / `-g`）"
+                ));
+            }
+        }
+    }
+    build_avr4809_inner(debug_info).map(|_| ())
+}
+
+fn build_avr4809_inner(debug_info: bool) -> Result<(PathBuf, PathBuf), String> {
     let root = workspace_root();
     let target = "avr-none";
-    println!("=== ATmega4809 実機ファームウェアビルド ({target}, -C target-cpu=atmega4809) ===");
+    let profile_dir = if debug_info { "avr-debug" } else { "release" };
+    println!(
+        "=== ATmega4809 実機ファームウェアビルド ({target}, -C target-cpu=atmega4809, profile={profile_dir}) ==="
+    );
 
     let rustflags = "-C target-cpu=atmega4809 -C linker=avr-gcc -C link-arg=-mmcu=atmega4809";
-    let status = Command::new("cargo")
-        .env("RUSTFLAGS", rustflags)
+    let mut cmd = Command::new("cargo");
+    cmd.env("RUSTFLAGS", rustflags)
+        .args(["+nightly", "build", "-Z", "build-std=core"]);
+    if debug_info {
+        cmd.args(["--profile", "avr-debug"]);
+    } else {
+        cmd.arg("--release");
+    }
+    let status = cmd
         .args([
-            "+nightly",
-            "build",
-            "-Z",
-            "build-std=core",
-            "--release",
             "--target",
             target,
             "-p",
@@ -877,13 +901,13 @@ fn cmd_build_avr4809() -> Result<(), String> {
         );
     }
 
-    let release_dir = root.join("target").join(target).join("release");
-    let elf_path = if release_dir.join("atmega4809_fw.elf").is_file() {
-        release_dir.join("atmega4809_fw.elf")
+    let out_dir = root.join("target").join(target).join(profile_dir);
+    let elf_path = if out_dir.join("atmega4809_fw.elf").is_file() {
+        out_dir.join("atmega4809_fw.elf")
     } else {
-        release_dir.join("atmega4809_fw")
+        out_dir.join("atmega4809_fw")
     };
-    let hex_path = release_dir.join("atmega4809_fw.hex");
+    let hex_path = out_dir.join("atmega4809_fw.hex");
 
     if let Ok(sz_out) = Command::new("avr-size")
         .args(["--format=avr", "--mcu=atmega4809"])
@@ -914,6 +938,71 @@ fn cmd_build_avr4809() -> Result<(), String> {
         hex_path.display(),
         meta.len()
     );
+    if debug_info {
+        println!(
+            "  [OK] DWARF デバッグシンボル付き ELF: {} (Bloom + avr-gdb 用)",
+            elf_path.display()
+        );
+    }
+    Ok((elf_path, hex_path))
+}
+
+fn cmd_flash_avr4809(args: &[String]) -> Result<(), String> {
+    let mut programmer = String::from("pickit4_updi");
+    let mut port: Option<String> = None;
+    let mut debug_info = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--programmer" | "-c" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("`--programmer` に値が指定されていません".into());
+                };
+                programmer = val.clone();
+                i += 2;
+            }
+            "--port" | "-P" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("`--port` に値が指定されていません".into());
+                };
+                port = Some(val.clone());
+                i += 2;
+            }
+            "--debug-info" | "-g" => {
+                debug_info = true;
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "`flash-avr4809` に未知の引数 `{other}` が指定されました（例: `--programmer pickit4_updi --port usb --debug-info`）"
+                ));
+            }
+        }
+    }
+
+    let (_elf_path, hex_path) = build_avr4809_inner(debug_info)?;
+    println!("=== ATmega4809 実機 UPDI 書き込み (avrdude -c {programmer} -p m4809) ===");
+
+    let mut flash_arg = std::ffi::OsString::from("flash:w:");
+    flash_arg.push(hex_path.as_os_str());
+    flash_arg.push(":i");
+
+    let mut cmd = Command::new("avrdude");
+    cmd.args(["-c", &programmer, "-p", "m4809"]);
+    if let Some(ref p) = port {
+        cmd.args(["-P", p]);
+    }
+    let status = cmd
+        .arg("-U")
+        .arg(&flash_arg)
+        .status()
+        .map_err(|e| format!("`avrdude` の起動に失敗しました ({e})。`avrdude 7.x+` が導入されているか確認してください。"))?;
+    if !status.success() {
+        return Err(format!(
+            "ATmega4809 への UPDI 書き込みに失敗しました（PICkit 4 が PIC モードの場合は `avrdude -c {programmer} -P usb -x mode=avr` で AVR モードへ切り替えてください）"
+        ));
+    }
     Ok(())
 }
 

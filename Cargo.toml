@@ -37,3 +37,9 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# AVR 実機デバッグ（PICkit 4 + Bloom + avr-gdb）向け：Flash 占有を抑えつつ DWARF ソース情報を保持
+[profile.avr-debug]
+inherits = "release"
+debug = 2
+strip = "none"
