@@ -1,4 +1,5 @@
 #![no_std]
+#![cfg_attr(target_arch = "avr", feature(asm_experimental_arch))]
 //! `sunshow-arch`: CPU アーキテクチャ依存操作の抽象化レイヤ。
 //!
 //! ARM Cortex-M（ARMv6-M / v7E-M / v8-M）、ホスト PC テスト環境、および将来の

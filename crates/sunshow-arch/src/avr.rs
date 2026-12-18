@@ -3,7 +3,7 @@
 //! - **割り込み制御**：`SREG`（I/O `0x3F`）保存＋`cli` によるクリティカルセクション
 //! - **省電力待機**：`SLPCTRL` 連動の `sleep` 命令
 //! - **初期スタックフレーム（35 バイト）**：2-byte ワードアドレス `PC`（ビッグエンディアン積載）＋ `r0` ＋ `SREG` (`I=1`) ＋ `r1` (`__zero_reg__ = 0`) ＋ `r2..r31`（`r24:r25 = arg0`）
-//! - **ATmega4809 `CPUINT` 互換コンテキストスイッチ**：割り込みレベル状態（`LVL0EX`）を破損せず復元するため、割り込み許可タスクへは `reti` で復帰し、割り込み禁止タスクへは `ret` で復帰する。
+//! - **ATmega4809 `CPUINT` 互換コンテキストスイッチ**：AVRxt の `reti` は `SREG.I` を変更せず `CPUINT.STATUS.LVL0EX` のみ解除するため、割り込み許可タスクへは `clt; bld r0, 7; out SREG, r0; pop r0; sei; reti` で、割り込み禁止タスクへは `out SREG, r0; pop r0; reti` で安全に復帰する。
 
 use crate::{
     Arch, ArchError, MpuRegion, STACK_PAINT_CANARY_BYTE, TaskStackInit,
@@ -398,11 +398,16 @@ impl Arch for AvrArch {
 ///
 /// - `$on_switch`: `extern "C" fn(saved_sp: usize) -> usize`（`KernelCell::on_context_switch` をラップして次タスクの `SP` を返す）
 /// - 生成シンボル：
+///   - `pub unsafe extern "C" fn __sunshow_avr_restore_context() -> !`：共通 32 レジスタ復元＋`AVRxt` 互換 `sei; reti` / `reti` 復帰部
 ///   - `pub unsafe extern "C" fn __sunshow_avr_yield()`：スレッドコンテキストからの協調的／自発的コンテキストスイッチ
 ///   - `pub unsafe extern "C" fn __sunshow_avr_start_first_task(initial_sp: usize) -> !`：初回タスク起動
 ///
-/// 復帰時は保存済み `SREG` の `I` ビット（Bit 7）を検査し、割り込み許可タスクへは `reti`（ATmega4809 `CPUINT` レベル解除＋`I=1`＋`PC` 復帰）を、
-/// 割り込み禁止タスクへは `ret` を発行して `CPUINT.STATUS.LVL0EX` 整合性を完全に維持する。
+/// ATmega4809（AVRxt `CPUINT`）では `reti` 命令が `SREG.I` を変更せず、`CPUINT.STATUS.LVL0EX`（実行中割り込みレベル）のみを解除する。
+/// そのため復帰時は保存済み `SREG` の `I` ビット（Bit 7）を検査し、
+/// - 割り込み許可タスク（`I=1`）：`clt; bld r0, 7` で `I=0` のままフラグを `SREG` へ復元 → `pop r0` → `sei; reti`
+///   （AVR 仕様上 `sei` 直後の 1 命令 `reti` 完了まで割り込みは遅延されるため、`r0` 復元〜PC 復帰が完全にアトミック）
+/// - 割り込み禁止タスク（`I=0`）：`out 0x3F, r0` → `pop r0` → `reti`（`LVL0EX` を解除しつつ `SREG.I=0` を厳密維持）
+/// として、スレッド発スイッチ・ISR 発プリエンプションの双方で `SREG.I` と `CPUINT.STATUS.LVL0EX` の整合性を保つ。
 #[macro_export]
 macro_rules! define_avr_mega0_switch {
     (
@@ -412,6 +417,62 @@ macro_rules! define_avr_mega0_switch {
         #[unsafe(no_mangle)]
         extern "C" fn __sunshow_avr_dispatch_trampoline(saved_sp: usize) -> usize {
             $on_switch(saved_sp)
+        }
+
+        /// AVRxt（ATmega4809）共通 32 レジスタ・`SREG` 復元および `CPUINT` 互換復帰シーケンス。
+        #[cfg(target_arch = "avr")]
+        #[unsafe(naked)]
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn __sunshow_avr_restore_context() -> ! {
+            core::arch::naked_asm!(
+                "pop  r31",
+                "pop  r30",
+                "pop  r29",
+                "pop  r28",
+                "pop  r27",
+                "pop  r26",
+                "pop  r25",
+                "pop  r24",
+                "pop  r23",
+                "pop  r22",
+                "pop  r21",
+                "pop  r20",
+                "pop  r19",
+                "pop  r18",
+                "pop  r17",
+                "pop  r16",
+                "pop  r15",
+                "pop  r14",
+                "pop  r13",
+                "pop  r12",
+                "pop  r11",
+                "pop  r10",
+                "pop  r9",
+                "pop  r8",
+                "pop  r7",
+                "pop  r6",
+                "pop  r5",
+                "pop  r4",
+                "pop  r3",
+                "pop  r2",
+                "pop  r1",
+                "pop  r0",
+                "sbrs r0, 7",
+                "rjmp 2f",
+                // r0 は下位レジスタのため andi 不可。clt + bld r0, 7 で他 7 ビットを保持したまま I ビットのみ 0 化する。
+                "clt",
+                "bld  r0, 7",
+                "out  0x3F, r0",
+                "pop  r0",
+                // AVR 仕様により sei 直後の 1 命令 (reti) が完了するまで割り込みは遅延される。
+                "sei",
+                "reti",
+                "2:",
+                "out  0x3F, r0",
+                "pop  r0",
+                // AVRxt では reti は SREG.I を変更せず CPUINT.STATUS.LVL0EX のみ解除する。
+                "reti",
+            );
         }
 
         /// AVR スレッドコンテキストからの 32 レジスタ全退避・`SP` 切替・復帰トランポリン。
@@ -464,49 +525,8 @@ macro_rules! define_avr_mega0_switch {
                 // 3. 次タスクの SP を SPL/SPH へロード（割り込み禁止下のため安全）
                 "out  0x3D, r24",
                 "out  0x3E, r25",
-                // 4. 次タスクの r31..r1, SREG, r0 を復元して reti / ret で遷移
-                "pop  r31",
-                "pop  r30",
-                "pop  r29",
-                "pop  r28",
-                "pop  r27",
-                "pop  r26",
-                "pop  r25",
-                "pop  r24",
-                "pop  r23",
-                "pop  r22",
-                "pop  r21",
-                "pop  r20",
-                "pop  r19",
-                "pop  r18",
-                "pop  r17",
-                "pop  r16",
-                "pop  r15",
-                "pop  r14",
-                "pop  r13",
-                "pop  r12",
-                "pop  r11",
-                "pop  r10",
-                "pop  r9",
-                "pop  r8",
-                "pop  r7",
-                "pop  r6",
-                "pop  r5",
-                "pop  r4",
-                "pop  r3",
-                "pop  r2",
-                "pop  r1",
-                "pop  r0",
-                "sbrs r0, 7",
-                "rjmp 2f",
-                "andi r0, 0x7F",
-                "out  0x3F, r0",
-                "pop  r0",
-                "reti",
-                "2:",
-                "out  0x3F, r0",
-                "pop  r0",
-                "ret",
+                // 4. 共通コンテキスト復元シーケンスへ遷移
+                "jmp  __sunshow_avr_restore_context",
             );
         }
 
@@ -519,42 +539,86 @@ macro_rules! define_avr_mega0_switch {
                 "cli",
                 "out  0x3D, r24",
                 "out  0x3E, r25",
-                "pop  r31",
-                "pop  r30",
-                "pop  r29",
-                "pop  r28",
-                "pop  r27",
-                "pop  r26",
-                "pop  r25",
-                "pop  r24",
-                "pop  r23",
-                "pop  r22",
-                "pop  r21",
-                "pop  r20",
-                "pop  r19",
-                "pop  r18",
-                "pop  r17",
-                "pop  r16",
-                "pop  r15",
-                "pop  r14",
-                "pop  r13",
-                "pop  r12",
-                "pop  r11",
-                "pop  r10",
-                "pop  r9",
-                "pop  r8",
-                "pop  r7",
-                "pop  r6",
-                "pop  r5",
-                "pop  r4",
-                "pop  r3",
-                "pop  r2",
-                "pop  r1",
-                "pop  r0",
-                "andi r0, 0x7F",
-                "out  0x3F, r0",
-                "pop  r0",
-                "reti",
+                "jmp  __sunshow_avr_restore_context",
+            );
+        }
+    };
+}
+
+/// ATmega4809（AVRxt）向け プリエンプティブ割り込みベクタ（`TCB0_INT` 等）を生成するマクロ。
+///
+/// `extern "avr-interrupt"` から `__sunshow_avr_yield()` を呼ぶ二重退避を避け、
+/// `__sunshow_avr_yield` と同一の 35 バイト退避フレームを 1 回だけ積んだ上で Rust 側 ISR 本体を呼び出し、
+/// 戻り値が非 0（スイッチ要求あり）の場合のみ `SP` を切り替えて `__sunshow_avr_restore_context` で `reti` 復帰する。
+///
+/// - `$vector_symbol`: `avr-libc` 既定のベクタシンボル名（例：`"__vector_12"` = `TCB0_INT`）
+/// - `$isr_fn`: Rust 関数パス（シグネチャ `fn() -> bool`：スイッチ要なら `true`）
+#[macro_export]
+macro_rules! define_avr_mega0_preemptive_isr {
+    (
+        vector: $vector_symbol:literal,
+        rust_fn: $rust_fn:ident,
+        handler: $handler:path $(,)?
+    ) => {
+        #[cfg(target_arch = "avr")]
+        #[unsafe(no_mangle)]
+        extern "C" fn $rust_fn() -> u8 {
+            if $handler() { 1 } else { 0 }
+        }
+
+        #[cfg(target_arch = "avr")]
+        #[unsafe(naked)]
+        #[unsafe(export_name = $vector_symbol)]
+        pub unsafe extern "C" fn __sunshow_avr_preemptive_isr_entry() {
+            core::arch::naked_asm!(
+                // 1. __sunshow_avr_yield と 100% 同一の 35B コンテキストフレームを 1 回だけ積む
+                "push r0",
+                "in   r0, 0x3F",
+                "cli",
+                "push r0",
+                "push r1",
+                "clr  r1",
+                "push r2",
+                "push r3",
+                "push r4",
+                "push r5",
+                "push r6",
+                "push r7",
+                "push r8",
+                "push r9",
+                "push r10",
+                "push r11",
+                "push r12",
+                "push r13",
+                "push r14",
+                "push r15",
+                "push r16",
+                "push r17",
+                "push r18",
+                "push r19",
+                "push r20",
+                "push r21",
+                "push r22",
+                "push r23",
+                "push r24",
+                "push r25",
+                "push r26",
+                "push r27",
+                "push r28",
+                "push r29",
+                "push r30",
+                "push r31",
+                // 2. Rust ISR 本体を実行（戻り値 r24 != 0 ならプリエンプティブ切替）
+                concat!("call ", stringify!($rust_fn)),
+                "tst  r24",
+                "breq 1f",
+                "in   r24, 0x3D",
+                "in   r25, 0x3E",
+                "call __sunshow_avr_dispatch_trampoline",
+                "out  0x3D, r24",
+                "out  0x3E, r25",
+                "1:",
+                "jmp  __sunshow_avr_restore_context",
             );
         }
     };

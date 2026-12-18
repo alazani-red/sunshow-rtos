@@ -1,4 +1,8 @@
 #![no_std]
+#![cfg_attr(
+    target_arch = "avr",
+    feature(asm_experimental_arch, abi_avr_interrupt)
+)]
 //! `sunshow-atmega4809-app`: Microchip ATmega4809（48 KB Flash / 6 KB SRAM）向け
 //! `sunshow-rtos` 4 層クリーンアーキテクチャ・リファレンスサンプル。
 //!
@@ -307,12 +311,15 @@ pub mod bootstrap {
     pub const MAX_TASKS: usize = board::kernel_config::MAX_TASKS;
     pub const MAX_TIMERS: usize = board::kernel_config::MAX_TIMERS;
 
-    /// 6 KB SRAM 内に余裕をもって収まる静的カーネルおよびタスクスタック（合計 384 B）。
+    /// 6 KB SRAM 内に余裕をもって収まる静的カーネルおよびタスクスタック（合計 640 B）。
+    ///
+    /// 各タスクスタックには 35 B のコンテキスト退避フレームおよび `TCB0_INT` プリエンプティブ ISR
+    /// 実行フレームの余裕を持たせている（`CTRL_STACK = 384 B`, `IDLE_STACK = 256 B`）。
     pub static KERNEL: KernelCell<AvrArch, MAX_TASKS, MAX_TIMERS> = KernelCell::new();
     #[cfg(feature = "bare-metal")]
-    static mut CTRL_STACK: [u8; 256] = [0; 256];
+    static mut CTRL_STACK: [u8; 384] = [0; 384];
     #[cfg(feature = "bare-metal")]
-    static mut IDLE_STACK: [u8; 128] = [0; 128];
+    static mut IDLE_STACK: [u8; 256] = [0; 256];
 
     pub fn fatal_fault_halt(_record: CrashRecord) -> ! {
         AvrArch::disable_all_interrupts();
@@ -332,6 +339,39 @@ pub mod bootstrap {
 
     #[cfg(all(feature = "bare-metal", target_arch = "avr"))]
     sunshow_arch::define_avr_mega0_switch!(on_switch: avr_on_switch);
+
+    /// ATmega4809 `RTC_CNT` 割り込みベクタ（`iom4809.h`: `RTC_CNT_vect_num = 3` → `__vector_3`）。
+    /// Tickless Idle (`sleep`) からの比較一致起床用フラグをクリアする。
+    #[cfg(all(feature = "bare-metal", target_arch = "avr"))]
+    #[unsafe(export_name = "__vector_3")]
+    pub unsafe extern "avr-interrupt" fn __sunshow_rtc_cnt_isr() {
+        let rtc = sunshow_avr_mega0::RTC_BASE as *mut sunshow_avr_mega0::RtcRegs;
+        // SAFETY: `RTC.INTFLAGS.CMP` は Write-1-to-Clear。
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*rtc).intflags, Mega0RtcTickless::INT_CMP);
+        }
+    }
+
+    /// ATmega4809 `TCB0_INT` 割り込みベクタ（`iom4809.h`: `TCB0_INT_vect_num = 12` → `__vector_12`）。
+    /// 1 kHz システムティックを進行し、最外周 ISR 脱出時にプリエンプティブ切替要否を返す。
+    #[cfg(all(feature = "bare-metal", target_arch = "avr"))]
+    fn tcb0_tick_isr_handler() -> bool {
+        let tcb0 = TCB0_BASE as *mut sunshow_avr_mega0::TcbRegs;
+        // SAFETY: `TCB0.INTFLAGS.CAPT` は Write-1-to-Clear。
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*tcb0).intflags, 0x01);
+        }
+        sunshow_arch::avr::avr_enter_isr();
+        KERNEL.on_tick();
+        sunshow_arch::avr::avr_exit_isr_should_switch()
+    }
+
+    #[cfg(all(feature = "bare-metal", target_arch = "avr"))]
+    sunshow_arch::define_avr_mega0_preemptive_isr!(
+        vector: "__vector_12",
+        rust_fn: __sunshow_tcb0_tick_handler,
+        handler: tcb0_tick_isr_handler,
+    );
 
     #[cfg(all(feature = "bare-metal", not(test)))]
     #[panic_handler]
@@ -409,14 +449,16 @@ pub mod bootstrap {
 
         // SAFETY: 静的タスクスタック領域を初期化時に一度だけ排他構築する。
         let ctrl_init = unsafe {
-            let stack_slice = core::slice::from_raw_parts_mut((&raw mut CTRL_STACK).cast::<u8>(), 256);
+            let stack_slice =
+                core::slice::from_raw_parts_mut((&raw mut CTRL_STACK).cast::<u8>(), 384);
             prepare_arch_task_stack::<AvrArch>(stack_slice, ctrl_task_entry, 8)
         }
         .unwrap_or_else(|_| fatal_fault_halt(CrashRecord::empty()));
 
         let idle_init = unsafe {
-            let stack_slice = core::slice::from_raw_parts_mut((&raw mut IDLE_STACK).cast::<u8>(), 128);
-            prepare_arch_task_stack::<AvrArch>(stack_slice, avr_idle_entry, 0)
+            let stack_slice =
+                core::slice::from_raw_parts_mut((&raw mut IDLE_STACK).cast::<u8>(), 256);
+            prepare_arch_task_stack::<AvrArch>(stack_slice, avr_idle_entry, 8)
         }
         .unwrap_or_else(|_| fatal_fault_halt(CrashRecord::empty()));
 

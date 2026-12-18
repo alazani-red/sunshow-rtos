@@ -121,6 +121,7 @@ fn main() -> ExitCode {
         "test-template" => cmd_test_template(),
         "build-f446re" => cmd_build_f446re(),
         "flash-f446re" => cmd_flash_f446re(),
+        "build-avr4809" => cmd_build_avr4809(),
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -154,7 +155,8 @@ sunshow-rtos xtask 開発ワークフロー CLI
   cargo xtask test-qemu                  QEMU Cortex-M33 上で MPU/PSPLIM/Watchdog 3種フォルト自動復旧 E2E テストを実行
   cargo xtask test-template              外部アプリ用テンプレート (templates/app-starter) の独立ビルド・テスト検証
   cargo xtask build-f446re               NUCLEO-F446RE 実機書き込み用 ARM ELF / BIN をビルド
-  cargo xtask flash-f446re               NUCLEO-F446RE 実機へ st-flash (--connect-under-reset) で書き込み"
+  cargo xtask flash-f446re               NUCLEO-F446RE 実機へ st-flash (--connect-under-reset) で書き込み
+  cargo xtask build-avr4809              ATmega4809 実機書き込み用 AVR ELF / Intel HEX をビルド (nightly + avr-gcc)"
     );
 }
 
@@ -839,6 +841,79 @@ fn cmd_flash_f446re() -> Result<(), String> {
     if !status.success() {
         return Err("NUCLEO-F446RE への Flash 書き込みに失敗しました".into());
     }
+    Ok(())
+}
+
+fn cmd_build_avr4809() -> Result<(), String> {
+    let root = workspace_root();
+    let target = "avr-none";
+    println!("=== ATmega4809 実機ファームウェアビルド ({target}, -C target-cpu=atmega4809) ===");
+
+    let rustflags = "-C target-cpu=atmega4809 -C linker=avr-gcc -C link-arg=-mmcu=atmega4809";
+    let status = Command::new("cargo")
+        .env("RUSTFLAGS", rustflags)
+        .args([
+            "+nightly",
+            "build",
+            "-Z",
+            "build-std=core",
+            "--release",
+            "--target",
+            target,
+            "-p",
+            "sunshow-atmega4809-app",
+            "--bin",
+            "atmega4809_fw",
+            "--features",
+            "bare-metal",
+        ])
+        .current_dir(&root)
+        .status()
+        .map_err(|e| format!("`cargo +nightly build` の起動に失敗: {e}"))?;
+    if !status.success() {
+        return Err(
+            "ATmega4809 向け AVR ELF ビルドに失敗しました（`.devcontainer/Dockerfile.avr` 環境または nightly + rust-src + avr-gcc を確認してください）"
+                .into(),
+        );
+    }
+
+    let release_dir = root.join("target").join(target).join("release");
+    let elf_path = if release_dir.join("atmega4809_fw.elf").is_file() {
+        release_dir.join("atmega4809_fw.elf")
+    } else {
+        release_dir.join("atmega4809_fw")
+    };
+    let hex_path = release_dir.join("atmega4809_fw.hex");
+
+    if let Ok(sz_out) = Command::new("avr-size")
+        .args(["--format=avr", "--mcu=atmega4809"])
+        .arg(&elf_path)
+        .output()
+        && sz_out.status.success()
+    {
+        print!("{}", String::from_utf8_lossy(&sz_out.stdout));
+    } else if let Ok(sz_out) = Command::new("avr-size").arg(&elf_path).output()
+        && sz_out.status.success()
+    {
+        print!("{}", String::from_utf8_lossy(&sz_out.stdout));
+    }
+
+    let objcopy_status = Command::new("avr-objcopy")
+        .args(["-O", "ihex", "-R", ".eeprom"])
+        .arg(&elf_path)
+        .arg(&hex_path)
+        .status()
+        .map_err(|e| format!("`avr-objcopy` の実行に失敗: {e}"))?;
+    if !objcopy_status.success() {
+        return Err("AVR ELF から Intel HEX (.hex) への変換に失敗しました".into());
+    }
+
+    let meta = fs::metadata(&hex_path).map_err(|e| format!("生成 .hex の確認に失敗: {e}"))?;
+    println!(
+        "  [OK] ATmega4809 実機イメージ生成完了: {} ({} bytes)",
+        hex_path.display(),
+        meta.len()
+    );
     Ok(())
 }
 
