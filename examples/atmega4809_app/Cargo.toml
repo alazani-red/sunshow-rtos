@@ -1,0 +1,32 @@
+[package]
+name = "sunshow-atmega4809-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Reference ATmega4809 (megaAVR 0-series) firmware demonstrating AvrArch, sunshow-kernel (--no-default-features), Tickless RTC, and Interactive Shell"
+
+[[bin]]
+name = "atmega4809_fw"
+path = "src/bin/atmega4809_fw.rs"
+required-features = ["bare-metal"]
+test = false
+bench = false
+
+[features]
+default = []
+bare-metal = []
+
+[dependencies]
+sunshow-arch = { path = "../../crates/sunshow-arch", default-features = false, features = ["avr"] }
+sunshow-avr-mega0 = { path = "../../crates/sunshow-avr-mega0" }
+sunshow-hal = { path = "../../crates/sunshow-hal" }
+sunshow-kernel = { path = "../../crates/sunshow-kernel", default-features = false }
+sunshow-subsys = { path = "../../crates/sunshow-subsys" }
+
+[build-dependencies]
+sunshow-config = { path = "../../crates/sunshow-config" }
+
+[lints]
+workspace = true

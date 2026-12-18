@@ -9,6 +9,7 @@ description = "CPU architecture abstraction layer for sunshow-rtos (ARM Cortex-M
 [features]
 default = ["cortex-m"]
 cortex-m = []
+avr = []
 mpu = ["cortex-m"]
 std-test = []
 

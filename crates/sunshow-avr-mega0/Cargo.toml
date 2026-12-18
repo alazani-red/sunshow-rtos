@@ -1,0 +1,14 @@
+[package]
+name = "sunshow-avr-mega0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Microchip megaAVR 0-series (ATmega4809 / DS40002016) zero-dependency register-level HAL drivers for sunshow-rtos"
+
+[dependencies]
+sunshow-arch = { path = "../sunshow-arch", default-features = false, features = ["avr"] }
+sunshow-hal = { path = "../sunshow-hal" }
+
+[lints]
+workspace = true

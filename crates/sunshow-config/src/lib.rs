@@ -1442,6 +1442,9 @@ ASSERT(_euninit + {} <= _stack_start, \"sunshow-rtos: RAM overflow - insufficien
 /// 標準評価ボード名（`"qemu_mps2_an505"`, `"nucleo_f446re"` 等）を直接指定できる。
 pub fn builtin_board_toml(board_name: &str) -> Option<&'static str> {
     match board_name {
+        "atmega4809_curiosity_nano" => Some(include_str!(
+            "../../../boards/atmega4809_curiosity_nano/board.toml"
+        )),
         "nucleo_f401re" => Some(include_str!("../../../boards/nucleo_f401re/board.toml")),
         "nucleo_f446re" => Some(include_str!("../../../boards/nucleo_f446re/board.toml")),
         "nucleo_u5a5zj_q" => Some(include_str!("../../../boards/nucleo_u5a5zj_q/board.toml")),
@@ -1856,6 +1859,7 @@ ram_kb = 256
     #[test]
     fn all_builtin_boards_parse_and_validate() {
         for name in [
+            "atmega4809_curiosity_nano",
             "nucleo_f401re",
             "nucleo_f446re",
             "nucleo_u5a5zj_q",

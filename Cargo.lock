@@ -7,6 +7,26 @@ name = "sunshow-arch"
 version = "0.1.0+0"
 
 [[package]]
+name = "sunshow-atmega4809-app"
+version = "0.1.0+0"
+dependencies = [
+ "sunshow-arch",
+ "sunshow-avr-mega0",
+ "sunshow-config",
+ "sunshow-hal",
+ "sunshow-kernel",
+ "sunshow-subsys",
+]
+
+[[package]]
+name = "sunshow-avr-mega0"
+version = "0.1.0+0"
+dependencies = [
+ "sunshow-arch",
+ "sunshow-hal",
+]
+
+[[package]]
 name = "sunshow-config"
 version = "0.1.0+0"
 

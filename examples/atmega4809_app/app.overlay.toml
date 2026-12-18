@@ -1,0 +1,7 @@
+# ATmega4809 サンプル用 Overlay（6 KB SRAM に最適化したタスク・タイマ構成）
+
+[kernel]
+max_tasks = 4
+max_timers = 4
+tickless_idle = true
+min_msp_stack_bytes = 96

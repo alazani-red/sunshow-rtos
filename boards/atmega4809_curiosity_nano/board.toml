@@ -1,0 +1,61 @@
+# Microchip ATmega4809 Curiosity Nano (DM320115 / megaAVR 0-series) ベースボード定義
+
+[board]
+name = "atmega4809_curiosity_nano"
+mcu = "ATmega4809"
+arch = "avr-mega0"
+flash_origin = "0x00000000"
+flash_kb = 48
+ram_origin = "0x00002800"
+ram_kb = 6
+
+[kernel]
+tick_hz = 1000
+max_tasks = 4
+max_timers = 4
+mpu_enabled = false
+tickless_idle = true
+heap_bytes = 0
+min_msp_stack_bytes = 96
+
+[watchdog]
+enabled = true
+hw_timeout_ms = 2048
+task_default_timeout_ticks = 1000
+
+[gpio.user_led]
+pin = "PF5"
+mode = "output_push_pull"
+active = "low"
+
+[gpio.user_button]
+pin = "PF6"
+mode = "input_pull_up"
+active = "low"
+irq_edge = "falling"
+
+[uart.console]
+peripheral = "USART3"
+tx = "PB0"
+rx = "PB1"
+af = 0
+baudrate = 115200
+tx_buf_bytes = 32
+rx_buf_bytes = 32
+
+[spi.spi0]
+peripheral = "SPI0"
+sck = "PA6"
+mosi = "PA4"
+miso = "PA5"
+cs = "PA7"
+af = 0
+mode = 0
+freq_hz = 5000000
+
+[i2c.twi0]
+peripheral = "TWI0"
+scl = "PA3"
+sda = "PA2"
+af = 0
+freq_hz = 100000

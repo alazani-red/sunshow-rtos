@@ -9,8 +9,13 @@ extern crate std;
 
 #[cfg(feature = "cortex-m")]
 pub mod armv8m_mpu;
+#[cfg(feature = "avr")]
+pub mod avr;
 #[cfg(feature = "cortex-m")]
 pub mod cortex_m;
+
+#[cfg(feature = "avr")]
+pub use avr::AvrArch;
 
 #[cfg(not(target_has_atomic = "8"))]
 use core::cell::UnsafeCell;
@@ -23,6 +28,7 @@ use core::sync::atomic::Ordering;
 /// 現在のコンパイルターゲットに応じた最小クリティカルセクション（割り込みマスク）内でクロージャを実行する。
 ///
 /// - ARM Cortex-M（`target_arch = "arm"` かつ `cortex-m` feature 有効）：`CortexMArch::with_critical`
+/// - 8-bit AVR（`target_arch = "avr"` かつ `avr` feature 有効）：`AvrArch::with_critical`
 /// - その他のターゲット／ホストテスト環境：[`HostArch::with_critical`]
 #[inline]
 pub fn with_target_critical<R>(f: impl FnOnce() -> R) -> R {
@@ -30,7 +36,14 @@ pub fn with_target_critical<R>(f: impl FnOnce() -> R) -> R {
     {
         CortexMArch::with_critical(f)
     }
-    #[cfg(not(all(target_arch = "arm", feature = "cortex-m")))]
+    #[cfg(all(target_arch = "avr", feature = "avr"))]
+    {
+        avr::AvrArch::with_critical(f)
+    }
+    #[cfg(not(any(
+        all(target_arch = "arm", feature = "cortex-m"),
+        all(target_arch = "avr", feature = "avr")
+    )))]
     {
         HostArch::with_critical(f)
     }
@@ -385,7 +398,14 @@ pub fn default_task_exit_trap() -> ! {
         {
             CortexMArch::wait_for_interrupt();
         }
-        #[cfg(not(all(target_arch = "arm", feature = "cortex-m")))]
+        #[cfg(all(target_arch = "avr", feature = "avr"))]
+        {
+            avr::AvrArch::wait_for_interrupt();
+        }
+        #[cfg(not(any(
+            all(target_arch = "arm", feature = "cortex-m"),
+            all(target_arch = "avr", feature = "avr")
+        )))]
         {
             core::hint::spin_loop();
         }
