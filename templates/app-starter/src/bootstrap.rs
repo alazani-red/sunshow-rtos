@@ -118,7 +118,7 @@ fn dispatch_byte(
     if let LineEditOutcome::Submitted(len) = editor.feed_byte(byte, true, console)? {
         if let Some(line) = editor.take_submitted(len) {
             let cmds = build_app_commands();
-            let shell: InteractiveShell<'_, AppShellContext<'_, AppUseCase>, 64, 6> =
+            let shell: InteractiveShell<'_, AppShellContext<'_, AppUseCase>, 0, 6, 0> =
                 InteractiveShell::new(&cmds);
             let mut ctx = AppShellContext {
                 port: usecase,

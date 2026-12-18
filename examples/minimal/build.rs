@@ -44,4 +44,15 @@ fn main() {
     fs::write(out_dir.join("board_gen.rs"), validated.generate_rust_code())
         .expect("write board_gen.rs");
     fs::write(out_dir.join("memory.x"), validated.generate_memory_x()).expect("write memory.x");
+    fs::write(
+        out_dir.join("sunshow_link.x"),
+        validated.generate_cortex_m_linker_script(),
+    )
+    .expect("write sunshow_link.x");
+
+    println!("cargo:rustc-link-search={}", out_dir.display());
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm") {
+        println!("cargo:rustc-link-arg-bins=-Tsunshow_link.x");
+        println!("cargo:rustc-link-arg-bins=--nmagic");
+    }
 }

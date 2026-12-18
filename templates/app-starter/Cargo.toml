@@ -22,6 +22,8 @@ default = []
 bare-metal = ["sunshow-arch/mpu"]
 
 [dependencies]
+# NOTE: sunshow-rtos is pre-1.0 (0.x); `main` may introduce breaking API/schema changes.
+# Pin to `rev = "<commit-sha>"` (or a release `tag`) if you want repeatable builds.
 sunshow-arch = { git = "https://github.com/alazani-red/sunshow-rtos.git", branch = "main" }
 sunshow-hal = { git = "https://github.com/alazani-red/sunshow-rtos.git", branch = "main" }
 sunshow-kernel = { git = "https://github.com/alazani-red/sunshow-rtos.git", branch = "main" }

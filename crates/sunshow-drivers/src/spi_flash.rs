@@ -4,9 +4,39 @@
 //! - [`JedecFlashVolume`] により 256B ページ境界折り返しを自動分割保護した [`sunshow_hal::NorFlash`] / [`sunshow_hal::AsyncNorFlash`] を実装
 //! - OTA ファームウェア格納や不揮発ログ保存の基盤として利用可能（`no-alloc`・`no-panic`）
 
+use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll};
 use sunshow_hal::{
     AsyncNorFlash, AsyncSpiDevice, HalError, NorFlash, SpiDevice, SpiOperation,
 };
+
+/// `wait_ready_async` の各ビジー確認反復間で 1 回だけ `Poll::Pending` を返し、
+/// 共有 SPI バスの待機コルーチンや同一タスク内の兄弟コルーチンへ実行権を譲るゼロコスト Future。
+struct YieldOnce {
+    yielded: bool,
+}
+
+impl YieldOnce {
+    #[inline]
+    const fn new() -> Self {
+        Self { yielded: false }
+    }
+}
+
+impl Future for YieldOnce {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.yielded {
+            Poll::Ready(())
+        } else {
+            self.yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
 
 const CMD_WRITE_STATUS_ENABLE: u8 = 0x06;
 const CMD_READ_STATUS_1: u8 = 0x05;
@@ -112,8 +142,26 @@ impl JedecSpiFlash {
     }
 
     /// Flash 内部の書き込み・消去 `BUSY` ビットがクリアされるまで上限回数内で非同期確認する。
+    ///
+    /// 各ステータス確認トランザクション完了後に SPI バスロックを解放した状態で協調イールド（`Poll::Pending`）を行うため、
+    /// セクタ消去中も同一 SPI バス上の他スレーブ通信や兄弟 `async` コルーチンを餓死させない。
     pub async fn wait_ready_async<D: AsyncSpiDevice>(&self, dev: &mut D) -> Result<(), HalError> {
-        for _ in 0..self.max_busy_polls {
+        self.wait_ready_with_delay_async(dev, YieldOnce::new).await
+    }
+
+    /// 任意の非同期遅延クロージャ `delay_fn`（例: `|| KERNEL.delay_ticks(1)` や `|| syscall_delay_ticks(1)`）を
+    /// 各ビジーポーリング間に挟みながら `BUSY` ビットのクリアを待機する（CPU スピン 0・Tickless `WFI` 連動可能）。
+    pub async fn wait_ready_with_delay_async<D, F, Fut>(
+        &self,
+        dev: &mut D,
+        mut delay_fn: F,
+    ) -> Result<(), HalError>
+    where
+        D: AsyncSpiDevice,
+        F: FnMut() -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        for poll_idx in 0..self.max_busy_polls {
             let mut sr1 = [0u8; 1];
             dev.transaction(&mut [
                 SpiOperation::Write(&[CMD_READ_STATUS_1]),
@@ -123,8 +171,32 @@ impl JedecSpiFlash {
             if (sr1[0] & SR1_BUSY) == 0 {
                 return Ok(());
             }
+            if poll_idx + 1 < self.max_busy_polls {
+                delay_fn().await;
+            }
         }
         Err(HalError::Timeout)
+    }
+
+    /// 任意の非同期ポーリング間隔 `delay_fn` を用いて 4 KB セクタを非同期消去する。
+    pub async fn erase_sector_4k_with_delay_async<D, F, Fut>(
+        &self,
+        dev: &mut D,
+        sector_addr: u32,
+        delay_fn: F,
+    ) -> Result<(), HalError>
+    where
+        D: AsyncSpiDevice,
+        F: FnMut() -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        if sector_addr > 0x00FF_FFFF || !(sector_addr as usize).is_multiple_of(Self::SECTOR_SIZE) {
+            return Err(HalError::InvalidConfig);
+        }
+        dev.write(&[CMD_WRITE_STATUS_ENABLE]).await?;
+        let hdr = Self::cmd_and_addr24(CMD_SECTOR_ERASE_4K, sector_addr);
+        dev.write(&hdr).await?;
+        self.wait_ready_with_delay_async(dev, delay_fn).await
     }
 
     /// 4 KB セクタ（`SECTOR_SIZE` 整列アドレス）を非同期消去する。
@@ -133,22 +205,23 @@ impl JedecSpiFlash {
         dev: &mut D,
         sector_addr: u32,
     ) -> Result<(), HalError> {
-        if sector_addr > 0x00FF_FFFF || !(sector_addr as usize).is_multiple_of(Self::SECTOR_SIZE) {
-            return Err(HalError::InvalidConfig);
-        }
-        dev.write(&[CMD_WRITE_STATUS_ENABLE]).await?;
-        let hdr = Self::cmd_and_addr24(CMD_SECTOR_ERASE_4K, sector_addr);
-        dev.write(&hdr).await?;
-        self.wait_ready_async(dev).await
+        self.erase_sector_4k_with_delay_async(dev, sector_addr, YieldOnce::new)
+            .await
     }
 
-    /// 単一ページ境界を跨がない範囲（最大 256 バイト）のデータを非同期ページプログラムする。
-    pub async fn write_page_async<D: AsyncSpiDevice>(
+    /// 任意の非同期ポーリング間隔 `delay_fn` を用いて単一ページ内データを非同期ページプログラムする。
+    pub async fn write_page_with_delay_async<D, F, Fut>(
         &self,
         dev: &mut D,
         addr: u32,
         data: &[u8],
-    ) -> Result<(), HalError> {
+        delay_fn: F,
+    ) -> Result<(), HalError>
+    where
+        D: AsyncSpiDevice,
+        F: FnMut() -> Fut,
+        Fut: Future<Output = ()>,
+    {
         if data.is_empty() || data.len() > Self::PAGE_SIZE || addr > 0x00FF_FFFF {
             return Err(HalError::InvalidConfig);
         }
@@ -161,7 +234,18 @@ impl JedecSpiFlash {
         let hdr = Self::cmd_and_addr24(CMD_PAGE_PROGRAM, addr);
         dev.transaction(&mut [SpiOperation::Write(&hdr), SpiOperation::Write(data)])
             .await?;
-        self.wait_ready_async(dev).await
+        self.wait_ready_with_delay_async(dev, delay_fn).await
+    }
+
+    /// 単一ページ境界を跨がない範囲（最大 256 バイト）のデータを非同期ページプログラムする。
+    pub async fn write_page_async<D: AsyncSpiDevice>(
+        &self,
+        dev: &mut D,
+        addr: u32,
+        data: &[u8],
+    ) -> Result<(), HalError> {
+        self.write_page_with_delay_async(dev, addr, data, YieldOnce::new)
+            .await
     }
 
     /// 同期 [`SpiDevice`] 経由で 24-bit アドレス `addr` から `out` スライスへデータを読み出す。
@@ -421,16 +505,40 @@ mod tests {
         }
     }
 
-    fn poll_ready<F: core::future::Future>(mut fut: core::pin::Pin<&mut F>) -> F::Output {
+    fn poll_to_completion_with_yields<F: core::future::Future>(
+        mut fut: core::pin::Pin<&mut F>,
+    ) -> (F::Output, usize) {
+        use core::sync::atomic::{AtomicBool, Ordering};
         use core::task::{Context, RawWaker, RawWakerVTable, Waker};
-        const VTABLE: RawWakerVTable =
-            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+
+        static WOKEN: AtomicBool = AtomicBool::new(false);
+        const VTABLE: RawWakerVTable = RawWakerVTable::new(
+            |p| RawWaker::new(p, &VTABLE),
+            |_| WOKEN.store(true, Ordering::SeqCst),
+            |_| WOKEN.store(true, Ordering::SeqCst),
+            |_| {},
+        );
         let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
         let mut cx = Context::from_waker(&waker);
-        match fut.as_mut().poll(&mut cx) {
-            Poll::Ready(v) => v,
-            Poll::Pending => panic!("mock future must resolve immediately"),
+        let mut yields = 0usize;
+        for _ in 0..64 {
+            WOKEN.store(false, Ordering::SeqCst);
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(v) => return (v, yields),
+                Poll::Pending => {
+                    assert!(
+                        WOKEN.load(Ordering::SeqCst),
+                        "cooperative yield must self-wake or arm timer"
+                    );
+                    yields += 1;
+                }
+            }
         }
+        panic!("future exceeded expected cooperative yield bound");
+    }
+
+    fn poll_ready<F: core::future::Future>(fut: core::pin::Pin<&mut F>) -> F::Output {
+        poll_to_completion_with_yields(fut).0
     }
 
     #[test]
@@ -457,12 +565,29 @@ mod tests {
             Err(HalError::InvalidConfig)
         );
 
-        // 正当なページ書き込み（WREN -> 0x02 + addr + data -> SR1 BUSY ポーリング完了）
-        assert_eq!(
-            poll_ready(pin!(flash.write_page_async(&mut dev, 0x0000_1000, &[0x11, 0x22]))),
-            Ok(())
-        );
+        // 正当なページ書き込み（busy_polls_left=2 の間、スピン独占せず正確に 2 回協調イールドして完了すること！）
+        let (write_res, yield_count) =
+            poll_to_completion_with_yields(pin!(flash.write_page_async(
+                &mut dev,
+                0x0000_1000,
+                &[0x11, 0x22]
+            )));
+        assert_eq!(write_res, Ok(()));
+        assert_eq!(yield_count, 2);
         assert_eq!(dev.busy_polls_left, 0);
+
+        // カスタムタイマ遅延フック (wait_ready_with_delay_async) でも指定回数スリープ関数が呼ばれることを検証
+        dev.busy_polls_left = 3;
+        let mut delay_calls = 0usize;
+        let (erase_res, custom_yields) = poll_to_completion_with_yields(pin!(
+            flash.erase_sector_4k_with_delay_async(&mut dev, 0x0000_2000, || {
+                delay_calls += 1;
+                YieldOnce::new()
+            })
+        ));
+        assert_eq!(erase_res, Ok(()));
+        assert_eq!(delay_calls, 3);
+        assert_eq!(custom_yields, 3);
 
         let mut rd = [0u8; 4];
         poll_ready(pin!(flash.read_data_async(&mut dev, 0x0000_1000, &mut rd))).unwrap();

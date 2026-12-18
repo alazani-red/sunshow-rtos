@@ -94,6 +94,13 @@ pub enum GpioModeSpec {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpioPullSpec {
+    None,
+    PullUp,
+    PullDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpioIrqEdgeSpec {
     None,
     Rising,
@@ -107,6 +114,7 @@ pub struct GpioSpec {
     pub port: char,
     pub pin_num: u8,
     pub mode: GpioModeSpec,
+    pub pull: GpioPullSpec,
     pub active_high: bool,
     pub irq_edge: GpioIrqEdgeSpec,
     pub irqn: Option<u8>,
@@ -163,6 +171,7 @@ pub struct KernelSpec {
     pub mpu_enabled: bool,
     pub tickless_idle: bool,
     pub heap_bytes: usize,
+    pub min_msp_stack_bytes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +200,8 @@ pub struct ValidatedBoardSummary {
     pub flash_kb: u32,
     pub ram_origin: String,
     pub ram_kb: u32,
+    pub boot_partition: Option<String>,
+    pub boot_header_bytes: u32,
     pub kernel: KernelSpec,
     pub watchdog: WatchdogSpec,
     pub gpios: Vec<GpioSpec>,
@@ -282,9 +293,38 @@ impl RawConfig {
             .cloned()
             .unwrap_or_else(|| "unknown".into());
         let flash_origin = parse_opt_hex_addr(board_sec, "board", "flash_origin", "0x08000000")?;
+        let flash_origin_u32 = parse_u32_dec_or_hex("board", "flash_origin", &flash_origin)?;
         let flash_kb = parse_opt_u32(board_sec, "board", "flash_kb", 64)?;
         let ram_origin = parse_opt_hex_addr(board_sec, "board", "ram_origin", "0x20000000")?;
         let ram_kb = parse_opt_u32(board_sec, "board", "ram_kb", 16)?;
+        if flash_kb == 0 {
+            return Err(ConfigError::InvalidValue {
+                section: "board".into(),
+                key: "flash_kb".into(),
+                value: "0".into(),
+            });
+        }
+        if ram_kb == 0 {
+            return Err(ConfigError::InvalidValue {
+                section: "board".into(),
+                key: "ram_kb".into(),
+                value: "0".into(),
+            });
+        }
+        let boot_partition = if let Some(bp) = board_sec.get("boot_partition") {
+            validate_ident("board", bp)?;
+            Some(bp.clone())
+        } else {
+            None
+        };
+        let boot_header_bytes = if let Some(raw_hdr) = board_sec.get("boot_header_bytes") {
+            parse_u32_dec_or_hex("board", "boot_header_bytes", raw_hdr)?
+        } else {
+            0
+        };
+
+        let total_ram_bytes = u64::from(ram_kb) * 1024;
+        let default_msp_bytes = if total_ram_bytes > 1024 { 1024u32 } else { 256u32 };
 
         let kernel = if let Some(ksec) = self.sections.get("kernel") {
             let tick_hz = parse_opt_u32(ksec, "kernel", "tick_hz", 1000)?;
@@ -311,6 +351,15 @@ impl RawConfig {
                     value: "0".into(),
                 });
             }
+            let min_msp_u32 =
+                parse_opt_u32(ksec, "kernel", "min_msp_stack_bytes", default_msp_bytes)?;
+            if min_msp_u32 < 256 || u64::from(min_msp_u32) >= total_ram_bytes {
+                return Err(ConfigError::InvalidValue {
+                    section: "kernel".into(),
+                    key: "min_msp_stack_bytes".into(),
+                    value: min_msp_u32.to_string(),
+                });
+            }
             KernelSpec {
                 tick_hz,
                 max_tasks,
@@ -318,8 +367,16 @@ impl RawConfig {
                 mpu_enabled: parse_opt_bool(ksec, "kernel", "mpu_enabled", false)?,
                 tickless_idle: parse_opt_bool(ksec, "kernel", "tickless_idle", false)?,
                 heap_bytes: parse_opt_u32(ksec, "kernel", "heap_bytes", 0)? as usize,
+                min_msp_stack_bytes: min_msp_u32 as usize,
             }
         } else {
+            if u64::from(default_msp_bytes) >= total_ram_bytes {
+                return Err(ConfigError::InvalidValue {
+                    section: "board".into(),
+                    key: "ram_kb".into(),
+                    value: ram_kb.to_string(),
+                });
+            }
             KernelSpec {
                 tick_hz: 1000,
                 max_tasks: 8,
@@ -327,6 +384,7 @@ impl RawConfig {
                 mpu_enabled: false,
                 tickless_idle: false,
                 heap_bytes: 0,
+                min_msp_stack_bytes: default_msp_bytes as usize,
             }
         };
 
@@ -378,19 +436,36 @@ impl RawConfig {
                 validate_ident(sec_name, gpio_name)?;
                 let pin = get_required(kv, sec_name, "pin")?;
                 let (port, pin_num) = register_pin(&mut pin_owners, sec_name, pin)?;
-                let mode = match kv.get("mode").map(String::as_str).unwrap_or("output_push_pull") {
-                    "output_push_pull" => GpioModeSpec::OutputPushPull,
-                    "output_open_drain" => GpioModeSpec::OutputOpenDrain,
-                    "input" | "input_pull_up" | "input_pull_down" | "input_floating" => {
-                        GpioModeSpec::Input
+                let (mode, mode_pull) =
+                    match kv.get("mode").map(String::as_str).unwrap_or("output_push_pull") {
+                        "output_push_pull" => (GpioModeSpec::OutputPushPull, GpioPullSpec::None),
+                        "output_open_drain" => (GpioModeSpec::OutputOpenDrain, GpioPullSpec::None),
+                        "input" | "input_floating" => (GpioModeSpec::Input, GpioPullSpec::None),
+                        "input_pull_up" => (GpioModeSpec::Input, GpioPullSpec::PullUp),
+                        "input_pull_down" => (GpioModeSpec::Input, GpioPullSpec::PullDown),
+                        other => {
+                            return Err(ConfigError::InvalidValue {
+                                section: sec_name.clone(),
+                                key: "mode".into(),
+                                value: other.into(),
+                            });
+                        }
+                    };
+                let pull = if let Some(raw_pull) = kv.get("pull") {
+                    match raw_pull.as_str() {
+                        "none" | "floating" => GpioPullSpec::None,
+                        "up" | "pull_up" => GpioPullSpec::PullUp,
+                        "down" | "pull_down" => GpioPullSpec::PullDown,
+                        other => {
+                            return Err(ConfigError::InvalidValue {
+                                section: sec_name.clone(),
+                                key: "pull".into(),
+                                value: other.into(),
+                            });
+                        }
                     }
-                    other => {
-                        return Err(ConfigError::InvalidValue {
-                            section: sec_name.clone(),
-                            key: "mode".into(),
-                            value: other.into(),
-                        });
-                    }
+                } else {
+                    mode_pull
                 };
                 let active_high = match kv.get("active").map(String::as_str).unwrap_or("high") {
                     "high" => true,
@@ -422,6 +497,7 @@ impl RawConfig {
                     port,
                     pin_num,
                     mode,
+                    pull,
                     active_high,
                     irq_edge,
                     irqn,
@@ -618,6 +694,71 @@ impl RawConfig {
             }
         }
 
+        if let Some(ref bp_name) = boot_partition {
+            let Some(part) = partitions
+                .iter()
+                .find(|p| p.name == *bp_name && p.storage == "internal_flash")
+            else {
+                return Err(ConfigError::InvalidValue {
+                    section: "board".into(),
+                    key: "boot_partition".into(),
+                    value: bp_name.clone(),
+                });
+            };
+            let part_bytes = part.size_kb * 1024;
+            if boot_header_bytes >= part_bytes {
+                return Err(ConfigError::InvalidValue {
+                    section: "board".into(),
+                    key: "boot_header_bytes".into(),
+                    value: boot_header_bytes.to_string(),
+                });
+            }
+            let image_vtor = flash_origin_u32
+                .checked_add(part.offset)
+                .and_then(|a| a.checked_add(boot_header_bytes))
+                .ok_or_else(|| ConfigError::InvalidValue {
+                    section: "board".into(),
+                    key: "boot_header_bytes".into(),
+                    value: boot_header_bytes.to_string(),
+                })?;
+            // Cortex-M VTOR は最小 128 バイト境界整列が必須。
+            if image_vtor & 0x7F != 0 {
+                return Err(ConfigError::InvalidValue {
+                    section: "board".into(),
+                    key: "boot_header_bytes".into(),
+                    value: format!(
+                        "{boot_header_bytes} (VTOR 0x{image_vtor:08X} is not 128-byte aligned)"
+                    ),
+                });
+            }
+        } else if boot_header_bytes != 0 {
+            let total_flash_bytes = flash_kb.saturating_mul(1024);
+            if boot_header_bytes >= total_flash_bytes {
+                return Err(ConfigError::InvalidValue {
+                    section: "board".into(),
+                    key: "boot_header_bytes".into(),
+                    value: boot_header_bytes.to_string(),
+                });
+            }
+            let image_vtor =
+                flash_origin_u32
+                    .checked_add(boot_header_bytes)
+                    .ok_or_else(|| ConfigError::InvalidValue {
+                        section: "board".into(),
+                        key: "boot_header_bytes".into(),
+                        value: boot_header_bytes.to_string(),
+                    })?;
+            if image_vtor & 0x7F != 0 {
+                return Err(ConfigError::InvalidValue {
+                    section: "board".into(),
+                    key: "boot_header_bytes".into(),
+                    value: format!(
+                        "{boot_header_bytes} (VTOR 0x{image_vtor:08X} is not 128-byte aligned)"
+                    ),
+                });
+            }
+        }
+
         Ok(ValidatedBoardSummary {
             board_name,
             mcu,
@@ -626,6 +767,8 @@ impl RawConfig {
             flash_kb,
             ram_origin,
             ram_kb,
+            boot_partition,
+            boot_header_bytes,
             kernel,
             watchdog,
             gpios,
@@ -646,11 +789,17 @@ impl ValidatedBoardSummary {
             out,
             "// @generated by sunshow-config — DO NOT EDIT MANUALLY"
         );
+        let (image_origin, image_bytes) = self.resolved_flash_image_region();
         let _ = writeln!(out, "pub const BOARD_NAME: &str = {:?};", self.board_name);
         let _ = writeln!(out, "pub const MCU_NAME: &str = {:?};", self.mcu);
         let _ = writeln!(out, "pub const ARCH_NAME: &str = {:?};", self.arch);
         let _ = writeln!(out, "pub const FLASH_KB: u32 = {};", self.flash_kb);
-        let _ = writeln!(out, "pub const RAM_KB: u32 = {};\n", self.ram_kb);
+        let _ = writeln!(out, "pub const RAM_KB: u32 = {};", self.ram_kb);
+        let _ = writeln!(
+            out,
+            "pub const FLASH_IMAGE_ORIGIN: u32 = 0x{image_origin:08X};"
+        );
+        let _ = writeln!(out, "pub const FLASH_IMAGE_BYTES: u32 = {image_bytes};\n");
 
         let _ = writeln!(out, "pub mod kernel_config {{");
         let _ = writeln!(out, "    pub const TICK_HZ: u32 = {};", self.kernel.tick_hz);
@@ -678,6 +827,11 @@ impl ValidatedBoardSummary {
             out,
             "    pub const HEAP_BYTES: usize = {};",
             self.kernel.heap_bytes
+        );
+        let _ = writeln!(
+            out,
+            "    pub const MIN_MSP_STACK_BYTES: usize = {};",
+            self.kernel.min_msp_stack_bytes
         );
         let _ = writeln!(out, "}}\n");
 
@@ -708,6 +862,42 @@ impl ValidatedBoardSummary {
             let _ = writeln!(out, "        pub const SIZE_KB: u32 = {};", p.size_kb);
             let _ = writeln!(out, "        pub const SIZE_BYTES: u32 = {};", size_bytes);
             let _ = writeln!(out, "        pub const READ_ONLY: bool = {};", p.read_only);
+            let _ = writeln!(out, "    }}");
+        }
+        let _ = writeln!(out, "}}\n");
+
+        // GPIO ごとの静的構成メタデータ（極性・内部プル抵抗・EXTI エッジ・NVIC IRQn）
+        let _ = writeln!(out, "#[allow(dead_code)]");
+        let _ = writeln!(out, "pub mod gpio_config {{");
+        for g in &self.gpios {
+            let pull_expr = match g.pull {
+                GpioPullSpec::None => "::sunshow_hal::GpioPull::None",
+                GpioPullSpec::PullUp => "::sunshow_hal::GpioPull::PullUp",
+                GpioPullSpec::PullDown => "::sunshow_hal::GpioPull::PullDown",
+            };
+            let edge_expr = match g.irq_edge {
+                GpioIrqEdgeSpec::None => "None",
+                GpioIrqEdgeSpec::Rising => "Some(::sunshow_hal::ExtiEdge::Rising)",
+                GpioIrqEdgeSpec::Falling => "Some(::sunshow_hal::ExtiEdge::Falling)",
+                GpioIrqEdgeSpec::Both => "Some(::sunshow_hal::ExtiEdge::Both)",
+            };
+            let _ = writeln!(out, "    pub mod {} {{", g.name);
+            let _ = writeln!(out, "        pub const PORT: char = {:?};", g.port);
+            let _ = writeln!(out, "        pub const PIN: u8 = {};", g.pin_num);
+            let _ = writeln!(
+                out,
+                "        pub const ACTIVE_HIGH: bool = {};",
+                g.active_high
+            );
+            let _ = writeln!(
+                out,
+                "        pub const PULL: ::sunshow_hal::GpioPull = {pull_expr};"
+            );
+            let _ = writeln!(
+                out,
+                "        pub const IRQ_EDGE: Option<::sunshow_hal::ExtiEdge> = {edge_expr};"
+            );
+            let _ = writeln!(out, "        pub const IRQN: Option<u8> = {:?};", g.irqn);
             let _ = writeln!(out, "    }}");
         }
         let _ = writeln!(out, "}}\n");
@@ -977,23 +1167,128 @@ impl ValidatedBoardSummary {
         out
     }
 
-    /// Cortex-M リンカスクリプト用の `memory.x` 定義をボード仕様から自動生成する。
-    pub fn generate_memory_x(&self) -> String {
-        format!(
-            "/* @generated by sunshow-config for {} ({}) */\nMEMORY\n{{\n  FLASH : ORIGIN = {}, LENGTH = {}K\n  RAM   : ORIGIN = {}, LENGTH = {}K\n}}\n",
+    /// 現在の設定（`boot_partition` / `boot_header_bytes` を含む）に基づく
+    /// ファームウェアのベクタテーブル先頭物理アドレスと最大許容サイズ（バイト）を返す。
+    pub fn resolved_flash_image_region(&self) -> (u32, u32) {
+        let base_origin = parse_u32_dec_or_hex("board", "flash_origin", &self.flash_origin)
+            .unwrap_or(0x0800_0000);
+        if let Some(ref bp_name) = self.boot_partition
+            && let Some(part) = self
+                .partitions
+                .iter()
+                .find(|p| p.name == *bp_name && p.storage == "internal_flash")
+        {
+            let origin = base_origin
+                .saturating_add(part.offset)
+                .saturating_add(self.boot_header_bytes);
+            let bytes = (part.size_kb * 1024).saturating_sub(self.boot_header_bytes);
+            return (origin, bytes);
+        }
+        let origin = base_origin.saturating_add(self.boot_header_bytes);
+        let bytes = (self.flash_kb * 1024).saturating_sub(self.boot_header_bytes);
+        (origin, bytes)
+    }
+
+    /// 指定した内蔵 Flash パーティション（OTA `slot_a` / `slot_b` や `bootloader`）向けに
+    /// `FLASH : ORIGIN / LENGTH` を再配置した `memory.x` を生成する。
+    /// `header_offset_bytes` にはスロット先頭の画像ヘッダ領域（VTOR 128B 整列済み、不要なら `0`）を指定する。
+    pub fn generate_memory_x_for_partition(
+        &self,
+        partition_name: &str,
+        header_offset_bytes: u32,
+    ) -> Result<String, ConfigError> {
+        let base_origin = parse_u32_dec_or_hex("board", "flash_origin", &self.flash_origin)?;
+        let Some(part) = self
+            .partitions
+            .iter()
+            .find(|p| p.name == partition_name && p.storage == "internal_flash")
+        else {
+            return Err(ConfigError::InvalidValue {
+                section: "board".into(),
+                key: "boot_partition".into(),
+                value: partition_name.to_string(),
+            });
+        };
+        let part_bytes = part.size_kb * 1024;
+        if header_offset_bytes >= part_bytes {
+            return Err(ConfigError::InvalidValue {
+                section: format!("partition.{partition_name}"),
+                key: "boot_header_bytes".into(),
+                value: header_offset_bytes.to_string(),
+            });
+        }
+        let origin = base_origin
+            .checked_add(part.offset)
+            .and_then(|a| a.checked_add(header_offset_bytes))
+            .ok_or_else(|| ConfigError::InvalidValue {
+                section: format!("partition.{partition_name}"),
+                key: "offset".into(),
+                value: format!("0x{:08X}", part.offset),
+            })?;
+        if origin & 0x7F != 0 {
+            return Err(ConfigError::InvalidValue {
+                section: format!("partition.{partition_name}"),
+                key: "boot_header_bytes".into(),
+                value: format!("{header_offset_bytes} (VTOR 0x{origin:08X} is not 128-byte aligned)"),
+            });
+        }
+        let length_bytes = part_bytes - header_offset_bytes;
+        let flash_len_str = if length_bytes.is_multiple_of(1024) {
+            format!("{}K", length_bytes / 1024)
+        } else {
+            format!("{length_bytes}")
+        };
+        Ok(format!(
+            "/* @generated by sunshow-config for {} ({}, partition={}) */\nMEMORY\n{{\n  FLASH : ORIGIN = 0x{origin:08X}, LENGTH = {flash_len_str}\n  RAM   : ORIGIN = {}, LENGTH = {}K\n}}\n",
             self.board_name,
             self.mcu,
-            self.flash_origin,
-            self.flash_kb,
+            partition_name,
             self.ram_origin,
             self.ram_kb
-        )
+        ))
+    }
+
+    /// Cortex-M リンカスクリプト用の `memory.x` 定義をボード仕様（`boot_partition` 指定時は該当スロット）から自動生成する。
+    pub fn generate_memory_x(&self) -> String {
+        if let Some(ref bp_name) = self.boot_partition
+            && let Ok(relocated) =
+                self.generate_memory_x_for_partition(bp_name, self.boot_header_bytes)
+        {
+            return relocated;
+        }
+        if self.boot_header_bytes == 0 {
+            format!(
+                "/* @generated by sunshow-config for {} ({}) */\nMEMORY\n{{\n  FLASH : ORIGIN = {}, LENGTH = {}K\n  RAM   : ORIGIN = {}, LENGTH = {}K\n}}\n",
+                self.board_name,
+                self.mcu,
+                self.flash_origin,
+                self.flash_kb,
+                self.ram_origin,
+                self.ram_kb
+            )
+        } else {
+            let (origin, length_bytes) = self.resolved_flash_image_region();
+            let flash_len_str = if length_bytes.is_multiple_of(1024) {
+                format!("{}K", length_bytes / 1024)
+            } else {
+                format!("{length_bytes}")
+            };
+            format!(
+                "/* @generated by sunshow-config for {} ({}) */\nMEMORY\n{{\n  FLASH : ORIGIN = 0x{origin:08X}, LENGTH = {flash_len_str}\n  RAM   : ORIGIN = {}, LENGTH = {}K\n}}\n",
+                self.board_name,
+                self.mcu,
+                self.ram_origin,
+                self.ram_kb
+            )
+        }
     }
 
     /// Cortex-M ベアメタル起動用の最小リンカスクリプト（`sunshow_link.x`）を生成する。
-    /// `.uninit` セクションを `.bss` ゼロクリア対象から分離し、リセットを跨ぐ `CrashRecord` 保持に対応する。
+    /// `.uninit` セクションを `.bss` ゼロクリア対象から分離し、リセットを跨ぐ `CrashRecord` 保持に対応するほか、
+    /// 例外ハンドラ用 MSP スタック最低余白（`min_msp_stack_bytes`）をリンク時 `ASSERT` で強制保護する。
     pub fn generate_cortex_m_linker_script(&self) -> String {
-        "\
+        format!(
+            "\
 INCLUDE memory.x
 
 ENTRY(Reset);
@@ -1003,59 +1298,62 @@ EXTERN(VECTOR_TABLE);
 _stack_start = ORIGIN(RAM) + LENGTH(RAM);
 
 SECTIONS
-{
+{{
   .vector_table ORIGIN(FLASH) :
-  {
+  {{
     KEEP(*(.vector_table));
-  } > FLASH
+  }} > FLASH
 
   .text :
-  {
+  {{
     *(.text .text.*);
     . = ALIGN(4);
-  } > FLASH
+  }} > FLASH
 
   .rodata : ALIGN(4)
-  {
+  {{
     *(.rodata .rodata.*);
     . = ALIGN(4);
-  } > FLASH
+  }} > FLASH
 
   .data : ALIGN(4)
-  {
+  {{
     _sdata = .;
     *(.data .data.*);
     . = ALIGN(4);
     _edata = .;
-  } > RAM AT > FLASH
+  }} > RAM AT > FLASH
 
   _sidata = LOADADDR(.data);
 
   .bss (NOLOAD) : ALIGN(4)
-  {
+  {{
     _sbss = .;
     *(.bss .bss.*);
     *(COMMON);
     . = ALIGN(4);
     _ebss = .;
-  } > RAM
+  }} > RAM
 
   .uninit (NOLOAD) : ALIGN(4)
-  {
+  {{
     _suninit = .;
     *(.uninit .uninit.*);
     . = ALIGN(4);
     _euninit = .;
-  } > RAM
+  }} > RAM
 
   /DISCARD/ :
-  {
+  {{
     *(.ARM.exidx .ARM.exidx.*);
     *(.ARM.extab .ARM.extab.*);
-  }
-}
-"
-        .into()
+  }}
+}}
+
+ASSERT(_euninit + {} <= _stack_start, \"sunshow-rtos: RAM overflow - insufficient MSP exception stack headroom\");
+",
+            self.kernel.min_msp_stack_bytes
+        )
     }
 }
 
@@ -1656,6 +1954,146 @@ size_kb = 64
         assert!(matches!(
             oob_cfg.validate(),
             Err(ConfigError::InvalidValue { ref section, .. }) if section == "partition.too_large"
+        ));
+    }
+
+    #[test]
+    fn gpio_pull_polarity_exti_codegen_msp_assert_and_ota_slot_memory_relocation() {
+        let mut cfg = RawConfig::parse_toml(BASE_TOML).unwrap();
+        let overlay = RawConfig::parse_toml(
+            r#"
+[board]
+boot_partition = "slot_b"
+boot_header_bytes = 128
+
+[kernel]
+min_msp_stack_bytes = 2048
+
+[gpio.user_btn]
+pin = "PC13"
+mode = "input_pull_up"
+active = "low"
+irq_edge = "falling"
+irqn = 40
+
+[gpio.ext_wake]
+pin = "PB0"
+mode = "input_pull_down"
+active = "high"
+irq_edge = "both"
+irqn = 6
+
+[gpio.open_drain_int]
+pin = "PB5"
+mode = "output_open_drain"
+pull = "up"
+active = "low"
+
+[partition.bootloader]
+offset = "0x00000000"
+size_kb = 32
+read_only = true
+
+[partition.slot_a]
+offset = "0x00008000"
+size_kb = 192
+
+[partition.slot_b]
+offset = "0x00038000"
+size_kb = 192
+"#,
+        )
+        .unwrap();
+        cfg.apply_overlay(&overlay);
+
+        let validated = cfg.validate().unwrap();
+        assert_eq!(validated.kernel.min_msp_stack_bytes, 2048);
+
+        let btn = validated
+            .gpios
+            .iter()
+            .find(|g| g.name == "user_btn")
+            .unwrap();
+        assert_eq!(btn.pull, GpioPullSpec::PullUp);
+        assert!(!btn.active_high);
+        assert_eq!(btn.irq_edge, GpioIrqEdgeSpec::Falling);
+        assert_eq!(btn.irqn, Some(40));
+
+        let wake = validated
+            .gpios
+            .iter()
+            .find(|g| g.name == "ext_wake")
+            .unwrap();
+        assert_eq!(wake.pull, GpioPullSpec::PullDown);
+        assert!(wake.active_high);
+        assert_eq!(wake.irq_edge, GpioIrqEdgeSpec::Both);
+
+        let od = validated
+            .gpios
+            .iter()
+            .find(|g| g.name == "open_drain_int")
+            .unwrap();
+        assert_eq!(od.mode, GpioModeSpec::OutputOpenDrain);
+        assert_eq!(od.pull, GpioPullSpec::PullUp);
+
+        let code = validated.generate_rust_code();
+        assert!(code.contains("pub const MIN_MSP_STACK_BYTES: usize = 2048;"));
+        // 0x0800_0000 + 0x0003_8000 + 128 = 0x0803_8080, 192*1024 - 128 = 196480
+        assert!(code.contains("pub const FLASH_IMAGE_ORIGIN: u32 = 0x08038080;"));
+        assert!(code.contains("pub const FLASH_IMAGE_BYTES: u32 = 196480;"));
+        assert!(code.contains("pub mod gpio_config {"));
+        assert!(code.contains("pub const PULL: ::sunshow_hal::GpioPull = ::sunshow_hal::GpioPull::PullUp;"));
+        assert!(code.contains("pub const PULL: ::sunshow_hal::GpioPull = ::sunshow_hal::GpioPull::PullDown;"));
+        assert!(code.contains("pub const ACTIVE_HIGH: bool = false;"));
+        assert!(code.contains(
+            "pub const IRQ_EDGE: Option<::sunshow_hal::ExtiEdge> = Some(::sunshow_hal::ExtiEdge::Falling);"
+        ));
+        assert!(code.contains("pub const IRQN: Option<u8> = Some(40);"));
+
+        // リンカスクリプトの MSP 例外スタック余白 ASSERT 出力確認
+        let link_x = validated.generate_cortex_m_linker_script();
+        assert!(link_x.contains(
+            "ASSERT(_euninit + 2048 <= _stack_start, \"sunshow-rtos: RAM overflow - insufficient MSP exception stack headroom\");"
+        ));
+
+        // OTA スロット再配置 memory.x 出力確認
+        let mem_b = validated.generate_memory_x();
+        assert!(mem_b.contains("FLASH : ORIGIN = 0x08038080, LENGTH = 196480"));
+        let mem_a = validated
+            .generate_memory_x_for_partition("slot_a", 0)
+            .unwrap();
+        assert!(mem_a.contains("FLASH : ORIGIN = 0x08008000, LENGTH = 192K"));
+
+        // VTOR 128 バイト境界違反 (例: boot_header_bytes = 64) はビルド時検証エラーとなること
+        let mut unaligned = cfg.clone();
+        unaligned.apply_overlay(
+            &RawConfig::parse_toml(
+                r#"
+[board]
+boot_header_bytes = 64
+"#,
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            unaligned.validate(),
+            Err(ConfigError::InvalidValue { ref key, .. }) if key == "boot_header_bytes"
+        ));
+
+        // RAM 総量以上の min_msp_stack_bytes は拒否されること
+        let mut bad_msp = cfg;
+        bad_msp.apply_overlay(
+            &RawConfig::parse_toml(
+                r#"
+[kernel]
+min_msp_stack_bytes = 98304
+"#,
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            bad_msp.validate(),
+            Err(ConfigError::InvalidValue { ref key, .. }) if key == "min_msp_stack_bytes"
         ));
     }
 }

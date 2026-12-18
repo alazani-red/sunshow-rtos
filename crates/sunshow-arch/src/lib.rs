@@ -4,13 +4,15 @@
 //! ARM Cortex-M（ARMv6-M / v7E-M / v8-M）およびホスト PC テスト環境を
 //! 共通の [`Arch`] トレイト境界で分離し、将来的な RISC-V 等の追加を容易にする。
 
-#[cfg(test)]
+#[cfg(any(test, feature = "std-test"))]
 extern crate std;
 
 pub mod armv8m_mpu;
 pub mod cortex_m;
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+use core::sync::atomic::AtomicUsize;
 
 /// ARMv6-M（Cortex-M0+：CAS / `LDREX` 命令非搭載）と ARMv7-M / v8-M / ホストの両方で動作する
 /// `AtomicBool` のアトミックスワップヘルパ。
@@ -89,6 +91,8 @@ pub enum ArchError {
     InvalidClock,
     /// 指定された割り込み番号（IRQn）がハードウェア許容範囲外。
     InvalidIrq,
+    /// ブート対象スロットのベクタテーブル（`VTOR` 整列・初期 `MSP`・Thumb `Reset` エントリ）が不正。
+    InvalidBootVector,
 }
 
 /// 非特権 MPU 隔離タスクにおける `PSPLIM` 下限クッションの推奨最小サイズ（128 バイト = 32 words）。
@@ -256,6 +260,22 @@ pub trait Arch {
         result
     }
 
+    /// `WFI`（Tickless Idle 省電力スリープ）前後の起床判定・時刻更新用の全割り込みマスク状態に入る。
+    ///
+    /// ARMv7-M / ARMv8-M で通常クリティカルセクションに `BASEPRI` を使用する場合でも、
+    /// `BASEPRI` でマスクされた割り込みは `WFI` 起床イベントを生成しないアーキテクチャ仕様があるため、
+    /// `WFI` 前後では `PRIMASK` によるマスク（起床イベント有効・ISR 実行保留）を用いる。
+    #[inline]
+    fn enter_wfi_critical() -> Self::InterruptState {
+        Self::enter_critical()
+    }
+
+    /// [`Arch::enter_wfi_critical`] で保存した割り込みマスク状態を復元する。
+    #[inline]
+    fn exit_wfi_critical(state: Self::InterruptState) {
+        Self::exit_critical(state);
+    }
+
     /// コンテキストスイッチ（Cortex-M における PendSV 等）を保留・要求する。
     fn pend_context_switch();
 
@@ -293,31 +313,137 @@ pub trait TicklessClock {
 }
 
 /// ホスト PC 単体テスト・シミュレーション用の模擬アーキテクチャ実装。
+///
+/// `cargo test` 実行時（`std-test` 有効時）はスレッドローカル状態で完全分離され、並列テスト間の競合が発生しない。
 pub struct HostArch;
 
-static HOST_IRQ_DISABLED: AtomicBool = AtomicBool::new(false);
+#[cfg(any(test, feature = "std-test"))]
+std::thread_local! {
+    static TLS_HOST_CRITICAL_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static TLS_HOST_SWITCH_PENDED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static TLS_HOST_UNMASK_ISR: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+static HOST_CRITICAL_DEPTH: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(any(test, feature = "std-test")))]
 static HOST_SWITCH_PENDED: AtomicBool = AtomicBool::new(false);
+#[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+static HOST_PENDING_UNMASK_ISR: AtomicUsize = AtomicUsize::new(0);
 
 impl HostArch {
     /// テスト用：コンテキストスイッチ要求が起票されたかを取得しクリアする。
     pub fn take_pended_switch() -> bool {
-        atomic_swap_bool(&HOST_SWITCH_PENDED, false)
+        #[cfg(any(test, feature = "std-test"))]
+        {
+            TLS_HOST_SWITCH_PENDED.with(|c| c.replace(false))
+        }
+        #[cfg(not(any(test, feature = "std-test")))]
+        {
+            atomic_swap_bool(&HOST_SWITCH_PENDED, false)
+        }
+    }
+
+    /// テスト用：現在クリティカルセクション（割り込みマスク中）にあるかを返す。
+    pub fn is_in_critical() -> bool {
+        #[cfg(any(test, feature = "std-test"))]
+        {
+            TLS_HOST_CRITICAL_DEPTH.with(|c| c.get() > 0)
+        }
+        #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+        {
+            HOST_CRITICAL_DEPTH.load(Ordering::SeqCst) > 0
+        }
+        #[cfg(all(target_arch = "arm", not(any(test, feature = "std-test"))))]
+        {
+            false
+        }
+    }
+
+    /// テスト用：最外周クリティカルセクション解除（`cpsie i` 相当）の瞬間に発火する模擬 ISR を登録する。
+    pub fn pend_isr_on_unmask(isr: fn()) {
+        let addr = isr as *const () as usize;
+        #[cfg(any(test, feature = "std-test"))]
+        {
+            TLS_HOST_UNMASK_ISR.with(|c| c.set(addr));
+        }
+        #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+        {
+            HOST_PENDING_UNMASK_ISR.store(addr, Ordering::SeqCst);
+        }
+        #[cfg(all(target_arch = "arm", not(any(test, feature = "std-test"))))]
+        {
+            let _ = addr;
+        }
     }
 }
 
 impl Arch for HostArch {
-    type InterruptState = bool;
+    type InterruptState = usize;
 
     fn enter_critical() -> Self::InterruptState {
-        atomic_swap_bool(&HOST_IRQ_DISABLED, true)
+        #[cfg(any(test, feature = "std-test"))]
+        {
+            TLS_HOST_CRITICAL_DEPTH.with(|c| {
+                let prev = c.get();
+                c.set(prev + 1);
+                prev
+            })
+        }
+        #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+        {
+            HOST_CRITICAL_DEPTH.fetch_add(1, Ordering::SeqCst)
+        }
+        #[cfg(all(target_arch = "arm", not(any(test, feature = "std-test"))))]
+        {
+            0
+        }
     }
 
-    fn exit_critical(prev_disabled: Self::InterruptState) {
-        HOST_IRQ_DISABLED.store(prev_disabled, Ordering::SeqCst);
+    fn exit_critical(_prev_depth: Self::InterruptState) {
+        let raw_isr = {
+            #[cfg(any(test, feature = "std-test"))]
+            {
+                TLS_HOST_CRITICAL_DEPTH.with(|c| {
+                    let next = c.get().saturating_sub(1);
+                    c.set(next);
+                    if next == 0 {
+                        TLS_HOST_UNMASK_ISR.with(|u| u.replace(0))
+                    } else {
+                        0
+                    }
+                })
+            }
+            #[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+            {
+                let prev = HOST_CRITICAL_DEPTH.fetch_sub(1, Ordering::SeqCst);
+                if prev == 1 {
+                    HOST_PENDING_UNMASK_ISR.swap(0, Ordering::SeqCst)
+                } else {
+                    0
+                }
+            }
+            #[cfg(all(target_arch = "arm", not(any(test, feature = "std-test"))))]
+            {
+                0usize
+            }
+        };
+        if raw_isr != 0 {
+            // SAFETY: `pend_isr_on_unmask` により格納された有効な `fn()` ポインタのみを復元する。
+            let isr: fn() = unsafe { core::mem::transmute::<usize, fn()>(raw_isr) };
+            isr();
+        }
     }
 
     fn pend_context_switch() {
-        HOST_SWITCH_PENDED.store(true, Ordering::SeqCst);
+        #[cfg(any(test, feature = "std-test"))]
+        {
+            TLS_HOST_SWITCH_PENDED.with(|c| c.set(true));
+        }
+        #[cfg(not(any(test, feature = "std-test")))]
+        {
+            HOST_SWITCH_PENDED.store(true, Ordering::SeqCst);
+        }
     }
 
     fn wait_for_interrupt() {
@@ -342,14 +468,51 @@ impl Arch for HostArch {
 }
 
 /// ARM Cortex-M（v6-M / v7E-M / v8-M）向けアーキテクチャ実装。
+///
+/// - **ARMv7-M / ARMv7E-M / ARMv8-M Mainline**（Cortex-M3 / M4 / M7 / M33）：
+///   通常クリティカルセクションに `BASEPRI_MAX = 0x80` を用い、ゼロ遅延ハードウェア割り込み（`0x00..=0x7F`）を一切マスクしない。
+///   一方、`WFI` スリープ前後（[`Arch::enter_wfi_critical`]）では `WFI` 起床イベント生成を保証するため `PRIMASK` を用いる。
+/// - **ARMv6-M / ARMv8-M Baseline**（Cortex-M0+ / M23）：`PRIMASK`（`cpsid i` / `cpsie i`）を用いる。
 pub struct CortexMArch;
+
+impl CortexMArch {
+    /// 緊急フェイルセーフ・パニックハンドラ向けに、ゼロ遅延帯（`< 0x80`）を含む全設定可能割り込みを即座に遮断する。
+    #[inline]
+    pub fn disable_all_interrupts() {
+        #[cfg(target_arch = "arm")]
+        {
+            // SAFETY: 特権モードで PRIMASK=1 をセットし全割り込みをマスクする。
+            unsafe {
+                core::arch::asm!("cpsid i", options(nomem, nostack, preserves_flags));
+            }
+        }
+    }
+}
 
 impl Arch for CortexMArch {
     type InterruptState = u32;
 
     #[inline]
     fn enter_critical() -> Self::InterruptState {
-        #[cfg(target_arch = "arm")]
+        #[cfg(all(target_arch = "arm", sunshow_has_basepri))]
+        {
+            let prev_basepri: u32;
+            let mask: u32 = cortex_m::KERNEL_BASEPRI_MASK as u32;
+            // SAFETY: BASEPRI の保存と BASEPRI_MAX による優先度引き上げマスク (0x80..0xFF 遮断, 0x00..0x7F 通過)。
+            // ARM アーキテクチャ仕様に従い BASEPRI 引き上げ直後に ISB を挿入して次命令からのマスク反映を保証する。
+            unsafe {
+                core::arch::asm!(
+                    "mrs {prev}, BASEPRI",
+                    "msr BASEPRI_MAX, {mask}",
+                    "isb",
+                    prev = out(reg) prev_basepri,
+                    mask = in(reg) mask,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            prev_basepri
+        }
+        #[cfg(all(target_arch = "arm", not(sunshow_has_basepri)))]
         {
             let primask: u32;
             // SAFETY: PRIMASK の読み取りと割り込み無効化（cpsid i）は特権モードで安全に実行可能。
@@ -370,11 +533,61 @@ impl Arch for CortexMArch {
     }
 
     #[inline]
-    fn exit_critical(primask: Self::InterruptState) {
+    fn exit_critical(saved_state: Self::InterruptState) {
+        #[cfg(all(target_arch = "arm", sunshow_has_basepri))]
+        {
+            // SAFETY: enter_critical 時点の BASEPRI 値を復元する（ネストした高優先度マスクも維持される）。
+            unsafe {
+                core::arch::asm!(
+                    "msr BASEPRI, {prev}",
+                    prev = in(reg) saved_state,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+        }
+        #[cfg(all(target_arch = "arm", not(sunshow_has_basepri)))]
+        {
+            if (saved_state & 1) == 0 {
+                // SAFETY: enter_critical 時点で割り込みが有効だった場合のみ再有効化する。
+                unsafe {
+                    core::arch::asm!("cpsie i", options(nomem, nostack, preserves_flags));
+                }
+            }
+        }
+        #[cfg(not(target_arch = "arm"))]
+        {
+            let _ = saved_state;
+        }
+    }
+
+    #[inline]
+    fn enter_wfi_critical() -> Self::InterruptState {
+        #[cfg(target_arch = "arm")]
+        {
+            let primask: u32;
+            // SAFETY: WFI で BASEPRI マスク対象 (SysTick/UART 等 >= 0x80) でも確実に起床イベントを生成させるため PRIMASK を用いる。
+            unsafe {
+                core::arch::asm!(
+                    "mrs {0}, PRIMASK",
+                    "cpsid i",
+                    out(reg) primask,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            primask
+        }
+        #[cfg(not(target_arch = "arm"))]
+        {
+            0
+        }
+    }
+
+    #[inline]
+    fn exit_wfi_critical(primask: Self::InterruptState) {
         #[cfg(target_arch = "arm")]
         {
             if (primask & 1) == 0 {
-                // SAFETY: enter_critical 時点で割り込みが有効だった場合のみ再有効化する。
+                // SAFETY: enter_wfi_critical 時点で PRIMASK==0 だった場合のみ割り込みを再有効化する。
                 unsafe {
                     core::arch::asm!("cpsie i", options(nomem, nostack, preserves_flags));
                 }

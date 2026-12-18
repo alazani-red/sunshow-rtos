@@ -9,13 +9,16 @@
 //! - **SPI v2** (`SPI1 = 0x4001_3000`, `SPI2 = 0x4000_3800`): 独立 `TXDR`/`RXDR` 8-bit FIFO アクセス対応 `SpiBus`
 //! - **I2C v2** (`I2C1 = 0x4000_5400`, `I2C2 = 0x4000_5800`): `TIMINGR` / `CR2.AUTOEND` / NACK 自動解除対応 `I2cBus`
 //! - **IWDG** (`0x4000_3000`): ミリ秒指定自動分周対応 `HardwareWatchdog`
+//! - **EXTI** (`0x4602_2000`): 統合 8-bit `EXTICR`・独立 `RPR1`/`FPR1` エッジ割り込み入力 (`ExtiLineHw`)
+//! - **FLASH** (`0x4002_2000`): 8 KB ページ消去・128-bit Quad-Word ECC 書き込み対応内蔵 `NorFlash` ドライバ
 
 #[cfg(test)]
 extern crate std;
 
 use sunshow_hal::{
-    Alternate, AlternateOpenDrain, DigitalInput, DigitalOutput, HalError, HardwareWatchdog,
-    I2cBus, Input, NonBlockingSerialHw, OutputPushPull, Pin, SerialPort, SpiBus, SpiMode,
+    Alternate, AlternateOpenDrain, DigitalInput, DigitalOutput, ExtiEdge, ExtiLineHw, HalError,
+    HardwareWatchdog, I2cBus, Input, NonBlockingSerialHw, NorFlash, OutputPushPull, Pin,
+    SerialPort, SpiBus, SpiMode,
 };
 
 /// STM32U5 リセット時のデフォルト MSIS クロック周波数（4 MHz）。
@@ -373,6 +376,190 @@ impl<const PORT: char, const NUM: u8> DigitalInput for U5GpioInput<PORT, NUM> {
         // SAFETY: IDR からの読み取り専用アクセス。
         let idr = unsafe { core::ptr::read_volatile(&raw const (*self.regs).idr) };
         Ok((idr & (1u32 << NUM)) != 0)
+    }
+}
+
+/// STM32U5 EXTI レジスタマップ（RM0456 Section 17.6.18, Non-Secure Base: `0x4602_2000`）。
+///
+/// STM32F4 と異なり、ポート選択マルチプレクサ `EXTICR1..4`（1 ラインあたり 8-bit フィールド、オフセット `0x60`）が
+/// `EXTI` ペリフェラル内部に直接統合されており、立ち上がり保留（`RPR1`）と立ち下がり保留（`FPR1`）も独立している。
+#[repr(C)]
+pub struct U5ExtiRegs {
+    pub rtsr1: u32,       // 0x00 Rising trigger selection register 1
+    pub ftsr1: u32,       // 0x04 Falling trigger selection register 1
+    pub swier1: u32,      // 0x08 Software interrupt event register 1
+    pub rpr1: u32,        // 0x0C Rising edge pending register 1 (rc_w1)
+    pub fpr1: u32,        // 0x10 Falling edge pending register 1 (rc_w1)
+    pub seccfgr1: u32,    // 0x14 Security configuration register 1
+    pub privcfgr1: u32,   // 0x18 Privilege configuration register 1
+    _res0: [u32; 17],     // 0x1C..0x5C
+    pub exticr: [u32; 4], // 0x60..0x6C External interrupt selection registers (EXTICR1..EXTICR4: 8-bit/line)
+    pub lockrg: u32,      // 0x70 EXTI lock register
+    _res1: [u32; 3],      // 0x74..0x7C
+    pub imr1: u32,        // 0x80 CPU wakeup with interrupt mask register 1
+    pub emr1: u32,        // 0x84 CPU wakeup with event mask register 1
+}
+
+impl U5ExtiRegs {
+    pub const BASE_ADDR: usize = 0x4602_2000;
+
+    pub const fn port_code(port: char) -> Result<u32, HalError> {
+        match port {
+            'A'..='I' => Ok((port as u32) - ('A' as u32)),
+            _ => Err(HalError::InvalidConfig),
+        }
+    }
+
+    /// STM32U5 では EXTI0..EXTI15 がそれぞれ独立した NVIC 割り込み番号（`11..=26`）を持つ（RM0456 Table 125）。
+    pub const fn irqn_for_line(line: u8) -> Result<u8, HalError> {
+        if line <= 15 {
+            Ok(11 + line)
+        } else {
+            Err(HalError::InvalidConfig)
+        }
+    }
+
+    /// ISR 内から指定ライン（`0..=15`）の `RPR1` / `FPR1` を検査して Write-1-to-Clear で消去し、
+    /// `(rising_fired, falling_fired)` を返す。
+    ///
+    /// # Safety
+    /// `exti` は有効な `U5ExtiRegs` を指していること。
+    pub unsafe fn check_and_clear_line_in_isr(exti: *mut Self, line: u8) -> (bool, bool) {
+        if line > 15 {
+            return (false, false);
+        }
+        let bit = 1u32 << line;
+        // SAFETY: RPR1 / FPR1 はいずれも rc_w1（1 書き込みで当該ビットのみクリア）のため競合なくクリア可能。
+        unsafe {
+            let r_fired = (core::ptr::read_volatile(&raw const (*exti).rpr1) & bit) != 0;
+            if r_fired {
+                core::ptr::write_volatile(&raw mut (*exti).rpr1, bit);
+            }
+            let f_fired = (core::ptr::read_volatile(&raw const (*exti).fpr1) & bit) != 0;
+            if f_fired {
+                core::ptr::write_volatile(&raw mut (*exti).fpr1, bit);
+            }
+            (r_fired, f_fired)
+        }
+    }
+}
+
+/// `EXTICR` 8-bit ポート選択と `RPR1`/`FPR1` 独立エッジ保留クリアを備えた STM32U5 EXTI 入力ドライバ。
+pub struct U5ExtiInput<const PORT: char, const NUM: u8> {
+    input: U5GpioInput<PORT, NUM>,
+    exti: *mut U5ExtiRegs,
+}
+
+impl<const PORT: char, const NUM: u8> U5ExtiInput<PORT, NUM> {
+    /// 実機 MMIO アドレス（事前に `U5RccRegs::enable_gpio_port` 済みであること）に対して EXTI 入力を構成する。
+    ///
+    /// # Safety
+    /// 対象ポートの RCC クロック（`GPIOG` の場合は `VDDIO2` も含む）が有効であり、同一ライン `NUM` の競合がないこと。
+    pub unsafe fn new_hardware(
+        pin: Pin<PORT, NUM, Input>,
+        pull: U5PullMode,
+        edge: ExtiEdge,
+    ) -> Result<Self, HalError> {
+        let gpio_addr = U5GpioRegs::hardware_addr(PORT)?;
+        // SAFETY: 実機固定アドレスに対して構成する。
+        unsafe {
+            Self::new_at(
+                gpio_addr as *mut U5GpioRegs,
+                U5ExtiRegs::BASE_ADDR as *mut U5ExtiRegs,
+                pin,
+                pull,
+                edge,
+            )
+        }
+    }
+
+    /// 指定レジスタベースに対して `GPIO` 入力・8-bit `EXTICR` ポート選択・`EXTI` トリガマスクを構成する。
+    ///
+    /// # Safety
+    /// `gpio` および `exti` は有効なレジスタ構造体を指していること。
+    pub unsafe fn new_at(
+        gpio: *mut U5GpioRegs,
+        exti: *mut U5ExtiRegs,
+        pin: Pin<PORT, NUM, Input>,
+        pull: U5PullMode,
+        edge: ExtiEdge,
+    ) -> Result<Self, HalError> {
+        if NUM > 15 {
+            return Err(HalError::InvalidConfig);
+        }
+        let port_code = U5ExtiRegs::port_code(PORT)?;
+        // SAFETY: 呼び出し元がレジスタポインタを保証。
+        let input = unsafe { U5GpioInput::new_at(gpio, pin, pull)? };
+        let cr_idx = (NUM / 4) as usize;
+        let cr_shift = ((NUM % 4) as u32) * 8;
+        unsafe {
+            let prev = core::ptr::read_volatile(&raw const (*exti).exticr[cr_idx])
+                & !(0xFF << cr_shift);
+            core::ptr::write_volatile(
+                &raw mut (*exti).exticr[cr_idx],
+                prev | (port_code << cr_shift),
+            );
+        }
+        let mut drv = Self { input, exti };
+        drv.enable_edge(edge)?;
+        Ok(drv)
+    }
+
+    /// このピンに対応する STM32U5 NVIC IRQn（`11 + NUM`）を返す。
+    #[inline]
+    pub const fn irqn(&self) -> Result<u8, HalError> {
+        U5ExtiRegs::irqn_for_line(NUM)
+    }
+}
+
+impl<const PORT: char, const NUM: u8> DigitalInput for U5ExtiInput<PORT, NUM> {
+    #[inline]
+    fn is_high(&self) -> Result<bool, HalError> {
+        self.input.is_high()
+    }
+}
+
+impl<const PORT: char, const NUM: u8> ExtiLineHw for U5ExtiInput<PORT, NUM> {
+    fn enable_edge(&mut self, edge: ExtiEdge) -> Result<(), HalError> {
+        if NUM > 15 {
+            return Err(HalError::InvalidConfig);
+        }
+        let bit = 1u32 << NUM;
+        // SAFETY: 単一ライン `NUM` のトリガ選択・RPR1/FPR1 事前クリア・IMR1 マスク有効化を行う。
+        unsafe {
+            let mut rtsr = core::ptr::read_volatile(&raw const (*self.exti).rtsr1) & !bit;
+            if edge.includes_rising() {
+                rtsr |= bit;
+            }
+            core::ptr::write_volatile(&raw mut (*self.exti).rtsr1, rtsr);
+
+            let mut ftsr = core::ptr::read_volatile(&raw const (*self.exti).ftsr1) & !bit;
+            if edge.includes_falling() {
+                ftsr |= bit;
+            }
+            core::ptr::write_volatile(&raw mut (*self.exti).ftsr1, ftsr);
+
+            core::ptr::write_volatile(&raw mut (*self.exti).rpr1, bit);
+            core::ptr::write_volatile(&raw mut (*self.exti).fpr1, bit);
+            let imr = core::ptr::read_volatile(&raw const (*self.exti).imr1) | bit;
+            core::ptr::write_volatile(&raw mut (*self.exti).imr1, imr);
+        }
+        Ok(())
+    }
+
+    fn disable_exti(&mut self) {
+        if NUM <= 15 {
+            let bit = 1u32 << NUM;
+            unsafe {
+                let imr = core::ptr::read_volatile(&raw const (*self.exti).imr1) & !bit;
+                core::ptr::write_volatile(&raw mut (*self.exti).imr1, imr);
+            }
+        }
+    }
+
+    fn check_and_clear_pending(&mut self) -> (bool, bool) {
+        // SAFETY: `self.exti` は構築時に検証済み。
+        unsafe { U5ExtiRegs::check_and_clear_line_in_isr(self.exti, NUM) }
     }
 }
 
@@ -1333,6 +1520,392 @@ impl HardwareWatchdog for U5Iwdg {
     }
 }
 
+/// STM32U5 内蔵 FLASH コントローラレジスタマップ（RM0456 Section 7.9, Non-Secure Base: `0x4002_2000`）。
+#[repr(C)]
+pub struct U5FlashRegs {
+    pub acr: u32,      // 0x00 Access control register
+    _res0: u32,        // 0x04 Reserved
+    pub nskeyr: u32,   // 0x08 Non-secure key register
+    pub seckeyr: u32,  // 0x0C Secure key register
+    pub optkeyr: u32,  // 0x10 Option key register
+    _res1: u32,        // 0x14 Reserved
+    pub pdkey1r: u32,  // 0x18 Power-down key 1 register
+    pub pdkey2r: u32,  // 0x1C Power-down key 2 register
+    pub nssr: u32,     // 0x20 Non-secure status register
+    pub secsr: u32,    // 0x24 Secure status register
+    pub nscr: u32,     // 0x28 Non-secure control register
+    pub seccr: u32,    // 0x2C Secure control register
+    pub eccr: u32,     // 0x30 ECC register
+}
+
+impl U5FlashRegs {
+    pub const BASE_ADDR: usize = 0x4002_2000;
+    pub const FLASH_MEM_BASE: usize = 0x0800_0000;
+    pub const PAGE_BYTES: usize = 8192;
+    pub const QUAD_WORD_BYTES: usize = 16;
+
+    pub const KEY1: u32 = 0x4567_0123;
+    pub const KEY2: u32 = 0xCDEF_89AB;
+
+    pub const NSSR_EOP: u32 = 1 << 0;
+    pub const NSSR_OPERR: u32 = 1 << 1;
+    pub const NSSR_PROGERR: u32 = 1 << 3;
+    pub const NSSR_WRPERR: u32 = 1 << 4;
+    pub const NSSR_PGAERR: u32 = 1 << 5;
+    pub const NSSR_SIZERR: u32 = 1 << 6;
+    pub const NSSR_PGSERR: u32 = 1 << 7;
+    pub const NSSR_OPTWERR: u32 = 1 << 13;
+    pub const NSSR_BSY: u32 = 1 << 16;
+    pub const NSSR_WDW: u32 = 1 << 17;
+    pub const NSSR_ERR_MASK: u32 = Self::NSSR_OPERR
+        | Self::NSSR_PROGERR
+        | Self::NSSR_WRPERR
+        | Self::NSSR_PGAERR
+        | Self::NSSR_SIZERR
+        | Self::NSSR_PGSERR
+        | Self::NSSR_OPTWERR;
+
+    pub const NSCR_PG: u32 = 1 << 0;
+    pub const NSCR_PER: u32 = 1 << 1;
+    pub const NSCR_PNB_SHIFT: u32 = 3;
+    pub const NSCR_PNB_MASK: u32 = 0xFF << 3;
+    pub const NSCR_BKER: u32 = 1 << 11;
+    pub const NSCR_STRT: u32 = 1 << 16;
+    pub const NSCR_LOCK: u32 = 1 << 31;
+}
+
+/// STM32U5 内蔵デュアルバンク Flash ドライバ（8 KB 均一ページ消去・16 バイト Quad-Word ECC 書き込み）。
+///
+/// `FlashPartition` と組み合わせることで `NvsStore` や `OtaSlotManager` のバックエンドとして直接利用できる。
+pub struct U5InternalFlash {
+    regs: *mut U5FlashRegs,
+    mem_base: *mut u8,
+    capacity_bytes: usize,
+    pages_per_bank: usize,
+    max_spins: u32,
+    simulate_hw_controller: bool,
+}
+
+// SAFETY: 単一所有者または `PriorityMutex` で排他制御される。
+unsafe impl Send for U5InternalFlash {}
+
+impl U5InternalFlash {
+    /// STM32U595 / STM32U5A5（4 MB デュアルバンク = 各バンク 256 ページ × 8 KB）の実機ドライバを生成する。
+    ///
+    /// # Safety
+    /// 実機 STM32U5（4 MB Flash 搭載品）上で単一インスタンスのみ生成し、XIP 実行中コード領域を上書きしないこと。
+    pub const unsafe fn hardware_4mb(max_spins: u32) -> Self {
+        Self {
+            regs: U5FlashRegs::BASE_ADDR as *mut U5FlashRegs,
+            mem_base: U5FlashRegs::FLASH_MEM_BASE as *mut u8,
+            capacity_bytes: 4 * 1024 * 1024,
+            pages_per_bank: 256,
+            max_spins: if max_spins == 0 { 1 } else { max_spins },
+            simulate_hw_controller: false,
+        }
+    }
+
+    /// STM32U575 / STM32U585（2 MB デュアルバンク = 各バンク 128 ページ × 8 KB）の実機ドライバを生成する。
+    ///
+    /// # Safety
+    /// 実機 STM32U5（2 MB Flash 搭載品）上で単一インスタンスのみ生成し、XIP 実行中コード領域を上書きしないこと。
+    pub const unsafe fn hardware_2mb(max_spins: u32) -> Self {
+        Self {
+            regs: U5FlashRegs::BASE_ADDR as *mut U5FlashRegs,
+            mem_base: U5FlashRegs::FLASH_MEM_BASE as *mut u8,
+            capacity_bytes: 2 * 1024 * 1024,
+            pages_per_bank: 128,
+            max_spins: if max_spins == 0 { 1 } else { max_spins },
+            simulate_hw_controller: false,
+        }
+    }
+
+    /// 任意のレジスタ・バックエンドメモリ領域で初期化する（ホスト単体テストでのコントローラ模擬に対応）。
+    ///
+    /// # Safety
+    /// `regs` は有効な `U5FlashRegs`、`mem_base` は 4 バイト以上整列された `capacity_bytes` 以上の有効メモリを指すこと。
+    pub unsafe fn new_simulated_at(
+        regs: *mut U5FlashRegs,
+        mem_base: *mut u8,
+        capacity_bytes: usize,
+        pages_per_bank: usize,
+        max_spins: u32,
+    ) -> Result<Self, HalError> {
+        if regs.is_null()
+            || mem_base.is_null()
+            || !(mem_base as usize).is_multiple_of(4)
+            || capacity_bytes == 0
+            || !capacity_bytes.is_multiple_of(U5FlashRegs::PAGE_BYTES)
+            || pages_per_bank == 0
+            || pages_per_bank > 256
+            || capacity_bytes / U5FlashRegs::PAGE_BYTES > pages_per_bank * 2
+        {
+            return Err(HalError::InvalidConfig);
+        }
+        Ok(Self {
+            regs,
+            mem_base,
+            capacity_bytes,
+            pages_per_bank,
+            max_spins: if max_spins == 0 { 1 } else { max_spins },
+            simulate_hw_controller: true,
+        })
+    }
+
+    #[inline]
+    fn memory_barrier() {
+        #[cfg(target_arch = "arm")]
+        // SAFETY: Flash Quad-Word ラッチ確定のためのデータ同期バリア。
+        unsafe {
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        }
+        #[cfg(not(target_arch = "arm"))]
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn wait_not_busy(&self) -> Result<u32, HalError> {
+        let mut spins = 0u32;
+        loop {
+            // SAFETY: NSSR ステータスの読み取り。
+            let nssr = unsafe { core::ptr::read_volatile(&raw const (*self.regs).nssr) };
+            if (nssr & (U5FlashRegs::NSSR_BSY | U5FlashRegs::NSSR_WDW)) == 0 {
+                if (nssr & U5FlashRegs::NSSR_ERR_MASK) != 0 {
+                    // SAFETY: rc_w1 エラーフラグをクリアして復帰可能にする（模擬 RAM レジスタ時はビット解除）。
+                    unsafe {
+                        let clear_val = if self.simulate_hw_controller {
+                            nssr & !(U5FlashRegs::NSSR_ERR_MASK | U5FlashRegs::NSSR_EOP)
+                        } else {
+                            nssr & (U5FlashRegs::NSSR_ERR_MASK | U5FlashRegs::NSSR_EOP)
+                        };
+                        core::ptr::write_volatile(&raw mut (*self.regs).nssr, clear_val);
+                    }
+                    return Err(HalError::HardwareFault);
+                }
+                return Ok(nssr);
+            }
+            spins = spins.saturating_add(1);
+            if spins >= self.max_spins {
+                return Err(HalError::Timeout);
+            }
+        }
+    }
+
+    fn clear_status_flags(&mut self) {
+        // SAFETY: NSSR の保留 EOP および全エラーフラグを消去する（実機は rc_w1 書込、模擬 RAM 時はビットクリア）。
+        unsafe {
+            let val = if self.simulate_hw_controller {
+                let cur = core::ptr::read_volatile(&raw const (*self.regs).nssr);
+                cur & !(U5FlashRegs::NSSR_ERR_MASK | U5FlashRegs::NSSR_EOP)
+            } else {
+                U5FlashRegs::NSSR_ERR_MASK | U5FlashRegs::NSSR_EOP
+            };
+            core::ptr::write_volatile(&raw mut (*self.regs).nssr, val);
+        }
+    }
+
+    fn unlock(&mut self) -> Result<(), HalError> {
+        // SAFETY: NSCR.LOCK が立っている場合のみ NSKEYR へ KEY1 -> KEY2 を書き込んで解錠する。
+        unsafe {
+            let nscr = core::ptr::read_volatile(&raw const (*self.regs).nscr);
+            if (nscr & U5FlashRegs::NSCR_LOCK) != 0 {
+                core::ptr::write_volatile(&raw mut (*self.regs).nskeyr, U5FlashRegs::KEY1);
+                core::ptr::write_volatile(&raw mut (*self.regs).nskeyr, U5FlashRegs::KEY2);
+                if self.simulate_hw_controller {
+                    core::ptr::write_volatile(
+                        &raw mut (*self.regs).nscr,
+                        nscr & !U5FlashRegs::NSCR_LOCK,
+                    );
+                }
+            }
+            let after = core::ptr::read_volatile(&raw const (*self.regs).nscr);
+            if (after & U5FlashRegs::NSCR_LOCK) != 0 {
+                return Err(HalError::HardwareFault);
+            }
+        }
+        Ok(())
+    }
+
+    fn relock(&mut self) {
+        // SAFETY: PG / PER / PNB / BKER を落とした上で NSCR.LOCK を再セットする。
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*self.regs).nscr, U5FlashRegs::NSCR_LOCK);
+        }
+    }
+}
+
+impl NorFlash for U5InternalFlash {
+    #[inline]
+    fn erase_size(&self) -> usize {
+        U5FlashRegs::PAGE_BYTES
+    }
+
+    #[inline]
+    fn write_granularity(&self) -> usize {
+        U5FlashRegs::QUAD_WORD_BYTES
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.capacity_bytes
+    }
+
+    fn read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), HalError> {
+        let start = offset as usize;
+        let end = start.checked_add(out.len()).ok_or(HalError::InvalidConfig)?;
+        if end > self.capacity_bytes {
+            return Err(HalError::InvalidConfig);
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        let _ = self.wait_not_busy()?;
+        for (i, dst) in out.iter_mut().enumerate() {
+            // SAFETY: 範囲検証済みメモリマップド Flash からの 1 バイト volatile 読み取り。
+            *dst = unsafe { core::ptr::read_volatile(self.mem_base.add(start + i)) };
+        }
+        Ok(())
+    }
+
+    fn erase(&mut self, offset: u32, len: u32) -> Result<(), HalError> {
+        let start = offset as usize;
+        let len_usize = len as usize;
+        let end = start.checked_add(len_usize).ok_or(HalError::InvalidConfig)?;
+        if !start.is_multiple_of(U5FlashRegs::PAGE_BYTES)
+            || !len_usize.is_multiple_of(U5FlashRegs::PAGE_BYTES)
+            || end > self.capacity_bytes
+        {
+            return Err(HalError::InvalidConfig);
+        }
+        if len_usize == 0 {
+            return Ok(());
+        }
+
+        let _ = self.wait_not_busy()?;
+        self.clear_status_flags();
+        self.unlock()?;
+
+        let first_page = start / U5FlashRegs::PAGE_BYTES;
+        let page_count = len_usize / U5FlashRegs::PAGE_BYTES;
+        let mut last_cmd_no_lock = 0u32;
+
+        let res = (|| -> Result<(), HalError> {
+            for idx in 0..page_count {
+                let abs_page = first_page + idx;
+                let (bker, bank_pnb) = if abs_page >= self.pages_per_bank {
+                    (U5FlashRegs::NSCR_BKER, abs_page - self.pages_per_bank)
+                } else {
+                    (0u32, abs_page)
+                };
+                let cmd = U5FlashRegs::NSCR_PER
+                    | bker
+                    | (((bank_pnb as u32) << U5FlashRegs::NSCR_PNB_SHIFT)
+                        & U5FlashRegs::NSCR_PNB_MASK);
+                last_cmd_no_lock = cmd;
+                // SAFETY: RM0456 Section 7.3.6 ページ消去手順に従い PER | BKER | PNB 設定後に STRT を立てる。
+                unsafe {
+                    core::ptr::write_volatile(&raw mut (*self.regs).nscr, cmd);
+                    core::ptr::write_volatile(
+                        &raw mut (*self.regs).nscr,
+                        cmd | U5FlashRegs::NSCR_STRT,
+                    );
+                }
+                Self::memory_barrier();
+                let _ = self.wait_not_busy()?;
+
+                if self.simulate_hw_controller {
+                    let page_byte_off = abs_page * U5FlashRegs::PAGE_BYTES;
+                    for b in 0..U5FlashRegs::PAGE_BYTES {
+                        // SAFETY: ホスト模擬バッファの該当 8 KB ページを 0xFF 消去状態にする。
+                        unsafe {
+                            core::ptr::write_volatile(self.mem_base.add(page_byte_off + b), 0xFF);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        self.clear_status_flags();
+        if self.simulate_hw_controller {
+            // テストから直前の BKER / PNB 構成を検証できるよう LOCK ビットを付加して保持する
+            unsafe {
+                core::ptr::write_volatile(
+                    &raw mut (*self.regs).nscr,
+                    (last_cmd_no_lock & !U5FlashRegs::NSCR_PER) | U5FlashRegs::NSCR_LOCK,
+                );
+            }
+        } else {
+            self.relock();
+        }
+        res
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), HalError> {
+        let start = offset as usize;
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or(HalError::InvalidConfig)?;
+        if !start.is_multiple_of(U5FlashRegs::QUAD_WORD_BYTES)
+            || !bytes.len().is_multiple_of(U5FlashRegs::QUAD_WORD_BYTES)
+            || end > self.capacity_bytes
+        {
+            return Err(HalError::InvalidConfig);
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+
+        let _ = self.wait_not_busy()?;
+        self.clear_status_flags();
+        self.unlock()?;
+
+        let res = (|| -> Result<(), HalError> {
+            // SAFETY: Quad-Word 書き込みモード (NSCR.PG) を有効化する。
+            unsafe {
+                core::ptr::write_volatile(&raw mut (*self.regs).nscr, U5FlashRegs::NSCR_PG);
+            }
+
+            let mut chunk_off = 0usize;
+            while chunk_off < bytes.len() {
+                let dst_u32 = unsafe { self.mem_base.add(start + chunk_off).cast::<u32>() };
+                if self.simulate_hw_controller {
+                    // STM32U5 ECC Flash は未消去 (非 0xFFFF_FFFF) の Quad-Word への再書き込みで PROGERR を起こす
+                    for w in 0..4 {
+                        let cur = unsafe { core::ptr::read_volatile(dst_u32.add(w)) };
+                        if cur != 0xFFFF_FFFF {
+                            unsafe {
+                                core::ptr::write_volatile(
+                                    &raw mut (*self.regs).nssr,
+                                    U5FlashRegs::NSSR_PROGERR,
+                                );
+                            }
+                            let _ = self.wait_not_busy()?;
+                        }
+                    }
+                }
+
+                for w in 0..4 {
+                    let b = chunk_off + w * 4;
+                    let word =
+                        u32::from_le_bytes([bytes[b], bytes[b + 1], bytes[b + 2], bytes[b + 3]]);
+                    // SAFETY: 16 バイト境界整列済みの Flash アドレスへ 32-bit 4 連続書き込みを行う。
+                    unsafe {
+                        core::ptr::write_volatile(dst_u32.add(w), word);
+                    }
+                }
+                Self::memory_barrier();
+                let _ = self.wait_not_busy()?;
+                chunk_off += U5FlashRegs::QUAD_WORD_BYTES;
+            }
+            Ok(())
+        })();
+
+        self.clear_status_flags();
+        self.relock();
+        res
+    }
+}
+
 const fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -1390,6 +1963,22 @@ mod tests {
         assert_eq!(offset_of!(U5IwdgRegs, kr), 0x00);
         assert_eq!(offset_of!(U5IwdgRegs, winr), 0x10);
         assert_eq!(offset_of!(U5IwdgRegs, ewcr), 0x14);
+
+        assert_eq!(offset_of!(U5ExtiRegs, rtsr1), 0x00);
+        assert_eq!(offset_of!(U5ExtiRegs, ftsr1), 0x04);
+        assert_eq!(offset_of!(U5ExtiRegs, rpr1), 0x0C);
+        assert_eq!(offset_of!(U5ExtiRegs, fpr1), 0x10);
+        assert_eq!(offset_of!(U5ExtiRegs, exticr), 0x60);
+        assert_eq!(offset_of!(U5ExtiRegs, lockrg), 0x70);
+        assert_eq!(offset_of!(U5ExtiRegs, imr1), 0x80);
+        assert_eq!(offset_of!(U5ExtiRegs, emr1), 0x84);
+
+        assert_eq!(offset_of!(U5FlashRegs, acr), 0x00);
+        assert_eq!(offset_of!(U5FlashRegs, nskeyr), 0x08);
+        assert_eq!(offset_of!(U5FlashRegs, optkeyr), 0x10);
+        assert_eq!(offset_of!(U5FlashRegs, nssr), 0x20);
+        assert_eq!(offset_of!(U5FlashRegs, nscr), 0x28);
+        assert_eq!(offset_of!(U5FlashRegs, eccr), 0x30);
     }
 
     #[test]
@@ -1541,5 +2130,93 @@ mod tests {
         assert_eq!(iwdg.timeout_ms(), 1_000);
         HardwareWatchdog::feed(&mut iwdg);
         assert_eq!(iwdg_regs.kr, 0xAAAA);
+
+        // U5 EXTI: PC13 (EXTI13 = IRQn 24, 8-bit EXTICR4[15:8] = Port C(2), Both edges RPR1/FPR1)
+        let mut gpioc: U5GpioRegs = unsafe { core::mem::zeroed() };
+        let mut exti: U5ExtiRegs = unsafe { core::mem::zeroed() };
+        let pc13 = unsafe { Pin::<'C', 13>::summon() }.into_input();
+        let mut u5_exti = unsafe {
+            U5ExtiInput::new_at(
+                &raw mut gpioc,
+                &raw mut exti,
+                pc13,
+                U5PullMode::PullDown,
+                ExtiEdge::Both,
+            )
+            .unwrap()
+        };
+        assert_eq!(u5_exti.irqn(), Ok(24));
+        assert_eq!((exti.exticr[3] >> 8) & 0xFF, 2); // Port C = 2 in 8-bit slot
+        assert_ne!(exti.rtsr1 & (1 << 13), 0);
+        assert_ne!(exti.ftsr1 & (1 << 13), 0);
+        assert_ne!(exti.imr1 & (1 << 13), 0);
+
+        unsafe {
+            core::ptr::write_volatile(&raw mut exti.rpr1, 1 << 13);
+            core::ptr::write_volatile(&raw mut exti.fpr1, 0);
+        }
+        assert_eq!(u5_exti.check_and_clear_pending(), (true, false));
+        unsafe {
+            core::ptr::write_volatile(&raw mut exti.rpr1, 0);
+            core::ptr::write_volatile(&raw mut exti.fpr1, 1 << 13);
+        }
+        assert_eq!(u5_exti.check_and_clear_pending(), (false, true));
+    }
+
+    #[test]
+    fn u5_internal_flash_8kb_dual_bank_erase_16b_quadword_ecc_and_relock() {
+        #[repr(align(16))]
+        struct Aligned32Kb([u8; 4 * U5FlashRegs::PAGE_BYTES]);
+
+        let mut flash_regs: U5FlashRegs = unsafe { core::mem::zeroed() };
+        flash_regs.nscr = U5FlashRegs::NSCR_LOCK;
+        let mut backing = Aligned32Kb([0x55; 4 * U5FlashRegs::PAGE_BYTES]);
+
+        // 4 ページ構成 (各バンク 2 ページ = Bank 1: page 0..1, Bank 2: page 2..3) を模擬
+        let mut flash = unsafe {
+            U5InternalFlash::new_simulated_at(
+                &raw mut flash_regs,
+                backing.0.as_mut_ptr(),
+                backing.0.len(),
+                2,
+                16,
+            )
+            .unwrap()
+        };
+        assert_eq!(flash.erase_size(), 8192);
+        assert_eq!(flash.write_granularity(), 16);
+
+        // 非 8KB 整列消去や非 16B 整列書き込みは拒否されること
+        assert_eq!(flash.erase(4096, 8192), Err(HalError::InvalidConfig));
+        assert_eq!(flash.write(0, &[0xAA; 8]), Err(HalError::InvalidConfig));
+
+        // 未消去 (0x55) の Quad-Word への直接書き込みは ECC PROGERR (HardwareFault) で遮断され、再ロックされること
+        assert_eq!(flash.write(0, &[0x11; 16]), Err(HalError::HardwareFault));
+        assert_ne!(flash_regs.nscr & U5FlashRegs::NSCR_LOCK, 0);
+
+        // Bank 2 先頭ページ (abs_page = 2 => BKER=1, PNB=0, offset = 16384) を消去
+        flash.erase(16_384, 8_192).unwrap();
+        assert_eq!(flash_regs.nskeyr, U5FlashRegs::KEY2);
+        assert_ne!(flash_regs.nscr & U5FlashRegs::NSCR_BKER, 0);
+        assert_eq!(
+            (flash_regs.nscr & U5FlashRegs::NSCR_PNB_MASK) >> U5FlashRegs::NSCR_PNB_SHIFT,
+            0
+        );
+        assert_ne!(flash_regs.nscr & U5FlashRegs::NSCR_LOCK, 0);
+
+        // 消去済み Bank 2 ページへ 32 バイト (2 Quad-Words) を書き込み & 読み戻し検証
+        let payload: [u8; 32] = core::array::from_fn(|i| (0xA0 + i) as u8);
+        flash.write(16_384, &payload).unwrap();
+        assert_eq!(flash_regs.nscr, U5FlashRegs::NSCR_LOCK);
+
+        let mut readback = [0u8; 32];
+        flash.read(16_384, &mut readback).unwrap();
+        assert_eq!(readback, payload);
+
+        // 同一 Quad-Word への二重上書きは ECC PROGERR として検出されること
+        assert_eq!(
+            flash.write(16_384, &[0x00; 16]),
+            Err(HalError::HardwareFault)
+        );
     }
 }

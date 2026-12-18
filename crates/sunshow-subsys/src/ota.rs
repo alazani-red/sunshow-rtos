@@ -42,6 +42,8 @@ pub enum OtaError {
     InvalidHeader,
     /// Flash リードバック検証でペイロード CRC-32 不一致を検出した。
     CrcMismatch,
+    /// 暗号署名検証フックによりイメージ署名の不正・改ざんが検出された。
+    SignatureInvalid,
     /// 現在のトレーラ状態からは要求された状態遷移を行えない。
     InvalidStateTransition,
 }
@@ -228,6 +230,19 @@ fn is_all_ff(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == 0xFF)
 }
 
+/// OTA ファームウェアイメージの暗号署名（Ed25519 / ECDSA-P256 / ハードウェア PKA 等）を
+/// ヒープ確保なしで物理 Flash リードバックストリーム上から検証するための抽象ポート（DIP）。
+pub trait OtaSignatureVerifier {
+    /// 検証対象のイメージヘッダを受け取り、ハッシュ・署名検証コンテキストを初期化する。
+    fn begin(&mut self, header: &OtaImageHeader);
+
+    /// 物理 Flash から読み戻されたペイロード断片を逐次投入する。
+    fn update_payload(&mut self, chunk: &[u8]);
+
+    /// 全ペイロード投入後に `signature` を照合し、正当な署名であれば `true` を返す。
+    fn finalize_verify(&mut self, header: &OtaImageHeader, signature: &[u8]) -> bool;
+}
+
 /// セカンダリスロットへの任意チャンク長ストリーミング書き込み、オンデマンドセクタ消去、
 /// Flash リードバック CRC-32 検証、およびブート状態遷移を担う OTA スロットマネージャ。
 pub struct OtaSlotManager {
@@ -378,6 +393,56 @@ impl OtaSlotManager {
         &mut self,
         secondary: &mut F,
     ) -> Result<OtaImageHeader, OtaError> {
+        let (erase_sz, cap) = self.flush_staged_payload_and_header(secondary)?;
+
+        // 物理 Flash から全ヘッダ＆全ペイロードをリードバックして CRC-32 を実検証する
+        let verified_hdr = Self::verify_slot_image(secondary)?;
+
+        self.commit_pending_trailer(secondary, erase_sz as u32, cap as u32, verified_hdr.payload_crc32)?;
+        Ok(verified_hdr)
+    }
+
+    /// ステージング書き込みを完了し、**物理 Flash リードバック CRC-32 検証および暗号署名検証（[`OtaSignatureVerifier`]）** の
+    /// 両方に合格した場合のみ `PendingTestBoot` トレーラをコミットする。
+    ///
+    /// 署名不正が検出された場合は `PendingTestBoot` を書き込まず即座にスロットを `Rejected` として封印し、
+    /// `Err(OtaError::SignatureInvalid)` を返す。
+    pub fn finish_and_mark_pending_signed<F: NorFlash, V: OtaSignatureVerifier>(
+        &mut self,
+        secondary: &mut F,
+        verifier: &mut V,
+        signature: &[u8],
+    ) -> Result<OtaImageHeader, OtaError> {
+        let (erase_sz, cap) = self.flush_staged_payload_and_header(secondary)?;
+        if last_sector_needs_erase(cap as u32, erase_sz as u32, self.erased_until, self.tail_erased)
+        {
+            secondary.erase((cap - erase_sz) as u32, erase_sz as u32)?;
+            self.tail_erased = true;
+        }
+
+        let verified_hdr = match Self::verify_slot_image_signed(secondary, verifier, signature) {
+            Ok(hdr) => hdr,
+            Err(e) => {
+                if matches!(e, OtaError::SignatureInvalid | OtaError::CrcMismatch) {
+                    let _ = Self::reject_if_blank(secondary, cap as u32);
+                }
+                return Err(e);
+            }
+        };
+
+        self.commit_pending_trailer(
+            secondary,
+            erase_sz as u32,
+            cap as u32,
+            verified_hdr.payload_crc32,
+        )?;
+        Ok(verified_hdr)
+    }
+
+    fn flush_staged_payload_and_header<F: NorFlash>(
+        &mut self,
+        secondary: &mut F,
+    ) -> Result<(usize, usize), OtaError> {
         let hdr = self.expected_header.ok_or(OtaError::NotStaging)?;
         if self.written_payload != hdr.payload_size {
             return Err(OtaError::SizeMismatch);
@@ -405,24 +470,22 @@ impl OtaSlotManager {
         let raw_hdr = hdr.encode();
         secondary.write(0, &raw_hdr)?;
         self.expected_header = None;
+        Ok((erase_sz, cap))
+    }
 
-        // 物理 Flash から全ヘッダ＆全ペイロードをリードバックして CRC-32 を実検証する
-        let verified_hdr = Self::verify_slot_image(secondary)?;
-
-        // 末尾トレーラの Stage 1 (`PendingTestBoot`) をコミットする
-        if last_sector_base >= self.erased_until && !self.tail_erased {
-            secondary.erase(last_sector_base, erase_sz as u32)?;
+    fn commit_pending_trailer<F: NorFlash>(
+        &mut self,
+        secondary: &mut F,
+        erase_sz: u32,
+        cap: u32,
+        payload_crc32: u32,
+    ) -> Result<(), OtaError> {
+        let last_sector_base = cap - erase_sz;
+        if last_sector_needs_erase(cap, erase_sz, self.erased_until, self.tail_erased) {
+            secondary.erase(last_sector_base, erase_sz)?;
             self.tail_erased = true;
         }
-        Self::write_trailer_stage(
-            secondary,
-            cap as u32,
-            0,
-            TRAILER_MAGIC_PENDING,
-            verified_hdr.payload_crc32,
-        )?;
-
-        Ok(verified_hdr)
+        Self::write_trailer_stage(secondary, cap, 0, TRAILER_MAGIC_PENDING, payload_crc32)
     }
 
     fn ensure_erased<F: NorFlash>(
@@ -475,6 +538,47 @@ impl OtaSlotManager {
         Ok(hdr)
     }
 
+    /// スロット内のイメージヘッダと全ペイロードを 1 パスで物理リードバックし、
+    /// IEEE CRC-32 と [`OtaSignatureVerifier`] による暗号署名の双方を検証する。
+    pub fn verify_slot_image_signed<F: NorFlash, V: OtaSignatureVerifier>(
+        slot: &mut F,
+        verifier: &mut V,
+        signature: &[u8],
+    ) -> Result<OtaImageHeader, OtaError> {
+        let (_es, cap) = Self::check_slot_geometry(slot)?;
+        let mut raw_hdr = [0u8; OTA_HEADER_BYTES];
+        slot.read(0, &mut raw_hdr)?;
+        let hdr = OtaImageHeader::decode(&raw_hdr)?;
+
+        let max_payload = cap.saturating_sub(OTA_HEADER_BYTES + OTA_TRAILER_BYTES);
+        if (hdr.payload_size as usize) > max_payload {
+            return Err(OtaError::ImageTooLarge);
+        }
+
+        verifier.begin(&hdr);
+        let mut hasher = Crc32Hasher::new();
+        let mut remaining = hdr.payload_size as usize;
+        let mut offset = OTA_HEADER_BYTES as u32;
+        let mut buf = [0u8; 64];
+
+        while remaining > 0 {
+            let take = remaining.min(buf.len());
+            slot.read(offset, &mut buf[..take])?;
+            hasher.update(&buf[..take]);
+            verifier.update_payload(&buf[..take]);
+            offset += take as u32;
+            remaining -= take;
+        }
+
+        if hasher.finalize() != hdr.payload_crc32 {
+            return Err(OtaError::CrcMismatch);
+        }
+        if !verifier.finalize_verify(&hdr, signature) {
+            return Err(OtaError::SignatureInvalid);
+        }
+        Ok(hdr)
+    }
+
     /// スロット末尾の 64B トレーラと先頭ヘッダを読み取り、現在の [`OtaSlotState`] とヘッダ（有効な場合）を返す。
     pub fn inspect_slot<F: NorFlash>(
         slot: &mut F,
@@ -520,6 +624,20 @@ impl OtaSlotManager {
     /// - `Confirmed`: セカンダリの CRC-32 を検証し、正常なら `BootConfirmedSecondary`（破損なら `RollbackToPrimary`）を返す。
     /// - `Empty` / `Rejected`: 通常どおりプライマリを起動する `BootPrimary` を返す。
     pub fn evaluate_boot_target<F: NorFlash>(secondary: &mut F) -> Result<BootDecision, OtaError> {
+        Self::evaluate_boot_target_with_auth(secondary, |_slot, _hdr| true)
+    }
+
+    /// セキュアブートローダ向け：CRC-32 検証に加えて任意の署名・真正性検査フック `auth_check` に合格した場合のみ
+    /// セカンダリスロットへの遷移（`TestBootSecondary` / `BootConfirmedSecondary`）を許可する。
+    /// `auth_check` が `false` を返した場合はセカンダリスロットを `Rejected` として封印し `RollbackToPrimary` を返す。
+    pub fn evaluate_boot_target_with_auth<F, Auth>(
+        secondary: &mut F,
+        mut auth_check: Auth,
+    ) -> Result<BootDecision, OtaError>
+    where
+        F: NorFlash,
+        Auth: FnMut(&mut F, &OtaImageHeader) -> bool,
+    {
         let (_es, cap) = Self::check_slot_geometry(secondary)?;
         let cap_u32 = cap as u32;
         let (state, _hdr) = Self::inspect_slot(secondary)?;
@@ -527,7 +645,7 @@ impl OtaSlotManager {
         match state {
             OtaSlotState::Empty | OtaSlotState::Rejected => Ok(BootDecision::BootPrimary),
             OtaSlotState::PendingTestBoot => match Self::verify_slot_image(secondary) {
-                Ok(hdr) => {
+                Ok(hdr) if auth_check(secondary, &hdr) => {
                     Self::write_trailer_stage(
                         secondary,
                         cap_u32,
@@ -537,7 +655,7 @@ impl OtaSlotManager {
                     )?;
                     Ok(BootDecision::TestBootSecondary(hdr.version))
                 }
-                Err(_) => {
+                _ => {
                     let _ = Self::reject_if_blank(secondary, cap_u32);
                     Ok(BootDecision::RollbackToPrimary)
                 }
@@ -548,8 +666,13 @@ impl OtaSlotManager {
                 Ok(BootDecision::RollbackToPrimary)
             }
             OtaSlotState::Confirmed => match Self::verify_slot_image(secondary) {
-                Ok(hdr) => Ok(BootDecision::BootConfirmedSecondary(hdr.version)),
-                Err(_) => Ok(BootDecision::RollbackToPrimary),
+                Ok(hdr) if auth_check(secondary, &hdr) => {
+                    Ok(BootDecision::BootConfirmedSecondary(hdr.version))
+                }
+                _ => {
+                    let _ = Self::reject_if_blank(secondary, cap_u32);
+                    Ok(BootDecision::RollbackToPrimary)
+                }
             },
         }
     }
@@ -639,6 +762,16 @@ impl OtaSlotManager {
             Ok(StageStatus::DirtyInvalid)
         }
     }
+}
+
+#[inline]
+const fn last_sector_needs_erase(
+    cap: u32,
+    erase_sz: u32,
+    erased_until: u32,
+    tail_erased: bool,
+) -> bool {
+    (cap - erase_sz) >= erased_until && !tail_erased
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -834,6 +967,91 @@ mod tests {
         assert_eq!(
             OtaSlotManager::evaluate_boot_target(&mut slot).unwrap(),
             BootDecision::BootPrimary
+        );
+    }
+
+    /// テスト用鍵付き MAC 署名検証器のモック（ドメイン非依存の `OtaSignatureVerifier` 実装例）。
+    struct KeyedTagVerifier {
+        secret_key: u32,
+        hasher: Crc32Hasher,
+    }
+
+    impl KeyedTagVerifier {
+        fn new(secret_key: u32) -> Self {
+            Self {
+                secret_key,
+                hasher: Crc32Hasher::new(),
+            }
+        }
+
+        fn sign(secret_key: u32, header: &OtaImageHeader, payload: &[u8]) -> [u8; 4] {
+            let mut h = Crc32Hasher::new();
+            h.update(&secret_key.to_le_bytes());
+            h.update(&header.encode());
+            h.update(payload);
+            h.finalize().to_le_bytes()
+        }
+    }
+
+    impl OtaSignatureVerifier for KeyedTagVerifier {
+        fn begin(&mut self, header: &OtaImageHeader) {
+            self.hasher = Crc32Hasher::new();
+            self.hasher.update(&self.secret_key.to_le_bytes());
+            self.hasher.update(&header.encode());
+        }
+
+        fn update_payload(&mut self, chunk: &[u8]) {
+            self.hasher.update(chunk);
+        }
+
+        fn finalize_verify(&mut self, _header: &OtaImageHeader, signature: &[u8]) -> bool {
+            signature == self.hasher.clone().finalize().to_le_bytes()
+        }
+    }
+
+    #[test]
+    fn ota_signed_verification_rejects_forged_signature_and_accepts_authentic_image() {
+        let mut slot = EccSlotFlash::new(256, 4);
+        let payload = [0x42u8; 200];
+        let ver = OtaVersion::new(1, 2, 0, 0);
+        let hdr = OtaImageHeader::new(ver, payload.len() as u32, crc32_ieee(&payload));
+
+        let mut verifier = KeyedTagVerifier::new(0xCAFE_BABE);
+        let forged_sig = KeyedTagVerifier::sign(0xDEAD_BEEF, &hdr, &payload);
+
+        // 1. 偽造署名イメージは finish_and_mark_pending_signed で拒否され、即 Rejected 封印されること
+        let mut mgr = OtaSlotManager::new();
+        mgr.begin_staging(&mut slot, hdr, None).unwrap();
+        mgr.write_chunk(&mut slot, &payload).unwrap();
+        assert_eq!(
+            mgr.finish_and_mark_pending_signed(&mut slot, &mut verifier, &forged_sig),
+            Err(OtaError::SignatureInvalid)
+        );
+        assert_eq!(
+            OtaSlotManager::inspect_slot(&mut slot).unwrap().0,
+            OtaSlotState::Rejected
+        );
+        assert_eq!(
+            OtaSlotManager::evaluate_boot_target(&mut slot).unwrap(),
+            BootDecision::BootPrimary
+        );
+
+        // 2. 正規署名イメージはリードバック署名検証を通過し、セキュアブート認証フックでも起動許可されること
+        let valid_sig = KeyedTagVerifier::sign(0xCAFE_BABE, &hdr, &payload);
+        mgr.begin_staging(&mut slot, hdr, None).unwrap();
+        for chunk in payload.chunks(19) {
+            mgr.write_chunk(&mut slot, chunk).unwrap();
+        }
+        let verified = mgr
+            .finish_and_mark_pending_signed(&mut slot, &mut verifier, &valid_sig)
+            .unwrap();
+        assert_eq!(verified.version, ver);
+        assert_eq!(
+            OtaSlotManager::evaluate_boot_target_with_auth(&mut slot, |s, _| {
+                OtaSlotManager::verify_slot_image_signed(s, &mut verifier, &valid_sig).is_ok()
+            })
+            .unwrap(),
+            BootDecision::TestBootSecondary(ver)
         );
     }
 }

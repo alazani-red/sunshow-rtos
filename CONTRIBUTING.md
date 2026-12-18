@@ -19,6 +19,9 @@ We aim to build a **lightweight, resilient, and joyful** general-purpose embedde
 
 For major architectural changes or new workspace crates, please open a **GitHub Issue** (or Discussion) first so we can align on design before you spend time on implementation.
 
+> [!IMPORTANT]
+> **Pre-1.0 (`0.x`) Evolution Policy**: `sunshow-rtos` has not yet reached `v1.0.0`. While in `0.x`, we prioritize memory soundness, deterministic real-time behavior, minimal ROM/RAM footprint, and clean architectural boundaries over strict backwards compatibility. Improvements that refine public APIs, `board.toml` schemas, or storage layouts are welcome — please discuss breaking changes in an Issue first and call them out clearly in your PR description.
+
 ---
 
 ## 2. Development Environment Setup

@@ -3,24 +3,36 @@
 **[English (README.md)](README.md)** | 日本語
 
 [![CI](https://github.com/alazani-red/sunshow-rtos/actions/workflows/ci.yml/badge.svg)](https://github.com/alazani-red/sunshow-rtos/actions/workflows/ci.yml)
+[![Status: Pre-1.0 (v0.1.0 Alpha)](https://img.shields.io/badge/status-pre--1.0%20(v0.1.0%20alpha)-yellow.svg)](#開発ステータス)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#ライセンス)
 [![Rust: 1.85+ (2024)](https://img.shields.io/badge/rust-1.85%2B%20(2024)-orange.svg)](Cargo.toml)
 
 **軽量・堅牢・開発が楽しい** Rust 製汎用組み込みリアルタイム OS（RTOS）。
 
-ARM Cortex-M0+ クラスの小容量マイコン（最小構成目標：ROM 6〜8 KB 以下 / RAM 1〜2 KB 以下、**実測 4,641 B [4.53 KB] ROM / 832 B [0.81 KB] RAM・外部クレート依存ゼロ**）から、NUCLEO-F401RE / F446RE（Cortex-M4F）、NUCLEO-U5A5ZJ-Q / STM32U5A5（Cortex-M33F、タスク別動的 MPU 隔離・IoT 通信・リアルタイム制御）まで単一の設計思想でスケールします。
+ARM Cortex-M0+ クラスの小容量マイコン（最小構成目標：ROM 6〜8 KB 以下 / RAM 1〜2 KB 以下、**ARM Cortex-M0+ 実機リンク済み ELF 実測 5,620 B [5.49 KB] ROM / 728 B [0.71 KB] RAM・外部クレート依存ゼロ**）から、NUCLEO-F401RE / F446RE（Cortex-M4F）、NUCLEO-U5A5ZJ-Q / STM32U5A5（Cortex-M33F、タスク別動的 MPU 隔離・IoT 通信・リアルタイム制御）まで単一の設計思想でスケールします。
 
 設計方針とアーキテクチャの詳細は [docs/development_policy.md](docs/development_policy.md) を参照してください。
 
 ---
 
+## 開発ステータス
+
+> [!WARNING]
+> **開発途上（Pre-1.0 / `v0.1.x` Alpha）— バージョン 1.0 未到達**
+>
+> `sunshow-rtos` は現在 `v1.0.0` に到達していない**初期開発段階（`v0.1.x`）**にあります。ご利用・ご検討にあたってはあらかじめ以下の点にご留意ください。
+> - **破壊的変更の可能性（API・仕様の未固定）**：`v1.0.0` 到達までは設計の洗練と機能拡充を優先するため、カーネル／ドライバの公開 API、HAL トレイト、`SVCall` 境界、`board.toml` 設定スキーマ、および Flash ストレージ／OTA メタデータ形式に**後方互換性のない破壊的変更**が予告なく入る可能性があります。
+> - **量産・高信頼用途に関する注意喚起**：ホスト単体テスト、QEMU Cortex-M33 ハードウェアフォルト注入 E2E テスト、および NUCLEO 実機検証を継続していますが、現時点では**第三者機関によるセキュリティ監査、機能安全認証、および長期フィールド稼働実績は完了していません**。評価・試作・技術検証・コントリビュートは大歓迎ですが、商用量産製品やミッションクリティカル／安全クリティカルな機器へのそのままの本番投入は推奨しておらず、採用する場合は利用者自身の責任において十分な独自検証を行ってください。
+
+---
+
 ## 主な特徴
 
-- **ハイブリッド実行モデル＆優先度継承付き統合同期**：極小の優先度付きプリエンプティブ・カーネルを土台に、各タスク内で省 RAM な `async/await` Executor を実行可能。優先度順・キャンセル安全な `WaitQueue`、双方向バックプレッシャ対応 `AsyncChannel`（`send().await` / `recv().await`）、マルチウェイタ `AsyncSignal`、優先度継承＆フォルトタスク救出連動 `PriorityMutex`、非同期 `TimerTable`（`delay_ticks`, `sleep_until`, `with_timeout`）、および真の `O(1)` `FixedSlab` を統合。
-- **段階的セキュリティ保護（タスク別動的 PMSAv8 MPU ＆ Lazy FPU）**：信頼済み特権タスクは MPU 切替コストゼロで高速動作させつつ、外部通信等の非特権境界タスクには `PendSV` エイリアスレジスタ切替によるタスク別動的 `PMSAv8` MPU リージョン（`Region 4..7`）＋ `PSPLIM` スタック下限保護を適用。オンデマンド Lazy FPU（`S16..S31`）退避と `SVCall` 引数ポインタ境界検証（Confused Deputy 防御）を完備。
-- **ゼロスピン非同期 HAL・Tickless Idle 省電力・共有バスドライバ**：サブティック端数補償付き `SysTickTickless`（`WFI` 省電力待機）、割り込み駆動 `AsyncUartPort` ＆ `InterruptEdgePin`、優先度継承＆エラー時 CS 自動復帰保証付きの `SharedSpiDevice` / `SharedI2cBus`、STM32F4 / STM32U5 レジスタレベル GPIO・UART・SPI・I2C・IWDG ドライバ、および汎用外部デバイスドライバ（`Lm75TempSensor`、256B ページ境界分割付き `JedecSpiFlash` / `JedecFlashVolume`）を提供。
-- **電源断安全 Flash ストレージ＆文鎮化ゼロ OTA 更新基盤**：境界保護 `FlashPartition`、わずか 64B ROM のニブルテーブル方式 IEEE `CRC-32`、16B ECC 内蔵 Flash 完全互換の電源断安全 KV ストア `NvsStore`（自動 GC コンパクション付き）＆循環追記リングログ `FlashRingLog`、ならびに `OtaSlotManager`（ダウングレード拒否、ストリーミング書込、Flash リードバック CRC-32 全検証、1 回限りテストブート、未確定クラッシュ／WDT リセット時の自動ロールバック）を搭載。
-- **宣言的ボード構成（TOML ＋ Overlay）＆ランタイム `ps` 診断**：外部ツール・外部クレート依存ゼロで GPIO・UART・SPI・I2C（オープンドレイン強制）・Watchdog・`status = "disabled"`・Flash `[partition.*]` 重複／容量検査をビルド時に検証して型安全な Rust 構造体とリンカスクリプトを生成。さらに `core::fmt` 不使用でタスク別スタック・ハイウォーターマーク（`0xA5A5_A5A5` カナリア走査＋最小 `PSP`）と CPU 稼働率を表示する `ps` 診断基盤を標準搭載。
+- **ハイブリッド実行モデル＆優先度継承付き統合同期**：極小の優先度付きプリエンプティブ・カーネル（ARMv7-M / v8-M では `BASEPRI = 0x80` マスクにより `0x00..=0x7F` のゼロ遅延ハードウェア割り込み帯を無遮断維持）を土台に、各タスク内で省 RAM な `async/await` Executor を実行可能。優先度順・キャンセル安全な `WaitQueue`、双方向バックプレッシャ対応 `AsyncChannel`（`send().await` / `recv().await`）、マルチウェイタ `AsyncSignal`、複数ロック保持対応の優先度継承＆フォルトタスク救出連動 `PriorityMutex`、非同期 `TimerTable`（`delay_ticks`, `sleep_until`, `with_timeout`）、および真の `O(1)` `FixedSlab` を統合。
+- **段階的セキュリティ保護（複数タスク動的 PMSAv8 MPU・システムコール IPC・Lazy FPU）**：信頼済み特権タスクは MPU 切替コストゼロで高速動作させつつ、複数の非特権境界タスクには `PendSV` エイリアスレジスタ切替による独立 `PMSAv8` MPU リージョン（`Region 4..7`）＋ `PSPLIM` スタック下限保護を適用。信頼済みカーネル内 `Waker` を用いた `svc #0` 非特権 `TypedIpcChannel` / `TypedIpcSignal` ＆非同期タイマ、オンデマンド Lazy FPU（`S16..S31`）退避、および `SVCall` / 例外 `PSP` 境界検証（Confused Deputy 防御）を完備。
+- **ゼロスピン非同期 HAL・Tickless Idle 省電力・内蔵/外部ドライバ**：起床競合フリー＆サブティック端数補償付き `SysTickTickless`（`WFI` 省電力待機）、割り込み駆動 `AsyncUartPort` ＆ `InterruptEdgePin`（EXTI）、優先度継承＆エラー時 CS 自動復帰保証付きの `SharedSpiDevice` / `SharedI2cBus`、STM32F4 / STM32U5 レジスタレベル GPIO・EXTI・UART・SPI・I2C・IWDG・内蔵 `NorFlash` ドライバ（STM32U5 128-bit ECC Quad-Word / 8 KB デュアルバンク、STM32F4 セクタ消去）、および汎用外部デバイスドライバ（`Lm75TempSensor`、協調イールド＆256B ページ分割付き `JedecSpiFlash` / `JedecFlashVolume`）を提供。
+- **電源断安全 Flash ストレージ・署名検証フック付き OTA・ブートローダ遷移**：境界保護 `FlashPartition`、わずか 64B ROM のニブルテーブル方式 IEEE `CRC-32`、16B ECC 内蔵 Flash 完全互換の電源断安全 KV ストア `NvsStore`（自動 GC コンパクション付き）＆循環追記リングログ `FlashRingLog`、`OtaSlotManager`（ダウングレード拒否、ストリーミング書込、Flash リードバック CRC-32 全検証＋`OtaSignatureVerifier` 暗号署名検証フック、1 回限りテストブート、自動ロールバック）、および Cortex-M ブートローダ用 `validate_boot_vector_table` / `relocate_vtor_and_jump` を搭載。
+- **宣言的ボード構成（TOML ＋ Overlay）・リンカ保護＆ランタイム `ps` 診断**：外部ツール・外部クレート依存ゼロで GPIO（`gpio_config` プル抵抗・極性・EXTI 定数生成）・UART・SPI・I2C（オープンドレイン強制）・Watchdog・`status = "disabled"`・Flash `[partition.*]` 重複／容量検査・OTA スロット用 `memory.x` 再配置（`boot_partition`）・例外用 MSP スタック余白リンク時 `ASSERT` を一括生成。さらに CRC-32 検証付き `.uninit` `CrashRecord` と `core::fmt` 不使用の `ps` 診断基盤を標準搭載。
 
 ---
 
@@ -48,13 +60,14 @@ cargo xtask test-qemu
 
 ```text
 [PASS] ALL 3 HARDWARE FAULTS CONTAINED & AUTO-RECOVERED ON CORTEX-M33!
-       restarts=3 | ctrl_cycles=41 | ctrl_missed=0 | vault=0x5AFEC0DE
+       restarts=3 | ctrl_cycles=39 | ctrl_missed=0 | vault=0x5AFEC0DE
 ----------------------------------------------------------------------
-[DIAG] uptime=401t cpu_busy=60.0% (busy=240t idle=160t) tickless_saved=155t/32x timers=0 faults=3
-  #0 prio=1 mode=Priv state=Sleeping sw=41 ticks=0 stack=264/264/1024B(25%)
-  #1 prio=2 mode=Unpriv+MPU state=Sleeping sw=76 ticks=237 stack=256/256/1728B(14%)
-  #2 prio=2 mode=Priv state=Ready sw=74 ticks=3 stack=984/1364/2048B(66%)
-  #3 prio=255 mode=Priv(Idle) state=Ready sw=55 ticks=160 stack=184/320/768B(41%)
+[DIAG] uptime=386t cpu_busy=63.8% (busy=245t idle=139t) tickless_saved=125t/35x timers=1 faults=3
+  #0 prio=1 mode=Priv state=Sleeping sw=40 ticks=1 stack=264/264/1024B(25%)
+  #1 prio=2 mode=Unpriv+MPU state=Blocked sw=104 ticks=243 stack=264/296/1728B(17%)
+  #2 prio=2 mode=Priv state=Ready sw=70 ticks=1 stack=2024/2516/3072B(81%)
+  #3 prio=2 mode=Unpriv+MPU state=Sleeping sw=32 ticks=0 stack=248/248/1248B(19%)
+  #4 prio=255 mode=Priv(Idle) state=Ready sw=49 ticks=139 stack=232/256/768B(33%)
 ```
 
 ---
@@ -80,8 +93,8 @@ sunshow-rtos/
 │   ├── sunshow-subsys/        # DI Shell（履歴・カーソル編集対応）・ps 診断・ゼロスピン AsyncUart/共有バス・電源断安全 NVS/RingLog・CRC32/OTA
 │   ├── sunshow-drivers/       # MCU 非依存の外部デバイスドライバ（モデム電源シーケンサ・LM75 温度センサ・JEDEC SPI Flash）
 │   ├── sunshow-mps2/          # Arm MPS2+ (非ブロッキング対応 CMSDK APB UART・QEMU Semihosting) HAL ドライバ
-│   ├── sunshow-stm32f4/       # STM32F4 シリーズ汎用 HAL ドライバ (GPIO, EXTI, USART, SPI, I2C, IWDG)
-│   └── sunshow-stm32u5/       # STM32U5 シリーズ汎用 HAL ドライバ (GPIO, EXTI, USART, FIFO SPI, AUTOEND I2C, IWDG)
+│   ├── sunshow-stm32f4/       # STM32F4 シリーズ汎用 HAL ドライバ (GPIO, EXTI, USART, SPI, I2C, IWDG, 内蔵 NorFlash)
+│   └── sunshow-stm32u5/       # STM32U5 シリーズ汎用 HAL ドライバ (GPIO, EXTI, USART, FIFO SPI, AUTOEND I2C, IWDG, ECC 内蔵 NorFlash)
 ├── examples/                  # OS 汎用リファレンスサンプル
 │   ├── minimal/               # TOML+Overlay 生成・ハイブリッド実行・最小サイズ検証ターゲット
 │   ├── nucleo_f401re_app/     # 4層クリーンアーキテクチャ構成の NUCLEO-F401RE / F446RE 汎用サンプル
@@ -127,6 +140,9 @@ cargo test
 # ARM Cortex-M33 ファームウェアのビルド (`build.rs` のボード名を "nucleo_f446re" や独自 "board.toml" に変更可能)
 cargo build --release --target thumbv8m.main-none-eabihf --features bare-metal
 ```
+
+> [!NOTE]
+> `sunshow-rtos` は現在 `v1.0` 未満（`0.x`）の開発途上にあるため、`main` ブランチには破壊的変更が入る場合があります。外部アプリ側でビルド再現性を固定したい場合は、`Cargo.toml` の Git 依存先を特定の `rev = "<commit-sha>"` またはリリースタグにピン留めすることを推奨します。
 
 ---
 

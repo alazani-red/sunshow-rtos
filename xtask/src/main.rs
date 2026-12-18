@@ -109,7 +109,10 @@ fn main() -> ExitCode {
     let result = match subcmd {
         "version" => cmd_version(),
         "verify" => cmd_verify(),
-        "size" => cmd_size(),
+        "size" => {
+            let allow_host = args[1..].iter().any(|a| a == "--allow-host-fallback");
+            cmd_size(allow_host)
+        }
         "bump" => cmd_bump(&args[1..]),
         "check-embedded" => cmd_check_embedded(),
         "build-qemu" => cmd_build_qemu(false).map(|_| ()),
@@ -215,7 +218,112 @@ fn verify_boards(root: &Path) -> Result<usize, String> {
     Ok(board_files.len())
 }
 
-fn measure_linked_footprint(
+const ARM_SIZE_TARGETS: [&str; 3] = [
+    "thumbv6m-none-eabi",
+    "thumbv7em-none-eabihf",
+    "thumbv8m.main-none-eabihf",
+];
+
+fn is_rust_target_installed(root: &Path, target: &str) -> bool {
+    let Ok(out) = Command::new("rustc")
+        .args(["--print", "target-libdir", "--target", target])
+        .current_dir(root)
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let name = e.file_name();
+        let s = name.to_string_lossy();
+        s.starts_with("libcore") && s.ends_with(".rlib")
+    })
+}
+
+fn has_all_arm_size_targets(root: &Path) -> bool {
+    ARM_SIZE_TARGETS
+        .iter()
+        .all(|target| is_rust_target_installed(root, target))
+}
+
+fn parse_berkeley_size_elf(elf_path: &Path) -> Result<SectionSizes, String> {
+    let candidates = ["arm-none-eabi-size", "llvm-size", "rust-size", "size"];
+    let mut size_stdout = None;
+    for tool in candidates {
+        if let Ok(out) = Command::new(tool).arg(elf_path).output()
+            && out.status.success()
+        {
+            size_stdout = Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            break;
+        }
+    }
+    let stdout = size_stdout.ok_or_else(|| {
+        "`arm-none-eabi-size` または `size` コマンドの実行に失敗しました".to_string()
+    })?;
+
+    let data_line = stdout
+        .lines()
+        .nth(1)
+        .ok_or_else(|| format!("`size` 出力の解析に失敗しました:\n{stdout}"))?;
+    let cols: Vec<&str> = data_line.split_whitespace().collect();
+    if cols.len() < 3 {
+        return Err(format!("`size` 出力列が不足しています: `{data_line}`"));
+    }
+
+    let text: usize = cols[0].parse().map_err(|_| "text 数値解析エラー")?;
+    let data: usize = cols[1].parse().map_err(|_| "data 数値解析エラー")?;
+    let bss: usize = cols[2].parse().map_err(|_| "bss 数値解析エラー")?;
+    Ok(SectionSizes { text, data, bss })
+}
+
+fn measure_arm_bin_footprint(
+    root: &Path,
+    target: &str,
+    package: &str,
+    bin_name: &str,
+    features: &[&str],
+) -> Result<SectionSizes, String> {
+    let mut feat_list = vec!["bare-metal"];
+    feat_list.extend_from_slice(features);
+
+    let status = Command::new("cargo")
+        .args([
+            "build",
+            "--release",
+            "--target",
+            target,
+            "-p",
+            package,
+            "--bin",
+            bin_name,
+            "--no-default-features",
+            "--features",
+            &feat_list.join(","),
+        ])
+        .current_dir(root)
+        .status()
+        .map_err(|e| format!("ARM リリースビルド起動に失敗: {e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "`{package}` ({bin_name}, target={target}) の ARM リリースビルドに失敗しました"
+        ));
+    }
+
+    let elf_path = root
+        .join("target")
+        .join(target)
+        .join("release")
+        .join(bin_name);
+    parse_berkeley_size_elf(&elf_path)
+}
+
+fn measure_host_fallback_footprint(
     root: &Path,
     package: &str,
     archive_name: &str,
@@ -265,142 +373,171 @@ fn measure_linked_footprint(
         ));
     }
 
-    let size_out = Command::new("size")
-        .arg(&linked_elf)
-        .output()
-        .map_err(|e| format!("`size` コマンドの実行に失敗しました: {e}"))?;
+    let res = parse_berkeley_size_elf(&linked_elf);
     let _ = fs::remove_file(&linked_elf);
-
-    if !size_out.status.success() {
-        return Err("`size` コマンドがエラー終了しました".into());
-    }
-
-    let stdout = String::from_utf8_lossy(&size_out.stdout);
-    let data_line = stdout
-        .lines()
-        .nth(1)
-        .ok_or_else(|| format!("`size` 出力の解析に失敗しました:\n{stdout}"))?;
-    let cols: Vec<&str> = data_line.split_whitespace().collect();
-    if cols.len() < 3 {
-        return Err(format!("`size` 出力列が不足しています: `{data_line}`"));
-    }
-
-    let text: usize = cols[0].parse().map_err(|_| "text 数値解析エラー")?;
-    let data: usize = cols[1].parse().map_err(|_| "data 数値解析エラー")?;
-    let bss: usize = cols[2].parse().map_err(|_| "bss 数値解析エラー")?;
-
-    Ok(SectionSizes { text, data, bss })
+    res
 }
 
-fn cmd_size() -> Result<(), String> {
+fn cmd_size(allow_host_fallback: bool) -> Result<(), String> {
     let root = workspace_root();
     let ver = read_current_version(&root)?;
+    let arm_ready = has_all_arm_size_targets(&root);
 
-    let kernel_only = measure_linked_footprint(
-        &root,
-        "sunshow-minimal",
-        "libsunshow_minimal.a",
-        "sunshow_minimal_kernel_entry",
-        &["board-nucleo-f401re"],
-        &[],
-    )?;
-    let with_shell_f401 = measure_linked_footprint(
-        &root,
-        "sunshow-minimal",
-        "libsunshow_minimal.a",
-        "sunshow_minimal_kernel_entry",
-        &["board-nucleo-f401re", "shell"],
-        &["sunshow_minimal_shell_poll"],
-    )?;
-    let with_shell_u5 = measure_linked_footprint(
-        &root,
-        "sunshow-minimal",
-        "libsunshow_minimal.a",
-        "sunshow_minimal_kernel_entry",
-        &["board-nucleo-u5a5zj-q", "shell"],
-        &["sunshow_minimal_shell_poll"],
-    )?;
-    let f401_full_app = measure_linked_footprint(
-        &root,
-        "sunshow-nucleo-f401re-app",
-        "libsunshow_nucleo_f401re_app.a",
-        "sunshow_f401re_firmware_entry",
-        &["board-nucleo-f401re"],
-        &[],
-    )?;
-
-    let mut report = String::new();
-    let _ = writeln!(
-        report,
-        "sunshow-rtos v{} フットプリント実測レポート (ld --gc-sections, opt-level=\"z\", Fat LTO)",
-        ver.format_semver()
-    );
-    let _ = writeln!(
-        report,
-        "--------------------------------------------------------------------------------"
-    );
-    let _ = writeln!(
-        report,
-        "構成                                      |    ROM (text+data) |    RAM (data+bss)"
-    );
-    let _ = writeln!(
-        report,
-        "------------------------------------------+--------------------+------------------"
-    );
-    let rows = [
-        ("Minimal Kernel (F401RE, Shell OFF)", kernel_only),
-        ("Kernel + Interactive Shell (F401RE)", with_shell_f401),
-        ("Kernel + Shell + MPU (NUCLEO-U5A5ZJ-Q)", with_shell_u5),
-        ("F401RE Sample App (4-Layer Clean Arch)", f401_full_app),
-    ];
-    for (label, sz) in rows {
-        let _ = writeln!(
-            report,
-            "{:<41} | {:>8} B ({:>4.2} KB) | {:>7} B ({:>4.2} KB)",
-            label,
-            sz.rom_bytes(),
-            sz.rom_bytes() as f64 / 1024.0,
-            sz.ram_bytes(),
-            sz.ram_bytes() as f64 / 1024.0
+    if !arm_ready && !allow_host_fallback {
+        return Err(
+            "ARM Cortex-M ターゲット (`thumbv6m-none-eabi`, `thumbv7em-none-eabihf`, `thumbv8m.main-none-eabihf`) が現在の rustc に導入されていません。\n\
+             正確な ARM 実機 ELF フットプリント（ベクタテーブル・PendSV アセンブリ込み）を計測するには DevContainer 内で実行するか、\n\
+             `rustup target add thumbv6m-none-eabi thumbv7em-none-eabihf thumbv8m.main-none-eabihf` を実行してください\n\
+             （ホスト環境での概算のみ確認する場合は `cargo xtask size --allow-host-fallback` を指定できます）。"
+                .into(),
         );
     }
-    let _ = writeln!(
-        report,
-        "--------------------------------------------------------------------------------"
-    );
-    let _ = writeln!(
-        report,
-        "最小カーネル上限バジェット: ROM <= {} B ({:.1} KB), RAM <= {} B ({:.1} KB)",
-        MINIMAL_ROM_BUDGET_BYTES,
-        MINIMAL_ROM_BUDGET_BYTES as f64 / 1024.0,
-        MINIMAL_RAM_BUDGET_BYTES,
-        MINIMAL_RAM_BUDGET_BYTES as f64 / 1024.0
-    );
 
-    print!("{report}");
+    let mut report = String::new();
+    let budget_checks: Vec<(&str, SectionSizes)>;
 
-    // 規約に従い logs/ 配下へ計測レポートを保存（Git 管理対象外）
-    let logs_dir = root.join("logs");
-    if logs_dir.is_dir() {
-        let _ = fs::write(logs_dir.join("footprint_report.log"), &report);
-    }
+    if arm_ready {
+        let kernel_m0 = measure_arm_bin_footprint(
+            &root,
+            "thumbv6m-none-eabi",
+            "sunshow-minimal",
+            "minimal_fw",
+            &["board-nucleo-f401re"],
+        )?;
+        let kernel_f401 = measure_arm_bin_footprint(
+            &root,
+            "thumbv7em-none-eabihf",
+            "sunshow-minimal",
+            "minimal_fw",
+            &["board-nucleo-f401re"],
+        )?;
+        let with_shell_f401 = measure_arm_bin_footprint(
+            &root,
+            "thumbv7em-none-eabihf",
+            "sunshow-minimal",
+            "minimal_fw",
+            &["board-nucleo-f401re", "shell"],
+        )?;
+        let with_shell_u5 = measure_arm_bin_footprint(
+            &root,
+            "thumbv8m.main-none-eabihf",
+            "sunshow-minimal",
+            "minimal_fw",
+            &["board-nucleo-u5a5zj-q", "shell"],
+        )?;
+        let f401_full_app = measure_arm_bin_footprint(
+            &root,
+            "thumbv7em-none-eabihf",
+            "sunshow-nucleo-f401re-app",
+            "nucleo_f4_fw",
+            &["board-nucleo-f401re"],
+        )?;
 
-    if kernel_only.rom_bytes() > MINIMAL_ROM_BUDGET_BYTES {
-        return Err(format!(
-            "最小カーネルの ROM サイズ ({} B) が上限バジェット ({} B) を超過しています！",
+        let _ = writeln!(
+            report,
+            "sunshow-rtos v{} ARM Cortex-M 実機リンク済み ELF フットプリントレポート (rust-lld --gc-sections, opt-level=\"z\", Fat LTO)",
+            ver.format_semver()
+        );
+        let _ = writeln!(
+            report,
+            "---------------------------------------------------------------------------------------"
+        );
+        let _ = writeln!(
+            report,
+            "構成 (ターゲット ABI)                            |    ROM (text+data) |    RAM (data+bss)"
+        );
+        let _ = writeln!(
+            report,
+            "-------------------------------------------------+--------------------+------------------"
+        );
+        let rows = [
+            ("Minimal Kernel (Cortex-M0+, thumbv6m)", kernel_m0),
+            ("Minimal Kernel (F401RE, thumbv7em-hf)", kernel_f401),
+            ("Kernel + Shell (F401RE, thumbv7em-hf)", with_shell_f401),
+            ("Kernel + Shell + MPU (U5A5, thumbv8m.main)", with_shell_u5),
+            ("F401RE Sample App (4-Layer, thumbv7em-hf)", f401_full_app),
+        ];
+        for (label, sz) in rows {
+            let _ = writeln!(
+                report,
+                "{:<48} | {:>8} B ({:>4.2} KB) | {:>7} B ({:>4.2} KB)",
+                label,
+                sz.rom_bytes(),
+                sz.rom_bytes() as f64 / 1024.0,
+                sz.ram_bytes(),
+                sz.ram_bytes() as f64 / 1024.0
+            );
+        }
+        let _ = writeln!(
+            report,
+            "---------------------------------------------------------------------------------------"
+        );
+        let _ = writeln!(
+            report,
+            "最小カーネル上限バジェット: ROM <= {} B ({:.1} KB), RAM <= {} B ({:.1} KB)",
+            MINIMAL_ROM_BUDGET_BYTES,
+            MINIMAL_ROM_BUDGET_BYTES as f64 / 1024.0,
+            MINIMAL_RAM_BUDGET_BYTES,
+            MINIMAL_RAM_BUDGET_BYTES as f64 / 1024.0
+        );
+
+        print!("{report}");
+
+        // ARM 実ターゲットで計測した場合のみ logs/footprint_report.log を正式更新する
+        let logs_dir = root.join("logs");
+        if logs_dir.is_dir() {
+            let _ = fs::write(logs_dir.join("footprint_report.log"), &report);
+        }
+        budget_checks = vec![
+            ("Minimal Kernel (Cortex-M0+)", kernel_m0),
+            ("Minimal Kernel (Cortex-M4F)", kernel_f401),
+        ];
+    } else {
+        println!(
+            "  [WARN] ARM Cortex-M rustlib 未導入環境のためホストフォールバック概算を実行します (logs/footprint_report.log は更新しません)"
+        );
+        let kernel_only = measure_host_fallback_footprint(
+            &root,
+            "sunshow-minimal",
+            "libsunshow_minimal.a",
+            "sunshow_minimal_kernel_entry",
+            &["board-nucleo-f401re"],
+            &[],
+        )?;
+        let _ = writeln!(
+            report,
+            "  [HOST FALLBACK] Minimal Kernel (host staticlib): ROM = {} B ({:.2} KB), RAM = {} B ({:.2} KB)",
             kernel_only.rom_bytes(),
-            MINIMAL_ROM_BUDGET_BYTES
-        ));
-    }
-    if kernel_only.ram_bytes() > MINIMAL_RAM_BUDGET_BYTES {
-        return Err(format!(
-            "最小カーネルの RAM サイズ ({} B) が上限バジェット ({} B) を超過しています！",
+            kernel_only.rom_bytes() as f64 / 1024.0,
             kernel_only.ram_bytes(),
-            MINIMAL_RAM_BUDGET_BYTES
-        ));
+            kernel_only.ram_bytes() as f64 / 1024.0
+        );
+        print!("{report}");
+        budget_checks = vec![("Minimal Kernel (host fallback)", kernel_only)];
     }
 
-    println!("  [OK] フットプリント・バジェット検証クリア (logs/footprint_report.log に記録)");
+    for (label, sz) in budget_checks {
+        if sz.rom_bytes() > MINIMAL_ROM_BUDGET_BYTES {
+            return Err(format!(
+                "`{label}` の ROM サイズ ({} B) が上限バジェット ({} B) を超過しています！",
+                sz.rom_bytes(),
+                MINIMAL_ROM_BUDGET_BYTES
+            ));
+        }
+        if sz.ram_bytes() > MINIMAL_RAM_BUDGET_BYTES {
+            return Err(format!(
+                "`{label}` の RAM サイズ ({} B) が上限バジェット ({} B) を超過しています！",
+                sz.ram_bytes(),
+                MINIMAL_RAM_BUDGET_BYTES
+            ));
+        }
+    }
+
+    if arm_ready {
+        println!("  [OK] ARM 実機 ELF フットプリント・バジェット検証クリア (logs/footprint_report.log に記録)");
+    } else {
+        println!("  [OK] ホストフォールバック・バジェット概算クリア");
+    }
     Ok(())
 }
 
@@ -451,7 +588,7 @@ fn cmd_verify() -> Result<(), String> {
     }
 
     println!("=== [4/5] 最小フットプリント (ROM/RAM) バジェット監視 ===");
-    cmd_size()?;
+    cmd_size(true)?;
 
     println!("=== [5/5] 外部アプリ用スターターテンプレート (Out-of-Tree) 独立検証 ===");
     cmd_test_template()?;

@@ -10,6 +10,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod ipc;
 pub mod runtime;
 pub mod sync;
 pub mod timer;
@@ -17,6 +18,13 @@ pub mod timer;
 #[doc(hidden)]
 pub use sunshow_arch as __arch;
 
+pub use ipc::{
+    DEFAULT_MAX_IPC_ENDPOINTS, IpcHandle, IpcRecvFuture, IpcSendFuture, IpcSignalWaitFuture,
+    IpcSubOp, KernelIpcEndpoint, SyscallDelayFuture, SyscallTimeoutFuture, SyscallTimerReq,
+    TimerSubOp, TypedIpcChannel, TypedIpcSignal, noop_syscall_waker, syscall_block_on,
+    syscall_delay_ticks, syscall_sleep_until, syscall_wait_notification, syscall_wait_until_flag,
+    with_syscall_timeout,
+};
 pub use runtime::{
     ContainedFaultNotice, CriticalCell, DispatchedTask, FatalFaultHook, FaultResolution,
     KernelCell, KernelRuntime, PendSvOutcome, SyscallNumber, TaskEntryFn, TaskWakeBinding,
@@ -106,34 +114,129 @@ impl FaultKind {
     }
 }
 
-/// `.uninit` RAM 等へ保存可能な軽量バイナリクラッシュレコード（12 バイト固定）。
+/// `.uninit` RAM 等へ保存可能な CRC-32 整合性保護付きバイナリクラッシュレコード（28 バイト固定）。
+///
+/// - `core::fmt` を一切使用せず、`PC`・`LR`・違反アドレス（`MMFAR` / `BFAR` / `PSP`）・`CFSR` を保持する。
+/// - コールドブート直後の未初期化 SRAM ゴミやブラウンアウト途中書き込みによる破損を IEEE 802.3 `crc32` で確実に検出・除外する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 pub struct CrashRecord {
     pub magic: u32,
     pub program_counter: u32,
+    pub link_register: u32,
+    pub fault_addr: u32,
+    pub cfsr: u32,
     pub task_id: u8,
     pub fault_kind: u8,
     pub reserved: u16,
+    pub crc32: u32,
 }
 
 impl CrashRecord {
     pub const MAGIC: u32 = 0x5355_4E53; // "SUNS"
 
+    /// 無効（空）状態のゼロ初期化レコードを返す（`.uninit` 静的変数の初期値およびクリア用）。
     #[inline]
-    pub const fn new(task_id: TaskId, fault: FaultKind, pc: u32) -> Self {
+    pub const fn empty() -> Self {
         Self {
-            magic: Self::MAGIC,
-            program_counter: pc,
-            task_id: task_id.0,
-            fault_kind: fault as u8,
+            magic: 0,
+            program_counter: 0,
+            link_register: 0,
+            fault_addr: 0,
+            cfsr: 0,
+            task_id: 0,
+            fault_kind: 0,
             reserved: 0,
+            crc32: 0,
         }
     }
 
     #[inline]
+    const fn crc32_update_u32(mut state: u32, word: u32) -> u32 {
+        let bytes = word.to_le_bytes();
+        let mut i = 0;
+        while i < 4 {
+            state ^= bytes[i] as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                if (state & 1) != 0 {
+                    state = (state >> 1) ^ 0xEDB8_8320;
+                } else {
+                    state >>= 1;
+                }
+                bit += 1;
+            }
+            i += 1;
+        }
+        state
+    }
+
+    /// ペイロード 24 バイトに対する標準 IEEE 802.3 CRC-32 を `const fn` で算出する（ROM テーブル 0 バイト）。
+    #[inline]
+    pub const fn expected_crc32(&self) -> u32 {
+        let meta_word = (self.task_id as u32)
+            | ((self.fault_kind as u32) << 8)
+            | ((self.reserved as u32) << 16);
+        let mut s = 0xFFFF_FFFFu32;
+        s = Self::crc32_update_u32(s, self.magic);
+        s = Self::crc32_update_u32(s, self.program_counter);
+        s = Self::crc32_update_u32(s, self.link_register);
+        s = Self::crc32_update_u32(s, self.fault_addr);
+        s = Self::crc32_update_u32(s, self.cfsr);
+        s = Self::crc32_update_u32(s, meta_word);
+        !s
+    }
+
+    /// 基本情報（タスク ID・フォルト種別・発生 `PC`）から CRC-32 署名済みレコードを生成する。
+    #[inline]
+    pub const fn new(task_id: TaskId, fault: FaultKind, pc: u32) -> Self {
+        Self::with_details(task_id, fault, pc, 0, 0, 0)
+    }
+
+    /// `LR`・違反アドレス・`CFSR` を含む完全な詳細情報から CRC-32 署名済みレコードを生成する。
+    #[inline]
+    pub const fn with_details(
+        task_id: TaskId,
+        fault: FaultKind,
+        pc: u32,
+        lr: u32,
+        fault_addr: u32,
+        cfsr: u32,
+    ) -> Self {
+        let mut rec = Self {
+            magic: Self::MAGIC,
+            program_counter: pc,
+            link_register: lr,
+            fault_addr,
+            cfsr,
+            task_id: task_id.0,
+            fault_kind: fault as u8,
+            reserved: 0,
+            crc32: 0,
+        };
+        rec.crc32 = rec.expected_crc32();
+        rec
+    }
+
+    /// `MAGIC` および `CRC-32` チェックサムの双方が一致する有効なクラッシュレコードかを検証する。
+    #[inline]
     pub const fn is_valid(&self) -> bool {
-        self.magic == Self::MAGIC
+        self.magic == Self::MAGIC && self.crc32 == self.expected_crc32()
+    }
+
+    /// `.uninit` 等に配置された永続クラッシュスロットから volatile 読み出しして検証し、
+    /// 次回通常リセット時に古い記録が残留しないよう即座にスロットをゼロクリアする。
+    ///
+    /// # Safety
+    /// `slot` は有効かつ読み書き可能な 4 バイト整列 `CrashRecord` メモリを指していること。
+    pub unsafe fn take_from_uninit(slot: *mut Self) -> Option<Self> {
+        // SAFETY: 呼び出し元が slot の有効性を保証する。読み取り直後に必ず無効化して二重報告を防ぐ。
+        let rec = unsafe {
+            let loaded = core::ptr::read_volatile(slot);
+            core::ptr::write_volatile(slot, Self::empty());
+            loaded
+        };
+        if rec.is_valid() { Some(rec) } else { None }
     }
 }
 
@@ -156,7 +259,12 @@ pub enum KernelError {
     MutexBusy,
     /// 非同期タイムアウト待機（`with_timeout` 等）が指定 tick 期限を超過した。
     Timeout,
+    /// 非同期システムコールポーリングにおいて完了条件未達のため待機登録された（`Poll::Pending` 相当）。
+    WouldBlock,
 }
+
+/// 単一タスクが同時に個別天井優先度を追跡できる [`PriorityMutex`] の最大保持スロット数。
+pub const MAX_HELD_MUTEXES_PER_TASK: usize = 4;
 
 /// タスク制御ブロック（TCB）。
 #[derive(Debug, Clone, Copy)]
@@ -168,6 +276,10 @@ pub struct TaskControlBlock {
     pub priority: Priority,
     /// 現在このタスクが保持している [`PriorityMutex`] の数（`0` に戻った時点で `priority = base_priority` へ復元）。
     pub held_mutexes: u8,
+    /// 保持中 [`PriorityMutex`] ごとの識別キー（アドレス由来、空きは `0`）。
+    pub(crate) mutex_keys: [usize; MAX_HELD_MUTEXES_PER_TASK],
+    /// 保持中 [`PriorityMutex`] ごとの現在の最高待機優先度（待機なしは `Priority(u8::MAX)`）。
+    pub(crate) mutex_boosts: [Priority; MAX_HELD_MUTEXES_PER_TASK],
     pub privilege: PrivilegeLevel,
     pub state: TaskState,
     pub stack_ptr: usize,
@@ -180,12 +292,32 @@ pub struct TaskControlBlock {
     pub stack_painted: bool,
     /// 現在スタック上に FPU 拡張フレーム（`S16..S31` + 26-word HW フレーム）が退避されているか。
     pub fpu_active: bool,
+    /// カーネル管理の IPC または非同期タイマ起床通知が到着済みか（`WaitNotification` TOCTOU 競合防止フラグ）。
+    pub(crate) ipc_notified: bool,
     /// スケジューラによりディスパッチされた累積回数。
     pub dispatch_count: u32,
     /// このタスクが実行中（`current`）の状態で経過した累積ティック数。
     pub run_ticks: u32,
     /// 非特権タスク固有の動的 PMSAv8 MPU スロット（Region `4..=7` 切替・`SVC` 境界検査用）。
     pub mpu_slots: Option<TaskMpuSlots>,
+}
+
+impl TaskControlBlock {
+    fn recompute_effective_priority(&mut self) {
+        if self.held_mutexes == 0 {
+            self.mutex_keys = [0; MAX_HELD_MUTEXES_PER_TASK];
+            self.mutex_boosts = [Priority(u8::MAX); MAX_HELD_MUTEXES_PER_TASK];
+            self.priority = self.base_priority;
+            return;
+        }
+        let mut eff = self.base_priority;
+        for idx in 0..MAX_HELD_MUTEXES_PER_TASK {
+            if self.mutex_keys[idx] != 0 && self.mutex_boosts[idx] < eff {
+                eff = self.mutex_boosts[idx];
+            }
+        }
+        self.priority = eff;
+    }
 }
 
 /// 単一タスクの実行統計・優先度継承状態・スタックウォーターマーク診断スナップショット。
@@ -388,6 +520,8 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
                     base_priority: priority,
                     priority,
                     held_mutexes: 0,
+                    mutex_keys: [0; MAX_HELD_MUTEXES_PER_TASK],
+                    mutex_boosts: [Priority(u8::MAX); MAX_HELD_MUTEXES_PER_TASK],
                     privilege,
                     state: TaskState::Ready,
                     stack_ptr: initial_sp,
@@ -396,6 +530,7 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
                     min_stack_ptr: initial_sp,
                     stack_painted: false,
                     fpu_active: false,
+                    ipc_notified: false,
                     dispatch_count: 0,
                     run_ticks: 0,
                     mpu_slots,
@@ -406,8 +541,25 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         Err(KernelError::TaskTableFull)
     }
 
-    /// [`PriorityMutex`] 獲得時にオーナーの保持カウントをインクリメントする。
+    /// [`PriorityMutex`] 獲得時にオーナーの保持カウントをインクリメントする（キー省略互換版）。
     pub fn on_mutex_acquired(&mut self, owner: TaskId) -> Result<(), KernelError> {
+        let _ = self.on_mutex_acquired_keyed(owner, 0, None)?;
+        Ok(())
+    }
+
+    /// [`PriorityMutex`] 獲得時にオーナーの保持スロットを記録し、既存ウェイタがいれば即座に優先度天井を反映する。
+    pub fn on_mutex_acquired_keyed(
+        &mut self,
+        owner: TaskId,
+        mutex_key: usize,
+        initial_ceiling: Option<Priority>,
+    ) -> Result<PreemptDecision, KernelError> {
+        let current_prio = self
+            .current
+            .and_then(|c| self.tasks.get(c))
+            .and_then(|opt| opt.as_ref())
+            .map(|t| t.priority);
+
         let Some(Some(tcb)) = self.tasks.get_mut(owner.0 as usize) else {
             return Err(KernelError::InvalidTaskId);
         };
@@ -415,7 +567,38 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
             return Err(KernelError::TaskFaulted);
         }
         tcb.held_mutexes = tcb.held_mutexes.saturating_add(1);
-        Ok(())
+        let ceiling_val = initial_ceiling.unwrap_or(Priority(u8::MAX));
+
+        if mutex_key != 0 {
+            let mut recorded = false;
+            for idx in 0..MAX_HELD_MUTEXES_PER_TASK {
+                if tcb.mutex_keys[idx] == mutex_key || tcb.mutex_keys[idx] == 0 {
+                    tcb.mutex_keys[idx] = mutex_key;
+                    tcb.mutex_boosts[idx] = ceiling_val;
+                    recorded = true;
+                    break;
+                }
+            }
+            if !recorded && ceiling_val < tcb.priority {
+                tcb.priority = ceiling_val;
+            }
+        }
+
+        let prev_prio = tcb.priority;
+        if (tcb.held_mutexes as usize) <= MAX_HELD_MUTEXES_PER_TASK && mutex_key != 0 {
+            tcb.recompute_effective_priority();
+        } else if ceiling_val < tcb.priority {
+            tcb.priority = ceiling_val;
+        }
+
+        if tcb.priority < prev_prio && tcb.state == TaskState::Ready {
+            return match current_prio {
+                Some(curr_p) if tcb.priority < curr_p => Ok(PreemptDecision::ContextSwitchNeeded),
+                None => Ok(PreemptDecision::ContextSwitchNeeded),
+                _ => Ok(PreemptDecision::KeepRunning),
+            };
+        }
+        Ok(PreemptDecision::KeepRunning)
     }
 
     /// 優先度継承（Priority Inheritance）：ロック保持中の `owner` に対し、待機中タスクの優先度 `waiter_prio` が
@@ -453,26 +636,111 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         Ok(PreemptDecision::KeepRunning)
     }
 
+    /// 指定 [`PriorityMutex`] (`mutex_key`) の現在の最高待機優先度 `highest_waiter` を `owner` に同期する。
+    ///
+    /// - 高優先度ウェイタ新規到着時は `owner` の実効優先度を即座に引き上げる。
+    /// - ウェイタのタイムアウト／途中キャンセル（`Drop`）時は他保持 Mutex の天井と `base_priority` から
+    ///   正確な実効優先度を再計算して降格させ、より高優先度の `Ready` タスクがいればプリエンプションを要求する。
+    pub fn sync_mutex_ceiling(
+        &mut self,
+        owner: TaskId,
+        mutex_key: usize,
+        highest_waiter: Option<Priority>,
+    ) -> Result<PreemptDecision, KernelError> {
+        let owner_idx = owner.0 as usize;
+        let current_prio = self
+            .current
+            .and_then(|c| self.tasks.get(c))
+            .and_then(|opt| opt.as_ref())
+            .map(|t| t.priority);
+
+        let (prev_prio, new_prio, owner_state) = {
+            let Some(Some(tcb)) = self.tasks.get_mut(owner_idx) else {
+                return Err(KernelError::InvalidTaskId);
+            };
+            if matches!(tcb.state, TaskState::Faulted(_)) {
+                return Err(KernelError::TaskFaulted);
+            };
+            let prev = tcb.priority;
+            let ceiling = highest_waiter.unwrap_or(Priority(u8::MAX));
+
+            let mut matched = false;
+            if mutex_key != 0 {
+                for idx in 0..MAX_HELD_MUTEXES_PER_TASK {
+                    if tcb.mutex_keys[idx] == mutex_key {
+                        tcb.mutex_boosts[idx] = ceiling;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+
+            if matched && (tcb.held_mutexes as usize) <= MAX_HELD_MUTEXES_PER_TASK {
+                tcb.recompute_effective_priority();
+            } else if ceiling < tcb.priority {
+                tcb.priority = ceiling;
+            }
+            (prev, tcb.priority, tcb.state)
+        };
+
+        if new_prio < prev_prio && owner_state == TaskState::Ready {
+            return match current_prio {
+                Some(curr_p) if new_prio < curr_p => Ok(PreemptDecision::ContextSwitchNeeded),
+                None => Ok(PreemptDecision::ContextSwitchNeeded),
+                _ => Ok(PreemptDecision::KeepRunning),
+            };
+        }
+
+        if new_prio > prev_prio && self.current == Some(owner_idx) {
+            for tcb in self.tasks.iter().flatten() {
+                if tcb.id != owner && tcb.state == TaskState::Ready && tcb.priority <= new_prio {
+                    return Ok(PreemptDecision::ContextSwitchNeeded);
+                }
+            }
+        }
+        Ok(PreemptDecision::KeepRunning)
+    }
+
     /// [`PriorityMutex`] 解放時に保持カウントを減算し、`0` になった時点で実効優先度を `base_priority` へ復元する。
-    /// 優先度降格によって他の `Ready` タスクの方が高優先度（または同優先度）になった場合は `ContextSwitchNeeded` を返す。
     pub fn on_mutex_released(&mut self, owner: TaskId) -> Result<PreemptDecision, KernelError> {
+        self.on_mutex_released_keyed(owner, 0)
+    }
+
+    /// [`PriorityMutex`] (`mutex_key`) 解放時に当該ロックの優先度天井を解除し、残存保持ロックの天井と `base_priority` から
+    /// 実効優先度を再計算する。複数ロック保持中の部分アンロックでも過剰な優先度保持（逆転）が発生しない。
+    pub fn on_mutex_released_keyed(
+        &mut self,
+        owner: TaskId,
+        mutex_key: usize,
+    ) -> Result<PreemptDecision, KernelError> {
         let owner_idx = owner.0 as usize;
         let (restored_prio, lowered) = {
             let Some(Some(tcb)) = self.tasks.get_mut(owner_idx) else {
                 return Err(KernelError::InvalidTaskId);
             };
+            let prev = tcb.priority;
             tcb.held_mutexes = tcb.held_mutexes.saturating_sub(1);
-            if tcb.held_mutexes == 0 && tcb.priority != tcb.base_priority {
-                tcb.priority = tcb.base_priority;
-                (tcb.priority, true)
-            } else {
-                (tcb.priority, false)
+            if mutex_key != 0 {
+                for idx in 0..MAX_HELD_MUTEXES_PER_TASK {
+                    if tcb.mutex_keys[idx] == mutex_key {
+                        tcb.mutex_keys[idx] = 0;
+                        tcb.mutex_boosts[idx] = Priority(u8::MAX);
+                        break;
+                    }
+                }
             }
+            if tcb.held_mutexes == 0
+                || (mutex_key != 0 && (tcb.held_mutexes as usize) <= MAX_HELD_MUTEXES_PER_TASK)
+            {
+                tcb.recompute_effective_priority();
+            }
+            (tcb.priority, tcb.priority > prev)
         };
 
         if lowered && self.current == Some(owner_idx) {
             for tcb in self.tasks.iter().flatten() {
-                if tcb.state == TaskState::Ready && tcb.priority <= restored_prio {
+                if tcb.id != owner && tcb.state == TaskState::Ready && tcb.priority <= restored_prio
+                {
                     return Ok(PreemptDecision::ContextSwitchNeeded);
                 }
             }
@@ -539,6 +807,66 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
             Some(curr_p) if woken_prio < curr_p => Ok(PreemptDecision::ContextSwitchNeeded),
             None => Ok(PreemptDecision::ContextSwitchNeeded),
             _ => Ok(PreemptDecision::KeepRunning),
+        }
+    }
+
+    /// 指定タスクにカーネル IPC／非同期タイマ起床通知フラグを立て、`Blocked` / `Sleeping` 中であれば `Ready` へ起床させる。
+    pub fn mark_ipc_notified(&mut self, id: TaskId) -> Result<PreemptDecision, KernelError> {
+        let idx = id.0 as usize;
+        let current_prio = self
+            .current
+            .and_then(|c| self.tasks.get(c))
+            .and_then(|opt| opt.as_ref())
+            .map(|t| t.priority);
+
+        let Some(Some(tcb)) = self.tasks.get_mut(idx) else {
+            return Err(KernelError::InvalidTaskId);
+        };
+        if matches!(tcb.state, TaskState::Faulted(_)) {
+            return Err(KernelError::TaskFaulted);
+        }
+        tcb.ipc_notified = true;
+        if matches!(tcb.state, TaskState::Blocked | TaskState::Sleeping { .. }) {
+            tcb.state = TaskState::Ready;
+            let woken_prio = tcb.priority;
+            return match current_prio {
+                Some(curr_p) if woken_prio < curr_p => Ok(PreemptDecision::ContextSwitchNeeded),
+                None => Ok(PreemptDecision::ContextSwitchNeeded),
+                _ => Ok(PreemptDecision::KeepRunning),
+            };
+        }
+        Ok(PreemptDecision::KeepRunning)
+    }
+
+    /// カーネル IPC／タイマ通知（またはユーザーフラグ `already_signaled`）をアトミックに検査・消費し、
+    /// 未通知の場合のみ指定タスクを `Blocked` または `Sleeping(timeout)` に遷移させる。
+    pub fn consume_or_wait_ipc_notification(
+        &mut self,
+        id: TaskId,
+        already_signaled: bool,
+        timeout_ticks: Option<u64>,
+    ) -> Result<PreemptDecision, KernelError> {
+        let idx = id.0 as usize;
+        let Some(Some(tcb)) = self.tasks.get_mut(idx) else {
+            return Err(KernelError::InvalidTaskId);
+        };
+        if matches!(tcb.state, TaskState::Faulted(_)) {
+            return Err(KernelError::TaskFaulted);
+        }
+        if tcb.ipc_notified || already_signaled {
+            tcb.ipc_notified = false;
+            return Ok(PreemptDecision::KeepRunning);
+        }
+        match timeout_ticks {
+            Some(0) => Ok(PreemptDecision::KeepRunning),
+            Some(ticks) => {
+                self.sleep_task(id, ticks)?;
+                Ok(PreemptDecision::ContextSwitchNeeded)
+            }
+            None => {
+                self.block_task(id)?;
+                Ok(PreemptDecision::ContextSwitchNeeded)
+            }
         }
     }
 
@@ -678,19 +1006,33 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         fault: FaultKind,
         pc: u32,
     ) -> Result<(FaultAction, CrashRecord), KernelError> {
+        self.report_fault_detailed(id, fault, pc, 0, 0, 0)
+    }
+
+    /// `LR`・違反アドレス・`CFSR` 詳細情報を含めて異常タスクへの段階的フォルト処理を適用する。
+    pub fn report_fault_detailed(
+        &mut self,
+        id: TaskId,
+        fault: FaultKind,
+        pc: u32,
+        lr: u32,
+        fault_addr: u32,
+        cfsr: u32,
+    ) -> Result<(FaultAction, CrashRecord), KernelError> {
         let idx = id.0 as usize;
         let Some(Some(tcb)) = self.tasks.get_mut(idx) else {
             return Err(KernelError::InvalidTaskId);
         };
 
         tcb.state = TaskState::Faulted(fault);
-        tcb.priority = tcb.base_priority;
+        tcb.ipc_notified = false;
         tcb.held_mutexes = 0;
+        tcb.recompute_effective_priority();
         if self.current == Some(idx) {
             self.current = None;
         }
 
-        let record = CrashRecord::new(id, fault, pc);
+        let record = CrashRecord::with_details(id, fault, pc, lr, fault_addr, cfsr);
         let action = match tcb.privilege {
             PrivilegeLevel::Unprivileged => FaultAction::TaskContained,
             PrivilegeLevel::Privileged => FaultAction::SystemResetRequired,
@@ -708,8 +1050,9 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         tcb.stack_top = reset_sp.saturating_add(64);
         tcb.min_stack_ptr = reset_sp;
         tcb.fpu_active = false;
-        tcb.priority = tcb.base_priority;
+        tcb.ipc_notified = false;
         tcb.held_mutexes = 0;
+        tcb.recompute_effective_priority();
         tcb.state = TaskState::Ready;
         Ok(())
     }
@@ -737,8 +1080,9 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         tcb.stack_top = reset_sp.saturating_add(64);
         tcb.min_stack_ptr = reset_sp;
         tcb.fpu_active = false;
-        tcb.priority = tcb.base_priority;
+        tcb.ipc_notified = false;
         tcb.held_mutexes = 0;
+        tcb.recompute_effective_priority();
         tcb.state = TaskState::Ready;
         let restarted_prio = tcb.priority;
 
@@ -1420,6 +1764,7 @@ mod tests {
             bfar: 0x5000_9999,
             current_psp: 0x2000_1000,
             stacked_pc: 0x0800_1234,
+            stacked_lr: 0x0800_1201,
         };
         assert_eq!(
             classify_fault_snapshot(FaultKind::HardFault, &bus_snap),
@@ -1431,6 +1776,7 @@ mod tests {
             bfar: 0,
             current_psp: 0x2000_1000,
             stacked_pc: 0x0800_5678,
+            stacked_lr: 0x0800_5601,
         };
         assert_eq!(
             classify_fault_snapshot(FaultKind::StackOverflow, &usg_snap),
@@ -2007,5 +2353,515 @@ mod tests {
         DIAG_KERNEL.restart_task(unpriv_id, fresh_unpriv).unwrap();
         let (_sum2, _) = DIAG_KERNEL.collect_diagnostics(&mut snaps);
         assert_eq!(snaps[1].unwrap().stack_peak_bytes, 64);
+    }
+
+    #[test]
+    fn priority_mutex_multi_lock_partial_release_and_waiter_cancel_demote_accurately() {
+        static MULTI_PI_KERNEL: KernelCell<HostArch, 6, 4> = KernelCell::new();
+        static WAKE_HI: TaskWakeBinding<HostArch, 6, 4> = TaskWakeBinding::new(&MULTI_PI_KERNEL);
+        static WAKE_MED: TaskWakeBinding<HostArch, 6, 4> = TaskWakeBinding::new(&MULTI_PI_KERNEL);
+        static LOCK_A: PriorityMutex<HostArch, u32, 6, 4, 4> =
+            PriorityMutex::with_kernel(&MULTI_PI_KERNEL, 10);
+        static LOCK_B: PriorityMutex<HostArch, u32, 6, 4, 4> =
+            PriorityMutex::with_kernel(&MULTI_PI_KERNEL, 20);
+
+        MULTI_PI_KERNEL.reset();
+        let _ = HostArch::take_pended_switch();
+
+        let mut s_hi = [0u32; 64];
+        let mut s_p2 = [0u32; 64];
+        let mut s_med = [0u32; 64];
+        let mut s_low = [0u32; 64];
+
+        let sp_hi = prepare_task_stack(&mut s_hi, dummy_forever).unwrap();
+        let sp_p2 = prepare_task_stack(&mut s_p2, dummy_forever).unwrap();
+        let sp_med = prepare_task_stack(&mut s_med, dummy_forever).unwrap();
+        let sp_low = prepare_task_stack(&mut s_low, dummy_forever).unwrap();
+
+        let hi_id = MULTI_PI_KERNEL
+            .spawn_task(Priority(1), PrivilegeLevel::Privileged, sp_hi)
+            .unwrap();
+        let p2_id = MULTI_PI_KERNEL
+            .spawn_task(Priority(2), PrivilegeLevel::Privileged, sp_p2)
+            .unwrap();
+        let med_id = MULTI_PI_KERNEL
+            .spawn_task(Priority(5), PrivilegeLevel::Privileged, sp_med)
+            .unwrap();
+        let low_id = MULTI_PI_KERNEL
+            .spawn_task(Priority(10), PrivilegeLevel::Privileged, sp_low)
+            .unwrap();
+        WAKE_HI.bind_task(hi_id);
+        WAKE_MED.bind_task(med_id);
+
+        // low_id (Priority 10) が LOCK_A と LOCK_B の 2 つを同時に獲得する
+        MULTI_PI_KERNEL.with(|rt| {
+            rt.scheduler_mut().sleep_task(hi_id, 50).unwrap();
+            rt.scheduler_mut().sleep_task(p2_id, 50).unwrap();
+            rt.scheduler_mut().sleep_task(med_id, 50).unwrap();
+        });
+        assert_eq!(MULTI_PI_KERNEL.with(|rt| rt.on_pendsv(0)).unwrap().id, low_id);
+
+        let guard_a = LOCK_A.try_lock_for(Some(low_id)).unwrap();
+        let guard_b = LOCK_B.try_lock_for(Some(low_id)).unwrap();
+
+        {
+            // 1. LOCK_A に hi_id (Priority 1)、LOCK_B に med_id (Priority 5) が競合待機 -> low_id は Priority 1 に昇格
+            let mut fut_hi_a = pin!(LOCK_A.lock_for(hi_id));
+            let mut fut_med_b = pin!(LOCK_B.lock_for(med_id));
+            assert!(WAKE_HI.poll_if_woken(fut_hi_a.as_mut()).unwrap().is_pending());
+            assert!(WAKE_MED.poll_if_woken(fut_med_b.as_mut()).unwrap().is_pending());
+            assert_eq!(MULTI_PI_KERNEL.task_effective_priority(low_id), Some(Priority(1)));
+
+            // 2. low_id が LOCK_B を握ったまま先に LOCK_A を解放すると、Priority(1) に居座らず
+            //    LOCK_B の天井である Priority(5) へ即座に段階降格し、起床した hi_id への PendSV が要求される！
+            let _ = HostArch::take_pended_switch();
+            drop(guard_a);
+            assert_eq!(MULTI_PI_KERNEL.task_effective_priority(low_id), Some(Priority(5)));
+            assert!(HostArch::take_pended_switch());
+            let hi_guard_a = match WAKE_HI.poll_if_woken(fut_hi_a.as_mut()).unwrap() {
+                Poll::Ready(g) => g,
+                Poll::Pending => panic!("hi_id must acquire LOCK_A"),
+            };
+            drop(hi_guard_a);
+
+            // 3. 次に LOCK_B に対して hi_id (Priority 1) がタイムアウト付き待機を開始して一旦 Priority(1) に再昇格した後、
+            //    タイムアウト満了で hi_id の待機 Future がキャンセル (Drop) された場合も、
+            //    残存ウェイタ med_id の Priority(5) へ即時降格し、Ready な p2_id (Priority 2) へプリエンプト起票される！
+            MULTI_PI_KERNEL.with(|rt| rt.scheduler_mut().wake_task(p2_id).unwrap());
+            {
+                WAKE_HI.wake();
+                let mut timed_hi_b = pin!(MULTI_PI_KERNEL.with_timeout(LOCK_B.lock_for(hi_id), 3));
+                assert!(matches!(
+                    WAKE_HI.poll_if_woken(timed_hi_b.as_mut()),
+                    Some(Poll::Pending)
+                ));
+                assert_eq!(
+                    MULTI_PI_KERNEL.task_effective_priority(low_id),
+                    Some(Priority(1))
+                );
+
+                MULTI_PI_KERNEL.advance_ticks(3);
+                let _ = HostArch::take_pended_switch();
+                assert!(matches!(
+                    WAKE_HI.poll_if_woken(timed_hi_b.as_mut()),
+                    Some(Poll::Ready(Err(KernelError::Timeout)))
+                ));
+            } // timed_hi_b が Drop -> LOCK_B の残存最高ウェイタ med_id (Priority 5) に再計算され p2_id (Priority 2) 向けに PendSV 起票！
+            assert_eq!(MULTI_PI_KERNEL.task_effective_priority(low_id), Some(Priority(5)));
+            assert!(HostArch::take_pended_switch());
+        } // fut_med_b 実体がスコープ離脱で Drop される
+
+        // 4. 残りの med_id もキャンセルされた場合は、LOCK_B 保持中でも本来の base_priority = Priority(10) へ戻る
+        assert_eq!(
+            MULTI_PI_KERNEL.task_effective_priority(low_id),
+            Some(Priority(10))
+        );
+        drop(guard_b);
+    }
+
+    #[test]
+    fn tickless_idle_early_irq_unmask_observes_updated_ticks_and_expired_timers() {
+        use core::sync::atomic::{AtomicU64, AtomicUsize};
+        use sunshow_arch::{ArchError, MpuRegion};
+        use sunshow_arch::cortex_m::{SysTickRegs, SysTickTickless};
+
+        // 並列実行される他テストのクリティカルセクションと干渉しない専用模擬 Arch
+        struct IsolatedIrqTestArch;
+        static LOCAL_CRIT_DEPTH: AtomicUsize = AtomicUsize::new(0);
+        static LOCAL_UNMASK_ISR: AtomicUsize = AtomicUsize::new(0);
+
+        impl Arch for IsolatedIrqTestArch {
+            type InterruptState = usize;
+            fn enter_critical() -> usize {
+                LOCAL_CRIT_DEPTH.fetch_add(1, Ordering::SeqCst)
+            }
+            fn exit_critical(_: usize) {
+                if LOCAL_CRIT_DEPTH.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    let raw = LOCAL_UNMASK_ISR.swap(0, Ordering::SeqCst);
+                    if raw != 0 {
+                        let isr: fn() = unsafe { core::mem::transmute::<usize, fn()>(raw) };
+                        isr();
+                    }
+                }
+            }
+            fn pend_context_switch() {}
+            fn wait_for_interrupt() {}
+            fn supports_mpu() -> bool {
+                false
+            }
+            fn configure_mpu(_: &[MpuRegion]) -> Result<(), ArchError> {
+                Ok(())
+            }
+        }
+
+        static RACE_KERNEL: KernelCell<IsolatedIrqTestArch, 4, 4> = KernelCell::new();
+        static CTRL_WAKE: TaskWakeBinding<IsolatedIrqTestArch, 4, 4> =
+            TaskWakeBinding::new(&RACE_KERNEL);
+        static IO_WAKE: TaskWakeBinding<IsolatedIrqTestArch, 4, 4> =
+            TaskWakeBinding::new(&RACE_KERNEL);
+        static ISR_OBSERVED_TICKS: AtomicU64 = AtomicU64::new(0);
+        static ISR_OBSERVED_CTRL_READY: AtomicBool = AtomicBool::new(false);
+        static CTRL_TASK_SLOT: core::sync::atomic::AtomicU8 =
+            core::sync::atomic::AtomicU8::new(u8::MAX);
+
+        fn simulated_uart_rx_isr() {
+            // cpsie i (割り込みマスク解除) の瞬間に発火した外部 ISR が観測するシステム状態
+            ISR_OBSERVED_TICKS.store(RACE_KERNEL.now_ticks(), Ordering::SeqCst);
+            let ctrl_id = TaskId(CTRL_TASK_SLOT.load(Ordering::SeqCst));
+            let is_ready = RACE_KERNEL
+                .with(|rt| rt.scheduler().task(ctrl_id).map(|t| t.state == TaskState::Ready))
+                .unwrap_or(false);
+            ISR_OBSERVED_CTRL_READY.store(is_ready, Ordering::SeqCst);
+            IO_WAKE.wake();
+        }
+
+        LOCAL_CRIT_DEPTH.store(0, Ordering::SeqCst);
+        LOCAL_UNMASK_ISR.store(0, Ordering::SeqCst);
+        RACE_KERNEL.reset();
+        ISR_OBSERVED_TICKS.store(0, Ordering::SeqCst);
+        ISR_OBSERVED_CTRL_READY.store(false, Ordering::SeqCst);
+
+        let mut s_ctrl = [0u32; 64];
+        let mut s_io = [0u32; 64];
+        let mut s_idle = [0u32; 32];
+        let sp_ctrl = prepare_task_stack(&mut s_ctrl, dummy_forever).unwrap();
+        let sp_io = prepare_task_stack(&mut s_io, dummy_forever).unwrap();
+        let sp_idle = prepare_task_stack(&mut s_idle, dummy_forever).unwrap();
+
+        let ctrl_id = RACE_KERNEL
+            .spawn_task(Priority(1), PrivilegeLevel::Privileged, sp_ctrl)
+            .unwrap();
+        let io_id = RACE_KERNEL
+            .spawn_task(Priority(2), PrivilegeLevel::Privileged, sp_io)
+            .unwrap();
+        let idle_id = RACE_KERNEL.spawn_idle_task(sp_idle).unwrap();
+        CTRL_TASK_SLOT.store(ctrl_id.0, Ordering::SeqCst);
+        CTRL_WAKE.bind_task(ctrl_id);
+        IO_WAKE.bind_task(io_id);
+
+        // ctrl_id は 10 ticks の DelayFuture、io_id は外部 UART 割り込み待ち (Blocked)
+        assert_eq!(RACE_KERNEL.with(|rt| rt.on_pendsv(0)).unwrap().id, ctrl_id);
+        let mut ctrl_delay = pin!(RACE_KERNEL.delay_ticks(10));
+        assert_eq!(
+            CTRL_WAKE.poll_if_woken(ctrl_delay.as_mut()),
+            Some(Poll::Pending)
+        );
+        CTRL_WAKE.wait_until_woken(None);
+
+        assert_eq!(
+            RACE_KERNEL
+                .with(|rt| rt.on_pendsv(sp_ctrl.initial_psp))
+                .unwrap()
+                .id,
+            io_id
+        );
+        let _ = IO_WAKE.take_woken();
+        IO_WAKE.wait_until_woken(None);
+        assert_eq!(
+            RACE_KERNEL
+                .with(|rt| rt.on_pendsv(sp_io.initial_psp))
+                .unwrap()
+                .id,
+            idle_id
+        );
+
+        let mut st_regs = SysTickRegs {
+            csr: 0,
+            rvr: 0,
+            cvr: 0,
+            calib: 0,
+        };
+        let mut icsr: u32 = 0;
+        unsafe {
+            SysTickRegs::init_at(&raw mut st_regs, 16_000_000, 1000).unwrap();
+        }
+        let mut tickless =
+            unsafe { SysTickTickless::new_at(&raw mut st_regs, &raw mut icsr, 16_000_000, 1000) }
+                .unwrap();
+
+        // 10 ticks 経過した瞬間に外部 UART RX 割り込みも同時に保留され、cpsie i の瞬間に ISR が走る競合を模擬
+        let elapsed = RACE_KERNEL.step_tickless_idle_with(&mut tickless, |_clk| unsafe {
+            assert!(LOCAL_CRIT_DEPTH.load(Ordering::SeqCst) > 0);
+            let csr = core::ptr::read_volatile(&raw const st_regs.csr);
+            core::ptr::write_volatile(&raw mut st_regs.csr, csr | SysTickTickless::CSR_COUNTFLAG);
+            core::ptr::write_volatile(&raw mut st_regs.cvr, 0);
+            LOCAL_UNMASK_ISR.store(simulated_uart_rx_isr as *const () as usize, Ordering::SeqCst);
+        });
+
+        assert_eq!(elapsed, 10);
+        // 外部 ISR が走った瞬間に既に now_ticks == 10 に更新済みであり、かつ高優先度 ctrl_id のタイマ起床も完了していること！
+        assert_eq!(ISR_OBSERVED_TICKS.load(Ordering::SeqCst), 10);
+        assert!(ISR_OBSERVED_CTRL_READY.load(Ordering::SeqCst));
+        // その後の PendSV では低優先度 io_id ではなく高優先度 ctrl_id が確実にディスパッチされる
+        assert_eq!(
+            RACE_KERNEL
+                .with(|rt| rt.on_pendsv(sp_idle.initial_psp))
+                .unwrap()
+                .id,
+            ctrl_id
+        );
+    }
+
+    #[test]
+    fn crash_record_crc32_uninit_clear_multi_fault_queue_and_psp_frame_bounds() {
+        use sunshow_arch::armv8m_mpu::{Armv8mIsolationRegion, MemoryKind};
+
+        // 1. CrashRecord の CRC-32 整合性検証、1-bit 破損検出、および take_from_uninit 自動クリア
+        let mut slot = CrashRecord::with_details(
+            TaskId(2),
+            FaultKind::MpuAccessViolation,
+            0x0800_1234,
+            0x0800_1201,
+            0x3800_0538,
+            0x0000_0082,
+        );
+        assert!(slot.is_valid());
+        let mut corrupted = slot;
+        corrupted.fault_addr ^= 1; // MAGIC は一致したまま 1-bit だけ SRAM 化けしたケース
+        assert!(!corrupted.is_valid());
+
+        let taken = unsafe { CrashRecord::take_from_uninit(&raw mut slot) }.unwrap();
+        assert_eq!(taken.task_id, 2);
+        assert_eq!(taken.program_counter, 0x0800_1234);
+        assert_eq!(taken.link_register, 0x0800_1201);
+        assert_eq!(taken.fault_addr, 0x3800_0538);
+        assert_eq!(taken.cfsr, 0x0000_0082);
+        // 読み取り直後にスロットが自動クリアされ、2回目の読み取りでは None になること
+        assert_eq!(unsafe { CrashRecord::take_from_uninit(&raw mut slot) }, None);
+
+        // 2. 複数の非特権タスクが連続してフォルトした際も FIFO キューで全件保持され上書き消失しないこと
+        #[repr(C, align(32))]
+        struct AlignedStack([u32; 64]);
+
+        let mut rt: KernelRuntime<4, 4> = KernelRuntime::new();
+        let mut st_a = AlignedStack([0; 64]);
+        let mut st_b = AlignedStack([0; 64]);
+        let sp_a = prepare_task_stack_with_cushion(&mut st_a.0, dummy_forever, 32).unwrap();
+        let sp_b = prepare_task_stack_with_cushion(&mut st_b.0, dummy_forever, 32).unwrap();
+
+        let reg_a = [Armv8mIsolationRegion {
+            base_addr: st_a.0.as_ptr() as usize,
+            size_bytes: core::mem::size_of::<AlignedStack>(),
+            writable: true,
+            executable: false,
+            kind: MemoryKind::Normal,
+        }];
+        let reg_b = [Armv8mIsolationRegion {
+            base_addr: st_b.0.as_ptr() as usize,
+            size_bytes: core::mem::size_of::<AlignedStack>(),
+            writable: true,
+            executable: false,
+            kind: MemoryKind::Normal,
+        }];
+
+        let task_a = rt.spawn_isolated_task(Priority(2), sp_a, &reg_a).unwrap();
+        let task_b = rt.spawn_isolated_task(Priority(3), sp_b, &reg_b).unwrap();
+
+        // task_a 実行中に PSP 例外フレーム境界検査を検証（正常 PSP vs 下限未満 vs 上端超過 vs 他タスクスタック偽装）
+        assert_eq!(rt.on_pendsv(0).unwrap().id, task_a);
+        assert!(rt.is_valid_exception_psp_frame(sp_a.initial_psp));
+        assert!(!rt.is_valid_exception_psp_frame(sp_a.stack_limit - 4)); // PSPLIM 未満
+        assert!(!rt.is_valid_exception_psp_frame(sp_a.initial_psp + 40)); // stack_top (initial_psp+64) を +32 フレームが超過
+        assert!(!rt.is_valid_exception_psp_frame(sp_b.initial_psp)); // 他タスクのスタックへの偽装 PSP
+
+        // スーパーバイザ巡回前に task_a と task_b が連続してフォルト
+        let _ = rt
+            .report_task_fault_detailed(
+                task_a,
+                FaultKind::MpuAccessViolation,
+                0x3800_0538,
+                0x1000_1111,
+                0x1000_1101,
+                0x82,
+            )
+            .unwrap();
+        let _ = rt
+            .report_task_fault_detailed(
+                task_b,
+                FaultKind::WatchdogTimeout,
+                0,
+                0x1000_2222,
+                0x1000_2201,
+                0,
+            )
+            .unwrap();
+
+        assert_eq!(rt.pending_contained_faults(), 2);
+        let n1 = rt.take_contained_fault().unwrap();
+        let n2 = rt.take_contained_fault().unwrap();
+        assert_eq!(rt.take_contained_fault(), None);
+
+        assert_eq!(n1.task_id, task_a);
+        assert_eq!(n1.kind, FaultKind::MpuAccessViolation);
+        assert!(n1.record.is_valid());
+        assert_eq!(n1.record.link_register, 0x1000_1101);
+        assert_eq!(n1.record.cfsr, 0x82);
+
+        assert_eq!(n2.task_id, task_b);
+        assert_eq!(n2.kind, FaultKind::WatchdogTimeout);
+        assert!(n2.record.is_valid());
+    }
+
+    #[test]
+    fn unprivileged_syscall_ipc_channel_signal_async_timers_and_confused_deputy_guard() {
+        use sunshow_arch::armv8m_mpu::{Armv8mIsolationRegion, MemoryKind};
+
+        #[repr(C, align(32))]
+        struct IsolatedArena {
+            stack: [u32; 64],
+            scratch_u32: u32,
+            scratch_u64: u64,
+            user_flag: AtomicBool,
+            _pad: [u8; 16],
+        }
+        const _: () = assert!(core::mem::size_of::<IsolatedArena>().is_multiple_of(32));
+
+        static UNPRIV_KERNEL: KernelCell<HostArch, 4, 4> = KernelCell::new();
+        static PRIV_TO_SANDBOX_CH: AsyncChannel<HostArch, u32, 2> = AsyncChannel::new();
+        static SANDBOX_TO_PRIV_CH: AsyncChannel<HostArch, u32, 1> = AsyncChannel::new();
+        static SANDBOX_SIG: AsyncSignal<HostArch, u32> = AsyncSignal::new();
+        static mut SANDBOX_MEM: IsolatedArena = IsolatedArena {
+            stack: [0; 64],
+            scratch_u32: 0,
+            scratch_u64: 0,
+            user_flag: AtomicBool::new(false),
+            _pad: [0; 16],
+        };
+        static mut KERNEL_SECRET: u32 = 0x5AFE_BEEF;
+
+        UNPRIV_KERNEL.reset();
+        UNPRIV_KERNEL.install_host_svcall_bridge();
+        while PRIV_TO_SANDBOX_CH.try_recv().is_ok() {}
+        while SANDBOX_TO_PRIV_CH.try_recv().is_ok() {}
+        let _ = SANDBOX_SIG.try_take();
+
+        let mut priv_stack = [0u32; 64];
+        let priv_sp = prepare_task_stack(&mut priv_stack, dummy_forever).unwrap();
+        let sandbox_sp = unsafe {
+            prepare_task_stack_with_cushion(&mut *(&raw mut SANDBOX_MEM.stack), dummy_forever, 32)
+                .unwrap()
+        };
+
+        let sandbox_regions = [Armv8mIsolationRegion {
+            base_addr: (&raw const SANDBOX_MEM) as usize,
+            size_bytes: core::mem::size_of::<IsolatedArena>(),
+            writable: true,
+            executable: false,
+            kind: MemoryKind::Normal,
+        }];
+
+        let priv_id = UNPRIV_KERNEL
+            .spawn_task(Priority(1), PrivilegeLevel::Privileged, priv_sp)
+            .unwrap();
+        let sandbox_id = UNPRIV_KERNEL
+            .spawn_isolated_task(Priority(2), sandbox_sp, &sandbox_regions)
+            .unwrap();
+
+        let rx_ipc = UNPRIV_KERNEL
+            .register_ipc_channel(&PRIV_TO_SANDBOX_CH)
+            .unwrap();
+        let tx_ipc = UNPRIV_KERNEL
+            .register_ipc_channel(&SANDBOX_TO_PRIV_CH)
+            .unwrap();
+        let sig_ipc = UNPRIV_KERNEL.register_ipc_signal(&SANDBOX_SIG).unwrap();
+
+        // priv_id をスリープさせて非特権 sandbox_id を CPU アクティブにする
+        UNPRIV_KERNEL.with(|rt| rt.scheduler_mut().sleep_task(priv_id, 100).unwrap());
+        assert_eq!(
+            UNPRIV_KERNEL.with(|rt| rt.on_pendsv(0)).unwrap().id,
+            sandbox_id
+        );
+
+        // 1. Confused Deputy 防御：非特権タスクが特権 KERNEL_SECRET を IPC 受信先／送信元に指定すると拒否される
+        //    （注意：ホストテストのローカルスタック変数も SANDBOX_MEM 領域外のため、正当バッファは SANDBOX_MEM 内を使う）
+        assert_eq!(
+            rx_ipc.try_recv_to_ptr(&raw mut KERNEL_SECRET),
+            Err(KernelError::MemoryAccessDenied)
+        );
+        assert_eq!(
+            tx_ipc.try_send_from_ptr(&raw const KERNEL_SECRET),
+            Err(KernelError::MemoryAccessDenied)
+        );
+        assert_eq!(
+            unsafe { core::ptr::read_volatile(&raw const KERNEL_SECRET) },
+            0x5AFE_BEEF
+        );
+
+        // 2. 正当な SANDBOX_MEM 内のバッファを用いた双方向 IPC チャネル送受信
+        PRIV_TO_SANDBOX_CH.try_send(0x1234_5678).unwrap();
+        unsafe {
+            rx_ipc
+                .try_recv_to_ptr(&raw mut SANDBOX_MEM.scratch_u32)
+                .unwrap();
+            assert_eq!(
+                core::ptr::read_volatile(&raw const SANDBOX_MEM.scratch_u32),
+                0x1234_5678
+            );
+            core::ptr::write_volatile(&raw mut SANDBOX_MEM.scratch_u32, 0x9ABC_DEF0);
+            tx_ipc
+                .try_send_from_ptr(&raw const SANDBOX_MEM.scratch_u32)
+                .unwrap();
+        }
+        assert_eq!(SANDBOX_TO_PRIV_CH.try_recv(), Ok(0x9ABC_DEF0));
+
+        // 3. WaitNotification の TOCTOU 防止検証：SANDBOX_MEM.user_flag == false なら Blocked へ遷移し、
+        //    特権／ISR 側からカーネル IPC 起床 (notify_task_ipc) 後に呼ぶとブロックせず即 KeepRunning で通過する
+        let flag_ref = unsafe { &*(&raw const SANDBOX_MEM.user_flag) };
+        syscall_wait_until_flag(flag_ref, None).unwrap();
+        assert_eq!(
+            UNPRIV_KERNEL
+                .with(|rt| rt.scheduler().task(sandbox_id).unwrap().state),
+            TaskState::Blocked
+        );
+        UNPRIV_KERNEL.notify_task_ipc(sandbox_id);
+        assert_eq!(
+            UNPRIV_KERNEL.with(|rt| rt.on_pendsv(0)).unwrap().id,
+            sandbox_id
+        );
+        // 既に ipc_notified == true のため今度はブロックせず Running を維持！
+        syscall_wait_notification(None).unwrap();
+        assert_eq!(
+            UNPRIV_KERNEL
+                .with(|rt| rt.scheduler().task(sandbox_id).unwrap().state),
+            TaskState::Running
+        );
+
+        // 4. 特権タスク（全メモリ許可）上で非同期 IPC Future + SyscallDelayFuture + with_syscall_timeout をエンドツーエンド駆動
+        UNPRIV_KERNEL.with(|rt| rt.scheduler_mut().wake_task(priv_id).unwrap());
+        assert_eq!(
+            UNPRIV_KERNEL
+                .with(|rt| rt.on_pendsv(sandbox_sp.initial_psp))
+                .unwrap()
+                .id,
+            priv_id
+        );
+
+        let waker = noop_syscall_waker();
+        let mut cx = Context::from_waker(&waker);
+        {
+            let mut timed_recv = pin!(with_syscall_timeout(rx_ipc.recv(), 5));
+            assert_eq!(timed_recv.as_mut().poll(&mut cx), Poll::Pending);
+            // TimerTable に 1 件登録済み
+            assert_eq!(UNPRIV_KERNEL.with(|rt| rt.timers().len()), 1);
+
+            // 期限内 (2 ticks) にデータ到着 -> Ok(Ok(77)) で完了し TimerTable も即解放される
+            UNPRIV_KERNEL.advance_ticks(2);
+            PRIV_TO_SANDBOX_CH.try_send(77).unwrap();
+            assert_eq!(timed_recv.as_mut().poll(&mut cx), Poll::Ready(Ok(Ok(77))));
+            assert_eq!(UNPRIV_KERNEL.with(|rt| rt.timers().len()), 0);
+        }
+        {
+            // データ未着のまま 4 ticks 経過 -> Err(Timeout) かつ Drop で受信ウェイタも自動解除される
+            let mut timed_expire = pin!(with_syscall_timeout(sig_ipc.wait(), 4));
+            assert_eq!(timed_expire.as_mut().poll(&mut cx), Poll::Pending);
+            UNPRIV_KERNEL.advance_ticks(4);
+            assert_eq!(
+                timed_expire.as_mut().poll(&mut cx),
+                Poll::Ready(Err(KernelError::Timeout))
+            );
+        }
+        SANDBOX_SIG.signal(555);
+        assert_eq!(sig_ipc.try_take(), Ok(555));
+        sunshow_arch::cortex_m::set_host_svcall_hook(None);
     }
 }

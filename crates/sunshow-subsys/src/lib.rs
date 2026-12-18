@@ -23,8 +23,8 @@ pub use io::{
     SharedSpiDevice,
 };
 pub use ota::{
-    BootDecision, OTA_HEADER_BYTES, OTA_TRAILER_BYTES, OtaError, OtaImageHeader, OtaSlotManager,
-    OtaSlotState, OtaVersion,
+    BootDecision, OTA_HEADER_BYTES, OTA_TRAILER_BYTES, OtaError, OtaImageHeader,
+    OtaSignatureVerifier, OtaSlotManager, OtaSlotState, OtaVersion,
 };
 pub use storage::{FlashRingLog, NvsStore, StorageError};
 
@@ -950,48 +950,7 @@ impl<'a, C, const MAX_LINE: usize, const MAX_ARGS: usize, const HISTORY_DEPTH: u
         line: &str,
         io: &mut dyn SerialPort,
     ) -> Result<(), HalError> {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return Ok(());
-        }
-
-        if str_eq(trimmed, "help") {
-            io.write_bytes(b"Available commands:\r\n")?;
-            for cmd in commands {
-                io.write_bytes(b"  ")?;
-                io.write_bytes(cmd.name.as_bytes())?;
-                io.write_bytes(b" - ")?;
-                io.write_bytes(cmd.summary.as_bytes())?;
-                io.write_bytes(b"\r\n")?;
-            }
-            return Ok(());
-        }
-
-        let mut args: [&str; MAX_ARGS] = [""; MAX_ARGS];
-        let mut count = 0usize;
-        for token in trimmed.split_ascii_whitespace() {
-            if let Some(slot) = args.get_mut(count) {
-                *slot = token;
-                count += 1;
-            } else {
-                break;
-            }
-        }
-
-        let Some(&cmd_name) = args.first() else {
-            return Ok(());
-        };
-        let cmd_args = args.get(1..count).unwrap_or(&[]);
-
-        for cmd in commands {
-            if str_eq(cmd.name, cmd_name) {
-                return (cmd.handler)(ctx, cmd_args, io);
-            }
-        }
-
-        io.write_bytes(b"Unknown command: ")?;
-        io.write_bytes(cmd_name.as_bytes())?;
-        io.write_bytes(b"\r\n")
+        dispatch_shell_line::<C, MAX_ARGS>(commands, ctx, line, io)
     }
 
     /// 注入されたコンテキスト `ctx` に対して 1 行のコマンドを実行する。
@@ -1021,6 +980,60 @@ impl<'a, C, const MAX_LINE: usize, const MAX_ARGS: usize, const HISTORY_DEPTH: u
         }
         Ok(())
     }
+}
+
+/// 編集バッファ（[`LineEditor`]）をスタック上に一切確保せず、確定済みの 1 行コマンド文字列を
+/// 直接コマンドテーブルへディスパッチするゼロバッファ関数。
+///
+/// タスク側で既に独立した [`LineEditor`] を保持している場合に、重複バッファ確保によるスタック消費を防ぐ。
+pub fn dispatch_shell_line<C, const MAX_ARGS: usize>(
+    commands: &[ShellCommand<C>],
+    ctx: &mut C,
+    line: &str,
+    io: &mut dyn SerialPort,
+) -> Result<(), HalError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+
+    if str_eq(trimmed, "help") {
+        io.write_bytes(b"Available commands:\r\n")?;
+        for cmd in commands {
+            io.write_bytes(b"  ")?;
+            io.write_bytes(cmd.name.as_bytes())?;
+            io.write_bytes(b" - ")?;
+            io.write_bytes(cmd.summary.as_bytes())?;
+            io.write_bytes(b"\r\n")?;
+        }
+        return Ok(());
+    }
+
+    let mut args: [&str; MAX_ARGS] = [""; MAX_ARGS];
+    let mut count = 0usize;
+    for token in trimmed.split_ascii_whitespace() {
+        if let Some(slot) = args.get_mut(count) {
+            *slot = token;
+            count += 1;
+        } else {
+            break;
+        }
+    }
+
+    let Some(&cmd_name) = args.first() else {
+        return Ok(());
+    };
+    let cmd_args = args.get(1..count).unwrap_or(&[]);
+
+    for cmd in commands {
+        if str_eq(cmd.name, cmd_name) {
+            return (cmd.handler)(ctx, cmd_args, io);
+        }
+    }
+
+    io.write_bytes(b"Unknown command: ")?;
+    io.write_bytes(cmd_name.as_bytes())?;
+    io.write_bytes(b"\r\n")
 }
 
 #[inline(never)]

@@ -223,6 +223,54 @@ impl<A: Arch, T: Copy, const MAX_WAITERS: usize> AsyncSignal<A, T, MAX_WAITERS> 
         }
     }
 
+    /// 非ブロッキングで値をセットし、起床対象となった最高優先度ウェイタの [`Waker`] があれば返す。
+    pub(crate) fn signal_collect_waker(&self, val: T) -> Option<Waker> {
+        A::with_critical(|| {
+            // SAFETY: クリティカルセクション内で排他アクセスする。
+            let state = unsafe { &mut *self.inner.get() };
+            state.value = Some(val);
+            state.waiters.pop_highest()
+        })
+    }
+
+    /// 値の非ブロッキング取得を試み、空かつ `wait` が指定されていれば同クリティカルセクション内でアトミックにウェイタ登録する。
+    pub(crate) fn try_take_or_register(
+        &self,
+        wait: Option<(&mut Option<u32>, Priority, &Waker)>,
+    ) -> (Result<T, KernelError>, Option<Waker>) {
+        A::with_critical(|| {
+            // SAFETY: クリティカルセクション内で排他アクセスする。
+            let state = unsafe { &mut *self.inner.get() };
+            if let Some(val) = state.value.take() {
+                if let Some((slot_tok, _, _)) = wait
+                    && let Some(tok) = slot_tok.take()
+                {
+                    let _ = state.waiters.remove(tok);
+                }
+                (Ok(val), None)
+            } else if let Some((slot_tok, prio, waker)) = wait {
+                let evicted = state.waiters.register_or_update(slot_tok, prio, waker);
+                (Err(KernelError::ChannelEmpty), evicted)
+            } else {
+                (Err(KernelError::ChannelEmpty), None)
+            }
+        })
+    }
+
+    /// 登録済みウェイタトークンをキャンセルし、必要なら次ウェイタへのバトンパス [`Waker`] を返す。
+    pub(crate) fn cancel_wait_token(&self, token: u32) -> Option<Waker> {
+        A::with_critical(|| {
+            // SAFETY: クリティカルセクション内でキャンセルとバトンパス判定を行う。
+            let state = unsafe { &mut *self.inner.get() };
+            let was_queued = state.waiters.remove(token);
+            if !was_queued && state.value.is_some() {
+                state.waiters.pop_highest()
+            } else {
+                None
+            }
+        })
+    }
+
     /// 値をセットし、待機中の最高優先度 `async` ウェイタがあれば即座に起床させる（ISR からも呼出可）。
     pub fn signal(&self, val: T) {
         let waker_to_wake = A::with_critical(|| {
@@ -380,6 +428,96 @@ impl<A: Arch, T: Copy, const N: usize, const MAX_WAITERS: usize>
 
     pub fn is_full(&self) -> bool {
         A::with_critical(|| unsafe { (*self.inner.get()).queue.is_full() })
+    }
+
+    /// 非ブロッキング送信を試み、満杯かつ `wait` が指定されていれば同クリティカルセクション内で送信ウェイタ登録する。
+    pub(crate) fn try_send_or_register(
+        &self,
+        item: T,
+        wait: Option<(&mut Option<u32>, Priority, &Waker)>,
+    ) -> (Result<(), KernelError>, Option<Waker>) {
+        if N == 0 {
+            return (Err(KernelError::ChannelFull), None);
+        }
+        A::with_critical(|| {
+            // SAFETY: クリティカルセクション内で排他アクセスする。
+            let state = unsafe { &mut *self.inner.get() };
+            match state.queue.try_send(item) {
+                Ok(()) => {
+                    if let Some((slot_tok, _, _)) = wait
+                        && let Some(tok) = slot_tok.take()
+                    {
+                        let _ = state.send_waiters.remove(tok);
+                    }
+                    (Ok(()), state.recv_waiters.pop_highest())
+                }
+                Err(err) => {
+                    if let Some((slot_tok, prio, waker)) = wait {
+                        let ev = state.send_waiters.register_or_update(slot_tok, prio, waker);
+                        (Err(err), ev)
+                    } else {
+                        (Err(err), None)
+                    }
+                }
+            }
+        })
+    }
+
+    /// 非ブロッキング受信を試み、空かつ `wait` が指定されていれば同クリティカルセクション内で受信ウェイタ登録する。
+    pub(crate) fn try_recv_or_register(
+        &self,
+        wait: Option<(&mut Option<u32>, Priority, &Waker)>,
+    ) -> (Result<T, KernelError>, Option<Waker>) {
+        A::with_critical(|| {
+            // SAFETY: クリティカルセクション内で排他アクセスする。
+            let state = unsafe { &mut *self.inner.get() };
+            match state.queue.try_recv() {
+                Ok(val) => {
+                    if let Some((slot_tok, _, _)) = wait
+                        && let Some(tok) = slot_tok.take()
+                    {
+                        let _ = state.recv_waiters.remove(tok);
+                    }
+                    (Ok(val), state.send_waiters.pop_highest())
+                }
+                Err(err) => {
+                    if let Some((slot_tok, prio, waker)) = wait {
+                        let ev = state.recv_waiters.register_or_update(slot_tok, prio, waker);
+                        (Err(err), ev)
+                    } else {
+                        (Err(err), None)
+                    }
+                }
+            }
+        })
+    }
+
+    /// 送信待機トークンをキャンセルし、必要ならバトンパス [`Waker`] を返す。
+    pub(crate) fn cancel_send_wait_token(&self, token: u32) -> Option<Waker> {
+        A::with_critical(|| {
+            // SAFETY: クリティカルセクション内で送信ウェイタ除去とバトンパス判定を行う。
+            let state = unsafe { &mut *self.inner.get() };
+            let was_queued = state.send_waiters.remove(token);
+            if !was_queued && !state.queue.is_full() {
+                state.send_waiters.pop_highest()
+            } else {
+                None
+            }
+        })
+    }
+
+    /// 受信待機トークンをキャンセルし、必要ならバトンパス [`Waker`] を返す。
+    pub(crate) fn cancel_recv_wait_token(&self, token: u32) -> Option<Waker> {
+        A::with_critical(|| {
+            // SAFETY: クリティカルセクション内で受信ウェイタ除去とバトンパス判定を行う。
+            let state = unsafe { &mut *self.inner.get() };
+            let was_queued = state.recv_waiters.remove(token);
+            if !was_queued && !state.queue.is_empty() {
+                state.recv_waiters.pop_highest()
+            } else {
+                None
+            }
+        })
     }
 
     /// 非ブロッキングで送信し、待機中の最高優先度受信 `Future` があれば起床させる（ISR 呼出可）。
@@ -678,6 +816,11 @@ impl<
         }
     }
 
+    #[inline]
+    fn mutex_key(&self) -> usize {
+        self as *const Self as usize
+    }
+
     /// 現在ロックが保持されているかを返す。
     pub fn is_locked(&self) -> bool {
         A::with_critical(|| unsafe { (*self.meta.get()).locked })
@@ -701,15 +844,15 @@ impl<
         &self,
         caller: Option<TaskId>,
     ) -> Result<PriorityMutexGuard<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS>, KernelError> {
-        let acquired = A::with_critical(|| {
+        let (acquired, initial_ceiling) = A::with_critical(|| {
             // SAFETY: クリティカルセクション内で `meta` を排他検査・更新する。
             let meta = unsafe { &mut *self.meta.get() };
             if meta.locked {
-                false
+                (false, None)
             } else {
                 meta.locked = true;
                 meta.owner = caller;
-                true
+                (true, meta.waiters.highest_priority())
             }
         });
 
@@ -718,7 +861,7 @@ impl<
         }
 
         if let (Some(k), Some(owner)) = (self.kernel, caller) {
-            k.notify_mutex_acquired(owner);
+            k.notify_mutex_acquired_keyed(owner, self.mutex_key(), initial_ceiling);
         }
         Ok(PriorityMutexGuard { mutex: self })
     }
@@ -769,7 +912,7 @@ impl<
                 w.wake();
             }
             if let Some(k) = self.kernel {
-                k.notify_mutex_released(faulted_task);
+                k.notify_mutex_released_keyed(faulted_task, self.mutex_key());
             }
         }
         released
@@ -841,9 +984,9 @@ impl<
         if let Some(w) = next_waker {
             w.wake();
         }
-        // 2. 旧オーナーの優先度継承を解除し、より高い優先度の Ready タスクがいれば即座に PendSV を起票する
+        // 2. 旧オーナーの当該ロック分の優先度継承を解除し、より高い優先度の Ready タスクがいれば即座に PendSV を起票する
         if let (Some(k), Some(owner)) = (self.mutex.kernel, prev_owner) {
-            k.notify_mutex_released(owner);
+            k.notify_mutex_released_keyed(owner, self.mutex.mutex_key());
         }
     }
 }
@@ -884,7 +1027,7 @@ impl<
             _ => DEFAULT_WAIT_PRIORITY,
         };
 
-        let (acquired, current_owner, evicted) = A::with_critical(|| {
+        let (acquired, current_owner, ceiling, evicted) = A::with_critical(|| {
             // SAFETY: クリティカルセクション内で `meta` を排他更新する。
             let meta = unsafe { &mut *this.mutex.meta.get() };
             if !meta.locked {
@@ -894,14 +1037,14 @@ impl<
                     let _ = meta.waiters.remove(tok);
                 }
                 this.acquired = true;
-                (true, None, None)
+                (true, None, meta.waiters.highest_priority(), None)
             } else {
                 let ev = meta.waiters.register_or_update(
                     &mut this.wait_token,
                     caller_prio,
                     cx.waker(),
                 );
-                (false, meta.owner, ev)
+                (false, meta.owner, meta.waiters.highest_priority(), ev)
             }
         });
 
@@ -911,15 +1054,15 @@ impl<
 
         if acquired {
             if let (Some(k), Some(owner)) = (this.mutex.kernel, caller_id) {
-                k.notify_mutex_acquired(owner);
+                k.notify_mutex_acquired_keyed(owner, this.mutex.mutex_key(), ceiling);
             }
             Poll::Ready(PriorityMutexGuard { mutex: this.mutex })
         } else {
-            // 優先度継承（Priority Inheritance）：低優先度オーナーの実効優先度を即座に caller_prio まで引き上げる
+            // 優先度継承（Priority Inheritance）：現在の全待機ウェイタ天井優先度をオーナーへ同期する
             if let (Some(k), Some(owner)) = (this.mutex.kernel, current_owner)
                 && Some(owner) != caller_id
             {
-                k.boost_task_priority(owner, caller_prio);
+                k.sync_mutex_priority_ceiling(owner, this.mutex.mutex_key(), ceiling);
             }
             Poll::Pending
         }
@@ -941,18 +1084,28 @@ impl<
         let Some(tok) = self.wait_token.take() else {
             return;
         };
-        let baton = A::with_critical(|| {
+        let (baton, owner_recalc) = A::with_critical(|| {
             // SAFETY: キャンセル時に自分のウェイタを除去し、既にアンロック通知を受領していた場合は次ウェイタへバトンパスする。
+            // まだロック保持中の場合は残存ウェイタの最高優先度を算出してオーナー優先度を再計算する。
             let meta = unsafe { &mut *self.mutex.meta.get() };
             let was_queued = meta.waiters.remove(tok);
-            if !was_queued && !meta.locked {
+            let baton = if !was_queued && !meta.locked {
                 meta.waiters.pop_highest()
             } else {
                 None
-            }
+            };
+            let owner_recalc = if was_queued && meta.locked {
+                meta.owner.map(|o| (o, meta.waiters.highest_priority()))
+            } else {
+                None
+            };
+            (baton, owner_recalc)
         });
         if let Some(w) = baton {
             w.wake();
+        }
+        if let (Some(k), Some((owner, ceiling))) = (self.mutex.kernel, owner_recalc) {
+            k.sync_mutex_priority_ceiling(owner, self.mutex.mutex_key(), ceiling);
         }
     }
 }

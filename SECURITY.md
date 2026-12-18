@@ -4,13 +4,19 @@
 
 *(日本語でのご報告も受け付けています。公開 Issue ではなく、下記の非公開レポート機能をご利用ください。)*
 
-## Supported Versions
+## Supported Versions & Pre-1.0 Maturity Notice
 
-Because `sunshow-rtos` is currently in active `0.1.x` initial development, security fixes target the latest `main` branch.
+> [!WARNING]
+> **Pre-1.0 / Alpha Status (`v0.1.x`)**: `sunshow-rtos` has **not yet reached `v1.0.0`** and has **not undergone formal third-party security audits or functional-safety certification**. While we design and test hardware isolation (`PMSAv8` MPU / `PSPLIM`) and fault containment rigorously, `sunshow-rtos` is **not yet recommended for direct use in commercial mass-production, mission-critical, or safety-critical systems**.
 
-| Version | Supported |
-| :--- | :--- |
-| `0.1.x` (`main`) | Yes |
+Because `sunshow-rtos` is currently in active `0.x` initial development:
+- Security fixes target the latest `main` branch only (we do not backport patches to older `0.x` commits).
+- Fixes during the `0.x` phase may introduce **backwards-incompatible API, syscall, or configuration schema changes** when required to uphold soundness or isolation guarantees.
+
+| Version | Supported | Notes |
+| :--- | :--- | :--- |
+| `0.1.x` (`main`) | Yes | Active Pre-1.0 (Alpha) development branch |
+| `< 0.1.0` | No | — |
 
 ## In-Scope Security & Soundness Issues
 

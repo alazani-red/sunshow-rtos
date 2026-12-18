@@ -2,6 +2,10 @@
 
 本ドキュメントは、Rust 製組み込みリアルタイム OS **sunshow-rtos** の目的、設計哲学、コアアーキテクチャ、および初期開発ロードマップを定義します。
 
+> [!IMPORTANT]
+> **現在の開発段階（Pre-1.0 / `v0.1.x` 開発途上）について**：
+> `sunshow-rtos` は現在 `v1.0.0` 到達前の初期開発フェーズ（Alpha）にあります。`v1.0.0` 安定版のリリースまでは、後方互換性の維持よりも安全性不変条件・最小フットプリント・アーキテクチャの洗練を優先するため、公開 API・システムコール境界・`board.toml` スキーマ・Flash 保存データ形式等に破壊的変更が入る場合があります。また、第三者セキュリティ監査や長期フィールド実績は未完了であるため、商用量産・ミッションクリティカル／安全クリティカル用途への適用にあたっては十分な独自検証が必要です。
+
 ---
 
 ## 1. プロジェクトの目的と設計哲学
@@ -177,9 +181,9 @@ flowchart TD
    - すべてのセクタヘッダとレコードを **16 バイト（128-bit）境界** に整列させ、**消去なしの同一 16B ブロック二重書きを一切行わない** 構造とすることで、1B 粒度の SPI NOR Flash から STM32U5 等の 128-bit ECC 内蔵 Flash までそのまま動作させる。
    - **ペイロード先行書き込み → CRC-32 付きヘッダ最終コミット**、および予備（Spare）セクタへの全有効キー退避完了後に `retired_gen` 付き新セクタヘッダをコミットしてから旧セクタを消去する **電源断安全ガベージコレクション（コンパクション）** により、書き込み・GC 中の任意時点で電源が遮断されても旧正常値が 100% 保全される。
    - `FlashRingLog`（Zephyr `FCB` 相当）により、クラッシュ履歴やイベント監査ログを通しシーケンス番号＋CRC-32 付きで循環追記し、満杯時は最古セクタのみを自動ローテーションする。
-4. **文鎮化ゼロの OTA スロット管理と自動ロールバック（`OtaSlotManager`）**：
-   - アンチロールバック（旧版ダウングレード開始前拒否）、任意チャンク長のストリーミング書き込み＆オンデマンドセクタ消去、および **物理 Flash からの 64B チャンク実読み出し（Read-back）CRC-32 全検証** を備える。
-   - スロット末尾 64B を 4 つの独立した 16B 単調追記トレーラブロック（`PendingTestBoot` → `TestBootInProgress` → `Confirmed` / `Rejected`）で構成し、テスト起動した新ファームウェアがセルフテスト完了（`confirm_running_image`）前にクラッシュまたは IWDG リセットを起こした場合、次回起動時の `evaluate_boot_target` が自動的に `Rejected` を記録してプライマリ安定版へロールバックする。
+4. **文鎮化ゼロの OTA スロット管理・署名検証フック・ブートローダ遷移（`OtaSlotManager` / `validate_boot_vector_table`）**：
+   - アンチロールバック（旧版ダウングレード開始前拒否）、任意チャンク長のストリーミング書き込み＆オンデマンドセクタ消去、**物理 Flash からの 64B チャンク実読み出し（Read-back）CRC-32 全検証**、およびヒープ不要でハードウェア暗号器や非対称署名検証を差し込める **`OtaSignatureVerifier` ストリーミング署名検証フック（`finish_and_mark_pending_signed` / `evaluate_boot_target_with_auth`）** を備える。
+   - スロット末尾 64B を 4 つの独立した 16B 単調追記トレーラブロック（`PendingTestBoot` → `TestBootInProgress` → `Confirmed` / `Rejected`）で構成し、テスト起動した新ファームウェアがセルフテスト完了（`confirm_running_image`）前にクラッシュまたは IWDG リセットを起こした場合、次回起動時の `evaluate_boot_target` が自動的に `Rejected` を記録してプライマリ安定版へロールバックする。さらに `sunshow-arch::cortex_m` の `validate_boot_vector_table` / `relocate_vtor_and_jump` と `sunshow-config` の `boot_partition` 再配置により、安全なスロット間 `VTOR` ジャンプを提供する。
 
 ---
 
@@ -208,6 +212,8 @@ flowchart TD
 | **`MINOR`** | 後方互換性を維持した機能追加を行った場合に上げます。 | `PATCH`・`BUILD` を `0` に戻す |
 | **`PATCH`** | 後方互換性を維持した不具合修正、安定性・性能改善を行った場合に上げます。 | `BUILD` を `0` に戻す（新しい版の最初の成果物は `+0`） |
 | **`BUILD`** | `MAJOR`・`MINOR`・`PATCH` が同一の版で、**実機書き込み用または配布用の新しいビルド成果物を区別して発行する場合に限り** `1` 増やします（例：`0.9.1+12` → `0.9.1+13`、パッチ更新時は `0.9.2+0`）。 | — |
+
+- **Pre-1.0（`0.y.z`：`MAJOR = 0`）開発途上期間の特則**：SemVer の慣例に従い、`v1.0.0` に到達するまでの初期開発期間（`0.y.z`）では `MAJOR` を `0` に据え置いたまま、公開 API・設定スキーマ・保存形式の破壊的変更を伴う設計改善を行う場合があります（機能追加や破壊的変更を含む節目の更新では `MINOR` を上げ、`v1.0.0` への昇格は API 安定化・信頼性検証を経てユーザーが最終判断します）。
 
 ### 10.2 通常ビルドと採番操作の分離（副作用の防止）
 - **日常のビルド・テスト・サイズ計測（デフォルトで副作用なし）**：
@@ -241,17 +247,17 @@ flowchart LR
    - Cargo ワークスペース・DevContainer・`cargo xtask`・Out-of-Tree スターターテンプレートの整備
    - `Arch` トレイト抽象、ホスト PC（`std`）テストポートおよび Cortex-M（v6-M / v7E-M / v8-M）ポート
    - プリエンプティブ・スケジューラ ＋ タスク内 `async` Executor ＋ 優先度順・キャンセル安全 `WaitQueue` / 双方向 `AsyncChannel` / `AsyncSignal` / 優先度継承 `PriorityMutex` / 非同期 `TimerTable` / `O(1)` `FixedSlab`
-   - ゼロ依存 TOML ＋ Overlay 設定バリデータ（GPIO / UART / SPI / I2C / Watchdog / Flash パーティション）＆型安全コード生成器
-   - 最小カーネル構成 ROM `<= 8.0 KB` / RAM `<= 2.0 KB` 自動サイズ監視の確立（実測 ROM `4.53 KB` / RAM `0.81 KB`）
+   - ゼロ依存 TOML ＋ Overlay 設定バリデータ（GPIO / UART / SPI / I2C / Watchdog / Flash パーティション / OTA スロット `memory.x` 再配置 / MSP スタック余白リンカ `ASSERT`）＆型安全コード生成器
+   - 最小カーネル構成 ROM `<= 8.0 KB` / RAM `<= 2.0 KB` ARM 実機 ELF 自動サイズ監視の確立（Cortex-M0+ `thumbv6m` 実測 ROM `5.49 KB [5,620 B]` / RAM `0.71 KB [728 B]`）
 2. **Phase 2：Cortex-M ドライバ・ゼロスピン非同期 I/O・Tickless 省電力（実装完了）**
-   - サブティック端数補償付き `SysTickTickless` とカーネル `step_tickless_idle` 省電力待機
-   - ゼロスピン割り込み駆動 `InterruptUartPipe` / `AsyncUartPort`、`InterruptEdgePin`、優先度継承＆CS 自動復帰保証付き `SharedSpiDevice` / `SharedI2cBus`
-   - STM32F4 / STM32U5 レジスタレベル GPIO・UART・SPI・I2C・IWDG ドライバ、および汎用外部デバイスドライバ（セルラーモデム電源シーケンサ、LM75 温度センサ、256B ページ境界分割付き JEDEC SPI NOR Flash）
+   - 起床競合フリー＆サブティック端数補償付き `SysTickTickless` とカーネル `step_tickless_idle` 省電力待機
+   - ゼロスピン割り込み駆動 `InterruptUartPipe` / `AsyncUartPort`、`InterruptEdgePin`（EXTI）、優先度継承＆CS 自動復帰保証付き `SharedSpiDevice` / `SharedI2cBus`
+   - STM32F4 / STM32U5 レジスタレベル GPIO・EXTI・UART・SPI・I2C・IWDG・内蔵 `NorFlash`（U5 128-bit ECC Quad-Word / F4 セクタ）ドライバ、および汎用外部デバイスドライバ（セルラーモデム電源シーケンサ、LM75 温度センサ、協調イールド＆256B ページ境界分割付き JEDEC SPI NOR Flash）
 3. **Phase 3：ハードウェア保護境界・電源断安全ストレージ・OTA 更新・可観測性（実装完了）**
-   - タスク別動的 PMSAv8 MPU リージョン切替、`PSPLIM` スタック下限保護、Lazy FPU コンテキスト退避、`SVCall` Confused Deputy ポインタ境界検証、および QEMU Cortex-M33 自動 E2E フォルト封じ込め・再起動実証
-   - `TaskWatchdog` と物理 `HardwareWatchdog`（IWDG）の階層連動監視、およびカナリア走査スタック水位・CPU 稼働率 `ps` 診断
-   - 省 ROM 64B ニブルテーブル CRC-32、16B ECC Flash 互換の電源断安全 `NvsStore` ＆ `FlashRingLog`、およびテストブート／自動ロールバック対応 `OtaSlotManager`
-4. **Phase 4：マルチアーキテクチャ・暗号認証・DMA 拡張（今後の展望）**
+   - 複数タスク間動的 PMSAv8 MPU リージョン切替、`PSPLIM` スタック下限保護、`BASEPRI` ゼロ遅延割り込み階層、非特権システムコール IPC（`TypedIpcChannel` / `TypedIpcSignal` / 非同期タイマ）、Lazy FPU コンテキスト退避、`SVCall` Confused Deputy ポインタ境界検証、および QEMU Cortex-M33 自動 E2E フォルト封じ込め・再起動実証
+   - `TaskWatchdog` と物理 `HardwareWatchdog`（IWDG）の階層連動監視、CRC-32 付き `.uninit` `CrashRecord`、およびカナリア走査スタック水位・CPU 稼働率 `ps` 診断
+   - 省 ROM 64B ニブルテーブル CRC-32、16B ECC Flash 互換の電源断安全 `NvsStore` ＆ `FlashRingLog`、および `OtaSignatureVerifier` 署名検証フック・テストブート・自動ロールバック・`VTOR` ブート遷移対応 `OtaSlotManager`
+4. **Phase 4：マルチアーキテクチャ・ハードウェア暗号ドライバ・DMA 拡張（今後の展望）**
    - RISC-V（`riscv32imc` / PMP メモリ保護）アーキテクチャポートの追加
-   - `OtaSlotManager` への軽量非対称署名検証（Ed25519 / ECDSA P-256 ハードウェアアクセラレータ連携）フック統合
+   - `OtaSignatureVerifier` に対する STM32U5 ハードウェア `PKA` / `HASH`（ECDSA P-256 / SHA-256）具象アダプタ実装
    - DMA リングバッファと `AsyncSerialRead` / `AsyncSpiDevice` のゼロコピー統合

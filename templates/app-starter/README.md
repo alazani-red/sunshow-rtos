@@ -4,6 +4,11 @@ This directory is a self-contained **out-of-tree application template** that let
 
 *(このディレクトリは `sunshow-rtos` 本体を Fork せず、独立した自分のリポジトリでアプリ開発を始めるためのスターターテンプレートです。)*
 
+> [!WARNING]
+> **Pre-1.0 (`v0.x`) Development Notice / 開発途上に関するご注意**:
+> `sunshow-rtos` is currently under active pre-1.0 (`0.1.x` Alpha) development — APIs and `board.toml` schemas on `main` may undergo breaking changes, and the OS is not yet audited for mass-production or safety-critical deployment. To keep your standalone project reproducible, consider pinning the Git dependencies in [`Cargo.toml`](Cargo.toml) to a specific `rev = "<commit-sha>"` instead of tracking `branch = "main"`.
+> （`sunshow-rtos` は現在 `v1.0.0` 未到達の開発途上段階にあるため、`main` ブランチには破壊的変更が入る可能性があり、量産・安全クリティカル用途での本番採用はまだ推奨されません。ビルドを安定固定したい場合は [`Cargo.toml`](Cargo.toml) の Git 依存先を `rev = "<commit-sha>"` でピン留めしてください。）
+
 ---
 
 ## 1. Create Your Own Project / 新規プロジェクトの作成

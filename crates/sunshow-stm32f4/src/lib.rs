@@ -7,6 +7,8 @@
 //! - **SPI1/2/3** (`SPI1 = 0x4001_3000`): ボーレート分周・4 モード対応 `SpiBus` マスタ実装
 //! - **I2C1/2/3** (`I2C1 = 0x4000_5400`): Standard (100kHz) / Fast (400kHz)・NACK 自動復旧対応 `I2cBus` マスタ実装
 //! - **IWDG** (`0x4000_3000`): ミリ秒指定自動分周対応 `HardwareWatchdog` 実装
+//! - **EXTI / SYSCFG** (`0x4001_3C00` / `0x4001_3800`): 外部割り込みライン構成・保留クリア (`ExtiLineHw`) 実装
+//! - **FLASH** (`0x4002_3C00`): セクタ消去・32-bit Word 書き込み対応内蔵 `NorFlash` ドライバ実装
 //!
 //! すべてのドライバは実機 MMIO アドレスだけでなく模擬レジスタポインタ注入にも対応し、
 //! ホスト PC 上でビットレベルのレジスタ遷移を単体テスト可能にしている。
@@ -15,8 +17,9 @@
 extern crate std;
 
 use sunshow_hal::{
-    Alternate, AlternateOpenDrain, DigitalInput, DigitalOutput, HalError, HardwareWatchdog,
-    I2cBus, Input, NonBlockingSerialHw, OutputPushPull, Pin, SerialPort, SpiBus, SpiMode,
+    Alternate, AlternateOpenDrain, DigitalInput, DigitalOutput, ExtiEdge, ExtiLineHw, HalError,
+    HardwareWatchdog, I2cBus, Input, NonBlockingSerialHw, NorFlash, OutputPushPull, Pin,
+    SerialPort, SpiBus, SpiMode,
 };
 
 /// STM32F401 リセット直後の内蔵高速発振器（HSI）クロック周波数（16 MHz）。
@@ -149,6 +152,19 @@ impl RccRegs {
             let _ = core::ptr::read_volatile(&raw const (*rcc).apb1enr);
         }
         Ok(())
+    }
+
+    /// `SYSCFG`（EXTI ポートマルチプレクサ選択用、`APB2ENR.SYSCFGEN = bit 14`）クロックを有効化する。
+    ///
+    /// # Safety
+    /// `rcc` は有効な `RccRegs` を指していること。
+    pub unsafe fn enable_syscfg(rcc: *mut Self) {
+        // SAFETY: 呼び出し元が有効な RCC ポインタを保証する。
+        unsafe {
+            let cur = core::ptr::read_volatile(&raw const (*rcc).apb2enr);
+            core::ptr::write_volatile(&raw mut (*rcc).apb2enr, cur | (1 << 14));
+            let _ = core::ptr::read_volatile(&raw const (*rcc).apb2enr);
+        }
     }
 }
 
@@ -322,6 +338,219 @@ impl<const PORT: char, const NUM: u8> DigitalInput for F4GpioInput<PORT, NUM> {
         // SAFETY: IDR からの読み取り専用アクセス。
         let idr = unsafe { core::ptr::read_volatile(&raw const (*self.regs).idr) };
         Ok((idr & (1u32 << NUM)) != 0)
+    }
+}
+
+/// STM32F4 SYSCFG レジスタマップ（RM0368 Section 7.2, Base: `0x4001_3800`）。
+#[repr(C)]
+pub struct SyscfgRegs {
+    pub memrmp: u32,      // 0x00
+    pub pmc: u32,         // 0x04
+    pub exticr: [u32; 4], // 0x08..0x14 (EXTICR1..EXTICR4: 1ラインあたり4bit)
+    _res0: [u32; 2],      // 0x18..0x1C
+    pub cmpcr: u32,       // 0x20
+}
+
+impl SyscfgRegs {
+    pub const BASE_ADDR: usize = 0x4001_3800;
+
+    pub const fn port_code(port: char) -> Result<u32, HalError> {
+        match port {
+            'A' => Ok(0),
+            'B' => Ok(1),
+            'C' => Ok(2),
+            'D' => Ok(3),
+            'E' => Ok(4),
+            'H' => Ok(7),
+            _ => Err(HalError::InvalidConfig),
+        }
+    }
+}
+
+/// STM32F4 EXTI レジスタマップ（RM0368 Section 10.3, Base: `0x4001_3C00`）。
+#[repr(C)]
+pub struct ExtiRegs {
+    pub imr: u32,   // 0x00 Interrupt mask register
+    pub emr: u32,   // 0x04 Event mask register
+    pub rtsr: u32,  // 0x08 Rising trigger selection register
+    pub ftsr: u32,  // 0x0C Falling trigger selection register
+    pub swier: u32, // 0x10 Software interrupt event register
+    pub pr: u32,    // 0x14 Pending register (rc_w1)
+}
+
+impl ExtiRegs {
+    pub const BASE_ADDR: usize = 0x4001_3C00;
+
+    /// EXTI ライン番号（`0..=15`）に対応する STM32F4 NVIC 外部割り込み番号（IRQn）を返す。
+    pub const fn irqn_for_line(line: u8) -> Result<u8, HalError> {
+        match line {
+            0 => Ok(6),
+            1 => Ok(7),
+            2 => Ok(8),
+            3 => Ok(9),
+            4 => Ok(10),
+            5..=9 => Ok(23),   // EXTI9_5_IRQn
+            10..=15 => Ok(40), // EXTI15_10_IRQn
+            _ => Err(HalError::InvalidConfig),
+        }
+    }
+
+    /// 割り込みハンドラ（ISR）内からピンインスタンス所有権なしで対象ラインの保留ビットを検査・クリアし、
+    /// `(rising_fired, falling_fired)` を返す。
+    ///
+    /// # Safety
+    /// `exti` および `gpio`（`None` 可）は有効なレジスタ構造体を指していること。
+    pub unsafe fn check_and_clear_line_in_isr(
+        exti: *mut Self,
+        gpio: Option<*const GpioRegs>,
+        line: u8,
+    ) -> (bool, bool) {
+        if line > 15 {
+            return (false, false);
+        }
+        let bit = 1u32 << line;
+        // SAFETY: EXTI_PR は rc_w1（1 書き込みで対象ビットのみクリア、0 書き込みは無視）のため RMW 競合が発生しない。
+        unsafe {
+            let pr = core::ptr::read_volatile(&raw const (*exti).pr);
+            if (pr & bit) == 0 {
+                return (false, false);
+            }
+            core::ptr::write_volatile(&raw mut (*exti).pr, bit);
+
+            let r_en = (core::ptr::read_volatile(&raw const (*exti).rtsr) & bit) != 0;
+            let f_en = (core::ptr::read_volatile(&raw const (*exti).ftsr) & bit) != 0;
+            match (r_en, f_en, gpio) {
+                (true, false, _) => (true, false),
+                (false, true, _) => (false, true),
+                (true, true, Some(g)) => {
+                    let high = (core::ptr::read_volatile(&raw const (*g).idr) & bit) != 0;
+                    (high, !high)
+                }
+                (true, true, None) => (true, true),
+                (false, false, _) => (false, false),
+            }
+        }
+    }
+}
+
+/// `SYSCFG_EXTICR` ルーティングと `EXTI` トリガ制御を統合した STM32F4 外部割り込み入力ピンドライバ。
+pub struct F4ExtiInput<const PORT: char, const NUM: u8> {
+    input: F4GpioInput<PORT, NUM>,
+    exti: *mut ExtiRegs,
+}
+
+impl<const PORT: char, const NUM: u8> F4ExtiInput<PORT, NUM> {
+    /// 実機 MMIO アドレス（事前に `RCC` で対象 GPIO ポートと `enable_syscfg` を有効化済みであること）に対して EXTI 入力を構成する。
+    ///
+    /// # Safety
+    /// 対象 GPIO ポートおよび `SYSCFG` クロックが有効化されており、同一 EXTI ライン番号 `NUM` を別ポートと競合使用していないこと。
+    pub unsafe fn new_hardware(
+        pin: Pin<PORT, NUM, Input>,
+        pull: PullMode,
+        edge: ExtiEdge,
+    ) -> Result<Self, HalError> {
+        let gpio_addr = GpioRegs::hardware_addr(PORT)?;
+        // SAFETY: 実機固定アドレスに対して初期化する。
+        unsafe {
+            Self::new_at(
+                gpio_addr as *mut GpioRegs,
+                SyscfgRegs::BASE_ADDR as *mut SyscfgRegs,
+                ExtiRegs::BASE_ADDR as *mut ExtiRegs,
+                pin,
+                pull,
+                edge,
+            )
+        }
+    }
+
+    /// 指定レジスタ群（実機またはホスト模擬メモリ）に対して `GPIO` 入力・`SYSCFG_EXTICR` ポート選択・`EXTI` エッジマスクを構成する。
+    ///
+    /// # Safety
+    /// `gpio`, `syscfg`, `exti` はそれぞれ有効なレジスタ構造体を指していること。
+    pub unsafe fn new_at(
+        gpio: *mut GpioRegs,
+        syscfg: *mut SyscfgRegs,
+        exti: *mut ExtiRegs,
+        pin: Pin<PORT, NUM, Input>,
+        pull: PullMode,
+        edge: ExtiEdge,
+    ) -> Result<Self, HalError> {
+        if NUM > 15 {
+            return Err(HalError::InvalidConfig);
+        }
+        let port_code = SyscfgRegs::port_code(PORT)?;
+        // SAFETY: 呼び出し元がレジスタポインタを保証。
+        let input = unsafe { F4GpioInput::new_at(gpio, pin, pull)? };
+        let cr_idx = (NUM / 4) as usize;
+        let cr_shift = ((NUM % 4) as u32) * 4;
+        unsafe {
+            let prev =
+                core::ptr::read_volatile(&raw const (*syscfg).exticr[cr_idx]) & !(0xF << cr_shift);
+            core::ptr::write_volatile(
+                &raw mut (*syscfg).exticr[cr_idx],
+                prev | (port_code << cr_shift),
+            );
+        }
+        let mut drv = Self { input, exti };
+        drv.enable_edge(edge)?;
+        Ok(drv)
+    }
+
+    /// このピンに対応する STM32F4 NVIC IRQn を返す。
+    #[inline]
+    pub const fn irqn(&self) -> Result<u8, HalError> {
+        ExtiRegs::irqn_for_line(NUM)
+    }
+}
+
+impl<const PORT: char, const NUM: u8> DigitalInput for F4ExtiInput<PORT, NUM> {
+    #[inline]
+    fn is_high(&self) -> Result<bool, HalError> {
+        self.input.is_high()
+    }
+}
+
+impl<const PORT: char, const NUM: u8> ExtiLineHw for F4ExtiInput<PORT, NUM> {
+    fn enable_edge(&mut self, edge: ExtiEdge) -> Result<(), HalError> {
+        if NUM > 15 {
+            return Err(HalError::InvalidConfig);
+        }
+        let bit = 1u32 << NUM;
+        // SAFETY: 単一ライン `NUM` に対するトリガ設定・残留保留クリア・IMR マスク解除を行う。
+        unsafe {
+            let mut rtsr = core::ptr::read_volatile(&raw const (*self.exti).rtsr) & !bit;
+            if edge.includes_rising() {
+                rtsr |= bit;
+            }
+            core::ptr::write_volatile(&raw mut (*self.exti).rtsr, rtsr);
+
+            let mut ftsr = core::ptr::read_volatile(&raw const (*self.exti).ftsr) & !bit;
+            if edge.includes_falling() {
+                ftsr |= bit;
+            }
+            core::ptr::write_volatile(&raw mut (*self.exti).ftsr, ftsr);
+
+            // 設定変更時の誤発火を防ぐため先に PR を rc_w1 クリアしてから IMR を有効化
+            core::ptr::write_volatile(&raw mut (*self.exti).pr, bit);
+            let imr = core::ptr::read_volatile(&raw const (*self.exti).imr) | bit;
+            core::ptr::write_volatile(&raw mut (*self.exti).imr, imr);
+        }
+        Ok(())
+    }
+
+    fn disable_exti(&mut self) {
+        if NUM <= 15 {
+            let bit = 1u32 << NUM;
+            unsafe {
+                let imr = core::ptr::read_volatile(&raw const (*self.exti).imr) & !bit;
+                core::ptr::write_volatile(&raw mut (*self.exti).imr, imr);
+            }
+        }
+    }
+
+    fn check_and_clear_pending(&mut self) -> (bool, bool) {
+        // SAFETY: `self.exti` および `self.input.regs` は構築時に検証済み。
+        unsafe { ExtiRegs::check_and_clear_line_in_isr(self.exti, Some(self.input.regs), NUM) }
     }
 }
 
@@ -1301,6 +1530,461 @@ impl HardwareWatchdog for F4Iwdg {
     }
 }
 
+/// STM32F4 内蔵 FLASH インターフェースレジスタマップ（RM0368 Section 3.9, Base: `0x4002_3C00`）。
+#[repr(C)]
+pub struct F4FlashRegs {
+    pub acr: u32,     // 0x00 Access control register
+    pub keyr: u32,    // 0x04 Key register
+    pub optkeyr: u32, // 0x08 Option key register
+    pub sr: u32,      // 0x0C Status register
+    pub cr: u32,      // 0x10 Control register
+    pub optcr: u32,   // 0x14 Option control register
+}
+
+impl F4FlashRegs {
+    pub const BASE_ADDR: usize = 0x4002_3C00;
+    pub const FLASH_MEM_BASE: usize = 0x0800_0000;
+    pub const WORD_BYTES: usize = 4;
+
+    pub const KEY1: u32 = 0x4567_0123;
+    pub const KEY2: u32 = 0xCDEF_89AB;
+
+    pub const SR_EOP: u32 = 1 << 0;
+    pub const SR_OPERR: u32 = 1 << 1;
+    pub const SR_WRPERR: u32 = 1 << 4;
+    pub const SR_PGAERR: u32 = 1 << 5;
+    pub const SR_PGPERR: u32 = 1 << 6;
+    pub const SR_PGSERR: u32 = 1 << 7;
+    pub const SR_RDERR: u32 = 1 << 8;
+    pub const SR_BSY: u32 = 1 << 16;
+    pub const SR_ERR_MASK: u32 = Self::SR_OPERR
+        | Self::SR_WRPERR
+        | Self::SR_PGAERR
+        | Self::SR_PGPERR
+        | Self::SR_PGSERR
+        | Self::SR_RDERR;
+
+    pub const CR_PG: u32 = 1 << 0;
+    pub const CR_SER: u32 = 1 << 1;
+    pub const CR_SNB_SHIFT: u32 = 3;
+    pub const CR_SNB_MASK: u32 = 0x1F << 3;
+    pub const CR_PSIZE_X32: u32 = 0b10 << 8; // VDD 2.7V..3.6V 時の 32-bit Word 並列書き込み
+    pub const CR_STRT: u32 = 1 << 16;
+    pub const CR_LOCK: u32 = 1 << 31;
+}
+
+/// STM32F401RE / STM32F446RE（512 KB シングルバンク）の物理セクタ定義。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct F4FlashSector {
+    pub number: u8,
+    pub offset: u32,
+    pub size: u32,
+}
+
+/// STM32F401xE / STM32F446xE（512 KB）の標準物理セクタテーブル（RM0368 Table 5）。
+/// - Sector 0..=3: 16 KB × 4 (0x0000_0000 .. 0x0001_0000)
+/// - Sector 4:     64 KB × 1 (0x0001_0000 .. 0x0002_0000)
+/// - Sector 5..=7: 128 KB × 3 (0x0002_0000 .. 0x0008_0000)
+pub const F4_512KB_SECTORS: [F4FlashSector; 8] = [
+    F4FlashSector {
+        number: 0,
+        offset: 0x0000_0000,
+        size: 16 * 1024,
+    },
+    F4FlashSector {
+        number: 1,
+        offset: 0x0000_4000,
+        size: 16 * 1024,
+    },
+    F4FlashSector {
+        number: 2,
+        offset: 0x0000_8000,
+        size: 16 * 1024,
+    },
+    F4FlashSector {
+        number: 3,
+        offset: 0x0000_C000,
+        size: 16 * 1024,
+    },
+    F4FlashSector {
+        number: 4,
+        offset: 0x0001_0000,
+        size: 64 * 1024,
+    },
+    F4FlashSector {
+        number: 5,
+        offset: 0x0002_0000,
+        size: 128 * 1024,
+    },
+    F4FlashSector {
+        number: 6,
+        offset: 0x0004_0000,
+        size: 128 * 1024,
+    },
+    F4FlashSector {
+        number: 7,
+        offset: 0x0006_0000,
+        size: 128 * 1024,
+    },
+];
+
+/// STM32F4 内蔵 Flash の同一サイズ連続セクタ領域を `sunshow_hal::NorFlash` として公開するドライバ。
+///
+/// STM32F4 の物理セクタは非均一（16 KB / 64 KB / 128 KB）であるため、
+/// - 16 KB セクタ群（例: Sector 2..=3 の 32 KB 領域）を `NvsStore` に割り当て、
+/// - 128 KB セクタ群（例: Sector 5..=7 の 384 KB 領域）を `OtaSlotManager` に割り当てる
+/// といった構成で均一 `erase_size()` の契約を安全に満たす。
+pub struct F4InternalFlash {
+    regs: *mut F4FlashRegs,
+    region_base: *mut u8,
+    first_sector: u8,
+    sector_count: u8,
+    sector_bytes: usize,
+    max_spins: u32,
+    simulate_hw_controller: bool,
+}
+
+// SAFETY: 単一所有者または `PriorityMutex` で排他制御される。
+unsafe impl Send for F4InternalFlash {}
+
+impl F4InternalFlash {
+    /// 実機 STM32F4（512 KB）の 16 KB セクタ領域（`first_sector` .. `first_sector + sector_count <= 4`）を生成する。
+    ///
+    /// # Safety
+    /// 実機 STM32F4 上で対象セクタへのアクセスを単一インスタンスに限定し、XIP 実行中コード領域を消去しないこと。
+    pub const unsafe fn hardware_16kb_sectors(
+        first_sector: u8,
+        sector_count: u8,
+        max_spins: u32,
+    ) -> Result<Self, HalError> {
+        if sector_count == 0 || first_sector.saturating_add(sector_count) > 4 {
+            return Err(HalError::InvalidConfig);
+        }
+        let byte_off = (first_sector as usize) * 16 * 1024;
+        Ok(Self {
+            regs: F4FlashRegs::BASE_ADDR as *mut F4FlashRegs,
+            region_base: (F4FlashRegs::FLASH_MEM_BASE + byte_off) as *mut u8,
+            first_sector,
+            sector_count,
+            sector_bytes: 16 * 1024,
+            max_spins: if max_spins == 0 { 1 } else { max_spins },
+            simulate_hw_controller: false,
+        })
+    }
+
+    /// 実機 STM32F4（512 KB / 1 MB）の 128 KB セクタ領域（`first_sector >= 5`, 最大 Sector 11 まで）を生成する。
+    ///
+    /// # Safety
+    /// 実機 STM32F4 上で対象セクタへのアクセスを単一インスタンスに限定し、XIP 実行中コード領域を消去しないこと。
+    pub const unsafe fn hardware_128kb_sectors(
+        first_sector: u8,
+        sector_count: u8,
+        max_spins: u32,
+    ) -> Result<Self, HalError> {
+        if first_sector < 5 || sector_count == 0 || first_sector.saturating_add(sector_count) > 12 {
+            return Err(HalError::InvalidConfig);
+        }
+        // Sector 5 は 0x0802_0000 (+128 KB) から開始する
+        let byte_off = 0x0002_0000usize + ((first_sector - 5) as usize) * 128 * 1024;
+        Ok(Self {
+            regs: F4FlashRegs::BASE_ADDR as *mut F4FlashRegs,
+            region_base: (F4FlashRegs::FLASH_MEM_BASE + byte_off) as *mut u8,
+            first_sector,
+            sector_count,
+            sector_bytes: 128 * 1024,
+            max_spins: if max_spins == 0 { 1 } else { max_spins },
+            simulate_hw_controller: false,
+        })
+    }
+
+    /// ホスト単体テスト等向けに、模擬レジスタとバックエンドメモリ領域を指定して初期化する。
+    ///
+    /// # Safety
+    /// `regs` は有効な `F4FlashRegs`、`region_base` は 4 バイト整列された `sector_count * sector_bytes` 以上の有効メモリを指すこと。
+    pub unsafe fn new_simulated_at(
+        regs: *mut F4FlashRegs,
+        region_base: *mut u8,
+        first_sector: u8,
+        sector_count: u8,
+        sector_bytes: usize,
+        max_spins: u32,
+    ) -> Result<Self, HalError> {
+        if regs.is_null()
+            || region_base.is_null()
+            || !(region_base as usize).is_multiple_of(4)
+            || sector_count == 0
+            || sector_bytes == 0
+            || !sector_bytes.is_multiple_of(F4FlashRegs::WORD_BYTES)
+            || first_sector.saturating_add(sector_count) > 24
+        {
+            return Err(HalError::InvalidConfig);
+        }
+        Ok(Self {
+            regs,
+            region_base,
+            first_sector,
+            sector_count,
+            sector_bytes,
+            max_spins: if max_spins == 0 { 1 } else { max_spins },
+            simulate_hw_controller: true,
+        })
+    }
+
+    #[inline]
+    fn memory_barrier() {
+        #[cfg(target_arch = "arm")]
+        // SAFETY: Flash 書き込み確定のためのデータ同期バリア。
+        unsafe {
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        }
+        #[cfg(not(target_arch = "arm"))]
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn wait_not_busy(&self) -> Result<u32, HalError> {
+        let mut spins = 0u32;
+        loop {
+            // SAFETY: FLASH_SR の読み取り。
+            let sr = unsafe { core::ptr::read_volatile(&raw const (*self.regs).sr) };
+            if (sr & F4FlashRegs::SR_BSY) == 0 {
+                if (sr & F4FlashRegs::SR_ERR_MASK) != 0 {
+                    // SAFETY: rc_w1 エラーフラグをクリアする（模擬 RAM レジスタ時はビット解除）。
+                    unsafe {
+                        let clear_val = if self.simulate_hw_controller {
+                            sr & !(F4FlashRegs::SR_ERR_MASK | F4FlashRegs::SR_EOP)
+                        } else {
+                            sr & (F4FlashRegs::SR_ERR_MASK | F4FlashRegs::SR_EOP)
+                        };
+                        core::ptr::write_volatile(&raw mut (*self.regs).sr, clear_val);
+                    }
+                    return Err(HalError::HardwareFault);
+                }
+                return Ok(sr);
+            }
+            spins = spins.saturating_add(1);
+            if spins >= self.max_spins {
+                return Err(HalError::Timeout);
+            }
+        }
+    }
+
+    fn clear_status_flags(&mut self) {
+        // SAFETY: FLASH_SR の EOP および全エラーフラグを消去する（実機は rc_w1 書込、模擬 RAM 時はビットクリア）。
+        unsafe {
+            let val = if self.simulate_hw_controller {
+                let cur = core::ptr::read_volatile(&raw const (*self.regs).sr);
+                cur & !(F4FlashRegs::SR_ERR_MASK | F4FlashRegs::SR_EOP)
+            } else {
+                F4FlashRegs::SR_ERR_MASK | F4FlashRegs::SR_EOP
+            };
+            core::ptr::write_volatile(&raw mut (*self.regs).sr, val);
+        }
+    }
+
+    fn unlock(&mut self) -> Result<(), HalError> {
+        // SAFETY: CR.LOCK がセットされている場合に KEY1 -> KEY2 シーケンスで解錠する。
+        unsafe {
+            let cr = core::ptr::read_volatile(&raw const (*self.regs).cr);
+            if (cr & F4FlashRegs::CR_LOCK) != 0 {
+                core::ptr::write_volatile(&raw mut (*self.regs).keyr, F4FlashRegs::KEY1);
+                core::ptr::write_volatile(&raw mut (*self.regs).keyr, F4FlashRegs::KEY2);
+                if self.simulate_hw_controller {
+                    core::ptr::write_volatile(
+                        &raw mut (*self.regs).cr,
+                        cr & !F4FlashRegs::CR_LOCK,
+                    );
+                }
+            }
+            let after = core::ptr::read_volatile(&raw const (*self.regs).cr);
+            if (after & F4FlashRegs::CR_LOCK) != 0 {
+                return Err(HalError::HardwareFault);
+            }
+        }
+        Ok(())
+    }
+
+    fn relock(&mut self) {
+        // SAFETY: PG / SER をクリアして CR.LOCK を再セットする。
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*self.regs).cr, F4FlashRegs::CR_LOCK);
+        }
+    }
+}
+
+impl NorFlash for F4InternalFlash {
+    #[inline]
+    fn erase_size(&self) -> usize {
+        self.sector_bytes
+    }
+
+    #[inline]
+    fn write_granularity(&self) -> usize {
+        F4FlashRegs::WORD_BYTES
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        (self.sector_count as usize) * self.sector_bytes
+    }
+
+    fn read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), HalError> {
+        let cap = self.capacity();
+        let start = offset as usize;
+        let end = start.checked_add(out.len()).ok_or(HalError::InvalidConfig)?;
+        if end > cap {
+            return Err(HalError::InvalidConfig);
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        let _ = self.wait_not_busy()?;
+        for (i, dst) in out.iter_mut().enumerate() {
+            // SAFETY: 範囲検証済み Flash 領域からの 1 バイト volatile 読み取り。
+            *dst = unsafe { core::ptr::read_volatile(self.region_base.add(start + i)) };
+        }
+        Ok(())
+    }
+
+    fn erase(&mut self, offset: u32, len: u32) -> Result<(), HalError> {
+        let cap = self.capacity();
+        let start = offset as usize;
+        let len_usize = len as usize;
+        let end = start.checked_add(len_usize).ok_or(HalError::InvalidConfig)?;
+        if !start.is_multiple_of(self.sector_bytes)
+            || !len_usize.is_multiple_of(self.sector_bytes)
+            || end > cap
+        {
+            return Err(HalError::InvalidConfig);
+        }
+        if len_usize == 0 {
+            return Ok(());
+        }
+
+        let _ = self.wait_not_busy()?;
+        self.clear_status_flags();
+        self.unlock()?;
+
+        let rel_first = start / self.sector_bytes;
+        let count = len_usize / self.sector_bytes;
+        let mut last_cmd_no_lock = 0u32;
+
+        let res = (|| -> Result<(), HalError> {
+            for idx in 0..count {
+                let hw_snb = (self.first_sector as usize + rel_first + idx) as u32;
+                let cmd = F4FlashRegs::CR_PSIZE_X32
+                    | F4FlashRegs::CR_SER
+                    | ((hw_snb << F4FlashRegs::CR_SNB_SHIFT) & F4FlashRegs::CR_SNB_MASK);
+                last_cmd_no_lock = cmd;
+                // SAFETY: RM0368 Section 3.6 セクタ消去手順に従い SER | SNB | PSIZE 設定後に STRT を立てる。
+                unsafe {
+                    core::ptr::write_volatile(&raw mut (*self.regs).cr, cmd);
+                    core::ptr::write_volatile(
+                        &raw mut (*self.regs).cr,
+                        cmd | F4FlashRegs::CR_STRT,
+                    );
+                }
+                Self::memory_barrier();
+                let _ = self.wait_not_busy()?;
+
+                if self.simulate_hw_controller {
+                    let sec_off = (rel_first + idx) * self.sector_bytes;
+                    for b in 0..self.sector_bytes {
+                        // SAFETY: ホスト模擬バッファの該当セクタを 0xFF 消去状態にする。
+                        unsafe {
+                            core::ptr::write_volatile(self.region_base.add(sec_off + b), 0xFF);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        self.clear_status_flags();
+        if self.simulate_hw_controller {
+            unsafe {
+                core::ptr::write_volatile(
+                    &raw mut (*self.regs).cr,
+                    (last_cmd_no_lock & !F4FlashRegs::CR_SER) | F4FlashRegs::CR_LOCK,
+                );
+            }
+        } else {
+            self.relock();
+        }
+        res
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), HalError> {
+        let cap = self.capacity();
+        let start = offset as usize;
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or(HalError::InvalidConfig)?;
+        if !start.is_multiple_of(F4FlashRegs::WORD_BYTES)
+            || !bytes.len().is_multiple_of(F4FlashRegs::WORD_BYTES)
+            || end > cap
+        {
+            return Err(HalError::InvalidConfig);
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+
+        let _ = self.wait_not_busy()?;
+        self.clear_status_flags();
+        self.unlock()?;
+
+        let res = (|| -> Result<(), HalError> {
+            // SAFETY: PSIZE=x32 (32-bit Word) + PG ビットをセットする。
+            unsafe {
+                core::ptr::write_volatile(
+                    &raw mut (*self.regs).cr,
+                    F4FlashRegs::CR_PSIZE_X32 | F4FlashRegs::CR_PG,
+                );
+            }
+
+            let mut off = 0usize;
+            while off < bytes.len() {
+                let dst = unsafe { self.region_base.add(start + off).cast::<u32>() };
+                let word = u32::from_le_bytes([
+                    bytes[off],
+                    bytes[off + 1],
+                    bytes[off + 2],
+                    bytes[off + 3],
+                ]);
+                if self.simulate_hw_controller {
+                    let cur = unsafe { core::ptr::read_volatile(dst) };
+                    // NOR Flash 物理特性: 0 -> 1 へのビット反転書き込みは不可
+                    if (cur & word) != word {
+                        unsafe {
+                            core::ptr::write_volatile(
+                                &raw mut (*self.regs).sr,
+                                F4FlashRegs::SR_PGSERR,
+                            );
+                        }
+                        let _ = self.wait_not_busy()?;
+                    }
+                    unsafe {
+                        core::ptr::write_volatile(dst, cur & word);
+                    }
+                } else {
+                    // SAFETY: 4 バイト境界整列済みの Flash アドレスへ 32-bit Word を書き込む。
+                    unsafe {
+                        core::ptr::write_volatile(dst, word);
+                    }
+                }
+                Self::memory_barrier();
+                let _ = self.wait_not_busy()?;
+                off += F4FlashRegs::WORD_BYTES;
+            }
+            Ok(())
+        })();
+
+        self.clear_status_flags();
+        self.relock();
+        res
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1340,6 +2024,22 @@ mod tests {
 
         assert_eq!(offset_of!(IwdgRegs, kr), 0x00);
         assert_eq!(offset_of!(IwdgRegs, sr), 0x0C);
+
+        assert_eq!(offset_of!(SyscfgRegs, exticr), 0x08);
+        assert_eq!(offset_of!(SyscfgRegs, cmpcr), 0x20);
+        assert_eq!(offset_of!(ExtiRegs, imr), 0x00);
+        assert_eq!(offset_of!(ExtiRegs, rtsr), 0x08);
+        assert_eq!(offset_of!(ExtiRegs, ftsr), 0x0C);
+        assert_eq!(offset_of!(ExtiRegs, pr), 0x14);
+
+        assert_eq!(offset_of!(F4FlashRegs, acr), 0x00);
+        assert_eq!(offset_of!(F4FlashRegs, keyr), 0x04);
+        assert_eq!(offset_of!(F4FlashRegs, optkeyr), 0x08);
+        assert_eq!(offset_of!(F4FlashRegs, sr), 0x0C);
+        assert_eq!(offset_of!(F4FlashRegs, cr), 0x10);
+        assert_eq!(offset_of!(F4FlashRegs, optcr), 0x14);
+        assert_eq!(F4_512KB_SECTORS[4].offset, 0x0001_0000);
+        assert_eq!(F4_512KB_SECTORS[5].offset, 0x0002_0000);
     }
 
     #[test]
@@ -1508,5 +2208,95 @@ mod tests {
         assert_eq!(wdt.timeout_ms(), 500);
         HardwareWatchdog::feed(&mut wdt);
         assert_eq!(iwdg_regs.kr, 0xAAAA);
+
+        // EXTI: PC13 (NUCLEO User Button, EXTI15_10 = IRQn 40, Falling edge) ルーティングと rc_w1 クリア検証
+        let mut syscfg: SyscfgRegs = unsafe { core::mem::zeroed() };
+        let mut exti: ExtiRegs = unsafe { core::mem::zeroed() };
+        let mut gpioc: GpioRegs = unsafe { core::mem::zeroed() };
+        unsafe {
+            RccRegs::enable_syscfg(&raw mut rcc);
+        }
+        assert_ne!(rcc.apb2enr & (1 << 14), 0);
+
+        let pc13_pin = unsafe { Pin::<'C', 13>::summon() }.into_input();
+        let mut exti_pc13 = unsafe {
+            F4ExtiInput::new_at(
+                &raw mut gpioc,
+                &raw mut syscfg,
+                &raw mut exti,
+                pc13_pin,
+                PullMode::PullUp,
+                ExtiEdge::Falling,
+            )
+            .unwrap()
+        };
+        assert_eq!(exti_pc13.irqn(), Ok(40));
+        // EXTICR4 (index 3) の line 13 スロット bits[7:4] に Port C (= 2) が設定されていること
+        assert_eq!((syscfg.exticr[3] >> 4) & 0xF, 2);
+        assert_eq!(exti.ftsr & (1 << 13), 1 << 13);
+        assert_eq!(exti.rtsr & (1 << 13), 0);
+        assert_eq!(exti.imr & (1 << 13), 1 << 13);
+
+        // 割り込み未発生時は (false, false)、PR セット時は (false, true) を返して rc_w1 クリア
+        exti.pr = 0;
+        assert_eq!(exti_pc13.check_and_clear_pending(), (false, false));
+        exti.pr = 1 << 13;
+        assert_eq!(exti_pc13.check_and_clear_pending(), (false, true));
+        assert_eq!(exti.pr, 1 << 13); // rc_w1 ビットマスク書込確認
+    }
+
+    #[test]
+    fn f4_internal_flash_sector_erase_32bit_word_program_and_relock() {
+        #[repr(align(4))]
+        struct Aligned32Kb([u8; 2 * 16 * 1024]);
+
+        let mut flash_regs: F4FlashRegs = unsafe { core::mem::zeroed() };
+        flash_regs.cr = F4FlashRegs::CR_LOCK;
+        let mut backing = Aligned32Kb([0x00; 2 * 16 * 1024]);
+
+        // Sector 2..=3 (16 KB × 2 = 32 KB) を模擬
+        let mut flash = unsafe {
+            F4InternalFlash::new_simulated_at(
+                &raw mut flash_regs,
+                backing.0.as_mut_ptr(),
+                2,
+                2,
+                16 * 1024,
+                16,
+            )
+            .unwrap()
+        };
+        assert_eq!(flash.erase_size(), 16 * 1024);
+        assert_eq!(flash.write_granularity(), 4);
+        assert_eq!(flash.capacity(), 32 * 1024);
+
+        // 実機領域コンストラクタの境界チェック確認
+        assert!(unsafe { F4InternalFlash::hardware_16kb_sectors(2, 3, 16) }.is_err());
+        assert!(unsafe { F4InternalFlash::hardware_128kb_sectors(5, 3, 16) }.is_ok());
+
+        // 未消去 (0x00) への 0->1 ビット書き込みは PGSERR (HardwareFault) で遮断され再ロックされること
+        assert_eq!(
+            flash.write(0, &[0xDE, 0xAD, 0xBE, 0xEF]),
+            Err(HalError::HardwareFault)
+        );
+        assert_ne!(flash_regs.cr & F4FlashRegs::CR_LOCK, 0);
+
+        // 2 番目のセクタ (rel=1 => hw_snb = 3, offset = 16384) を消去
+        flash.erase(16_384, 16_384).unwrap();
+        assert_eq!(flash_regs.keyr, F4FlashRegs::KEY2);
+        assert_eq!(
+            (flash_regs.cr & F4FlashRegs::CR_SNB_MASK) >> F4FlashRegs::CR_SNB_SHIFT,
+            3
+        );
+        assert_ne!(flash_regs.cr & F4FlashRegs::CR_LOCK, 0);
+
+        // 32-bit Word 境界書き込み & 読み戻し検証
+        let data = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+        flash.write(16_384, &data).unwrap();
+        assert_eq!(flash_regs.cr, F4FlashRegs::CR_LOCK);
+
+        let mut out = [0u8; 8];
+        flash.read(16_384, &mut out).unwrap();
+        assert_eq!(out, data);
     }
 }

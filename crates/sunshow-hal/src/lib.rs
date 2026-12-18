@@ -132,6 +132,46 @@ pub trait DigitalInput {
     }
 }
 
+/// GPIO 入力ピンの内部プル抵抗構成。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpioPull {
+    None,
+    PullUp,
+    PullDown,
+}
+
+/// EXTI（外部割り込みコントローラ）のトリガエッジ種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtiEdge {
+    Rising,
+    Falling,
+    Both,
+}
+
+impl ExtiEdge {
+    #[inline]
+    pub const fn includes_rising(self) -> bool {
+        matches!(self, Self::Rising | Self::Both)
+    }
+
+    #[inline]
+    pub const fn includes_falling(self) -> bool {
+        matches!(self, Self::Falling | Self::Both)
+    }
+}
+
+/// ハードウェア外部割り込みライン（EXTI）のエッジ構成・保留クリア抽象トレイト。
+pub trait ExtiLineHw {
+    /// 指定エッジでの外部割り込み発生を有効化する。
+    fn enable_edge(&mut self, edge: ExtiEdge) -> Result<(), HalError>;
+
+    /// このピンの外部割り込みマスクを無効化する。
+    fn disable_exti(&mut self);
+
+    /// ISR 等から保留フラグを検査して Write-1-to-Clear で消去し、`(rising_fired, falling_fired)` を返す。
+    fn check_and_clear_pending(&mut self) -> (bool, bool);
+}
+
 /// EXTI 等のハードウェア外部割り込みでピンレベル／エッジ遷移を非同期待機するトレイト（`embedded-hal-async::digital::Wait` 相当）。
 pub trait AsyncWaitPin {
     fn wait_for_high(&mut self) -> impl Future<Output = Result<(), HalError>>;

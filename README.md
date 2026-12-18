@@ -3,12 +3,24 @@
 English | **[日本語 (README.ja.md)](README.ja.md)**
 
 [![CI](https://github.com/alazani-red/sunshow-rtos/actions/workflows/ci.yml/badge.svg)](https://github.com/alazani-red/sunshow-rtos/actions/workflows/ci.yml)
+[![Status: Pre-1.0 (v0.1.0 Alpha)](https://img.shields.io/badge/status-pre--1.0%20(v0.1.0%20alpha)-yellow.svg)](#project-status)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust: 1.85+ (2024)](https://img.shields.io/badge/rust-1.85%2B%20(2024)-orange.svg)](Cargo.toml)
 
 A **lightweight, resilient, and joyful** general-purpose embedded Real-Time Operating System (RTOS) written in `#![no_std]` Rust.
 
-`sunshow-rtos` scales under a single coherent architecture — with **zero external third-party crate dependencies** — from tiny ARM Cortex-M0+ microcontrollers (**~4.5 KB ROM / ~0.8 KB RAM** minimal kernel) up to Cortex-M4F (`NUCLEO-F401RE` / `NUCLEO-F446RE`) and Cortex-M33F (`NUCLEO-U5A5ZJ-Q` / `STM32U5A5` with per-task ARMv8-M MPU isolation for connected IoT & real-time control).
+`sunshow-rtos` scales under a single coherent architecture — with **zero external third-party crate dependencies** — from tiny ARM Cortex-M0+ microcontrollers (**5,620 B [5.49 KB] ROM / 728 B [0.71 KB] RAM** real ARM linked ELF minimal kernel) up to Cortex-M4F (`NUCLEO-F401RE` / `NUCLEO-F446RE`) and Cortex-M33F (`NUCLEO-U5A5ZJ-Q` / `STM32U5A5` with per-task ARMv8-M MPU isolation for connected IoT & real-time control).
+
+---
+
+## Project Status
+
+> [!WARNING]
+> **Pre-1.0 / Alpha (`v0.1.x`) — Under Active Development**
+>
+> `sunshow-rtos` is currently in early active development and **has not yet reached `v1.0.0`**. Please keep the following in mind before adopting it:
+> - **Breaking Changes Expected**: Public kernel/driver APIs, HAL traits, `SVCall` ABI, `board.toml` configuration schemas, and on-flash storage/OTA layouts are not yet frozen and **may change in backwards-incompatible ways without prior notice** as we refine the design toward `1.0`.
+> - **Not Yet Qualified for Production or Safety-Critical Systems**: Although core subsystems are continuously verified through host unit tests, QEMU Cortex-M33 hardware-fault E2E tests, and NUCLEO board bring-up, `sunshow-rtos` has **not yet undergone third-party security audits, functional-safety certification, or long-term field qualification**. Evaluation, prototyping, experimentation, and contributions are warmly encouraged, but direct deployment in commercial mass-production, mission-critical, or safety-critical products is **not recommended** (and any use is at your own risk after independent verification).
 
 ---
 
@@ -24,11 +36,11 @@ Today's embedded Rust ecosystem leaves a gap between two extremes:
 
 ## Key Features
 
-- **Hybrid Execution & Priority-Inheriting IPC**: A minimal priority-based preemptive kernel at the bottom lets each thread run a low-RAM `async/await` executor on top — unified by a priority-ordered, cancellation-safe `WaitQueue`, bidirectional `AsyncChannel` (`send().await` / `recv().await`), multi-waiter `AsyncSignal`, `PriorityMutex` (with automatic priority inheritance & faulted-task unlock recovery), `TimerTable` (`delay_ticks`, `sleep_until`, `with_timeout`), and deterministic `O(1)` `FixedSlab` pools.
-- **Graduated Security, Per-Task PMSAv8 MPU & Lazy FPU**: Trusted Rust tasks run privileged with zero MPU switch overhead, while untrusted boundary tasks run unprivileged inside per-task dynamic `PMSAv8` regions (`Region 4..7` switched via alias registers in `PendSV`) + `PSPLIM` hardware stack guards, with on-demand Lazy FPU (`S16..S31`) saving and `SVCall` pointer/bounds validation (Confused Deputy defense).
-- **Zero-Spin Async HAL, Tickless Idle & Shared Bus Drivers**: Sub-tick drift-compensated `SysTickTickless` (`WFI` sleep), interrupt-driven `AsyncUartPort` & `InterruptEdgePin`, priority-inheriting `SharedSpiDevice` (guaranteed CS deassertion on error) & `SharedI2cBus`, register-level STM32F4 / STM32U5 GPIO, UART, SPI, I2C, and IWDG drivers, plus generic `Lm75TempSensor` and 256B-page-splitting `JedecSpiFlash` (`JedecFlashVolume`).
-- **Power-Fail-Safe Flash Storage & Brick-Proof OTA Foundation**: Bounds-checked `FlashPartition`, compact 64-byte-ROM nibble-table IEEE `CRC-32`, 16-byte ECC-Flash-compatible `NvsStore` (with power-fail-safe GC compaction) and circular `FlashRingLog`, plus `OtaSlotManager` (anti-downgrade check, streaming staging, Flash read-back CRC-32 verification, one-shot test boot, and automatic rollback on unconfirmed crash or watchdog reset).
-- **Declarative Board Config (`TOML + Overlay`) & Runtime `ps` Diagnostics**: Pure-Rust zero-dependency build-time validation of GPIO, UART, SPI, I2C (open-drain enforced), Watchdog, `status = "disabled"` overrides, and Flash `[partition.*]` overlap/capacity checks — generating `rust-analyzer`-friendly Rust structs and linker scripts — alongside `core::fmt`-free stack high-watermark (`0xA5A5_A5A5` canary + min-`PSP`) and CPU utilization (`ps`) diagnostics.
+- **Hybrid Execution & Priority-Inheriting IPC**: A minimal priority-based preemptive kernel (`BASEPRI = 0x80` critical sections on ARMv7-M/v8-M leaving `0x00..=0x7F` zero-latency hardware ISRs unmasked) lets each thread run a low-RAM `async/await` executor on top — unified by a priority-ordered, cancellation-safe `WaitQueue`, bidirectional `AsyncChannel` (`send().await` / `recv().await`), multi-waiter `AsyncSignal`, multi-lock `PriorityMutex` (with accurate nested ceiling priority inheritance, cancellation demotion & faulted-task unlock recovery), `TimerTable` (`delay_ticks`, `sleep_until`, `with_timeout`), and deterministic `O(1)` `FixedSlab` pools.
+- **Graduated Security, Per-Task PMSAv8 MPU, Syscall IPC & Lazy FPU**: Trusted Rust tasks run privileged with zero MPU switch overhead, while multiple untrusted boundary tasks run unprivileged inside disjoint per-task dynamic `PMSAv8` regions (`Region 4..7` switched via alias registers in `PendSV`) + `PSPLIM` hardware stack guards — communicating via `svc #0` `TypedIpcChannel` / `TypedIpcSignal` and async syscall timers backed by trusted in-kernel `Waker`s, on-demand Lazy FPU (`S16..S31`) saving, and full Confused-Deputy pointer/PSP validation.
+- **Zero-Spin Async HAL, Tickless Idle & Internal/External Drivers**: Race-free sub-tick drift-compensated `SysTickTickless` (`WFI` sleep), interrupt-driven `AsyncUartPort` & `InterruptEdgePin` (`EXTI`), priority-inheriting `SharedSpiDevice` & `SharedI2cBus`, register-level STM32F4 / STM32U5 GPIO, EXTI, UART, SPI, I2C, IWDG, and internal `NorFlash` drivers (STM32U5 128-bit ECC quad-word / 8 KB dual-bank & STM32F4 sector erase), plus generic `Lm75TempSensor` and cooperative-yielding `JedecSpiFlash` (`JedecFlashVolume`).
+- **Power-Fail-Safe Flash Storage, Signed OTA Hook & Bootloader Handoff**: Bounds-checked `FlashPartition`, compact 64-byte-ROM nibble-table IEEE `CRC-32`, 16-byte ECC-Flash-compatible `NvsStore` (with power-fail-safe GC compaction) and circular `FlashRingLog`, `OtaSlotManager` (anti-downgrade check, streaming staging, Flash read-back CRC-32 + streaming `OtaSignatureVerifier` hook, one-shot test boot, and automatic rollback), and Cortex-M bootloader `validate_boot_vector_table` / `relocate_vtor_and_jump`.
+- **Declarative Board Config (`TOML + Overlay`), Linker Guards & `ps` Diagnostics**: Pure-Rust zero-dependency build-time validation of GPIO (`gpio_config` pull/polarity/EXTI metadata), UART, SPI, I2C (open-drain enforced), Watchdog, `status = "disabled"` overrides, Flash `[partition.*]` overlap/capacity checks, OTA slot `memory.x` relocation (`boot_partition`), and link-time MSP exception-stack overflow `ASSERT` — alongside CRC-32-verified `.uninit` `CrashRecord` and `core::fmt`-free `ps` diagnostics.
 
 *(For deep architectural details, see [docs/development_policy.md](docs/development_policy.md) — currently in Japanese.)*
 
@@ -73,25 +85,27 @@ Inside the interactive `sunshow> ` shell, try injecting real hardware faults int
 [INF] supervisor: task #1 isolated stack reset & restarted (#3) | ctrl_cycles=39 (0 missed)
 
 [PASS] ALL 3 HARDWARE FAULTS CONTAINED & AUTO-RECOVERED ON CORTEX-M33!
-       restarts=3 | ctrl_cycles=41 | ctrl_missed=0 | vault=0x5AFEC0DE
+       restarts=3 | ctrl_cycles=39 | ctrl_missed=0 | vault=0x5AFEC0DE
 ----------------------------------------------------------------------
-[DIAG] uptime=401t cpu_busy=60.0% (busy=240t idle=160t) tickless_saved=155t/32x timers=0 faults=3
-  #0 prio=1 mode=Priv state=Sleeping sw=41 ticks=0 stack=264/264/1024B(25%)
-  #1 prio=2 mode=Unpriv+MPU state=Sleeping sw=76 ticks=237 stack=256/256/1728B(14%)
-  #2 prio=2 mode=Priv state=Ready sw=74 ticks=3 stack=984/1364/2048B(66%)
-  #3 prio=255 mode=Priv(Idle) state=Ready sw=55 ticks=160 stack=184/320/768B(41%)
+[DIAG] uptime=386t cpu_busy=63.8% (busy=245t idle=139t) tickless_saved=125t/35x timers=1 faults=3
+  #0 prio=1 mode=Priv state=Sleeping sw=40 ticks=1 stack=264/264/1024B(25%)
+  #1 prio=2 mode=Unpriv+MPU state=Blocked sw=104 ticks=243 stack=264/296/1728B(17%)
+  #2 prio=2 mode=Priv state=Ready sw=70 ticks=1 stack=2024/2516/3072B(81%)
+  #3 prio=2 mode=Unpriv+MPU state=Sleeping sw=32 ticks=0 stack=248/248/1248B(19%)
+  #4 prio=255 mode=Priv(Idle) state=Ready sw=49 ticks=139 stack=232/256/768B(33%)
 ```
 
 ---
 
-## Measured Footprint (`opt-level = "z"`, Fat LTO, `--gc-sections`)
+## Measured ARM Cortex-M ELF Footprint (`rust-lld --gc-sections`, `opt-level = "z"`, Fat LTO)
 
-| Configuration | ROM (`text + data`) | RAM (`data + bss`) |
+| Configuration (Linked ARM ELF Target) | ROM (`text + data`) | RAM (`data + bss`) |
 | :--- | ---: | ---: |
-| Minimal Kernel (`F401RE`, `Shell OFF`) | **4,641 B (4.53 KB)** | **832 B (0.81 KB)** |
-| Kernel + Built-in Interactive Shell (`F401RE`) | **11,403 B (11.14 KB)** | **984 B (0.96 KB)** |
-| Kernel + Shell + ARMv8-M MPU (`NUCLEO-U5A5ZJ-Q`) | **11,436 B (11.17 KB)** | **984 B (0.96 KB)** |
-| 4-Layer Clean Architecture Sample (`NUCLEO-F401RE`) | **19,087 B (18.64 KB)** | **5,688 B (5.55 KB)** |
+| Minimal Kernel (`Cortex-M0+`, `thumbv6m-none-eabi`) | **5,620 B (5.49 KB)** | **728 B (0.71 KB)** |
+| Minimal Kernel (`NUCLEO-F401RE`, `thumbv7em-none-eabihf`) | **5,876 B (5.74 KB)** | **728 B (0.71 KB)** |
+| Kernel + Built-in Interactive Shell (`F401RE`, `thumbv7em-none-eabihf`) | **10,520 B (10.27 KB)** | **728 B (0.71 KB)** |
+| Kernel + Shell + ARMv8-M MPU (`NUCLEO-U5A5ZJ-Q`, `thumbv8m.main-none-eabihf`) | **10,512 B (10.27 KB)** | **728 B (0.71 KB)** |
+| 4-Layer Clean Architecture Sample (`NUCLEO-F401RE`, `thumbv7em-none-eabihf`) | **23,936 B (23.38 KB)** | **6,008 B (5.87 KB)** |
 
 *(CI continuously enforces the minimal kernel budget of `ROM <= 8.0 KB` and `RAM <= 2.0 KB` via `cargo xtask size`.)*
 
@@ -116,8 +130,8 @@ sunshow-rtos/
 │   ├── sunshow-subsys/        # DI Shell (history & cursor edit), ps diag, AsyncUart/SharedBus, NVS/RingLog & OTA
 │   ├── sunshow-drivers/       # MCU-agnostic device drivers (modem sequencer, LM75 I2C temp, JEDEC SPI Flash)
 │   ├── sunshow-mps2/          # Register-level Arm MPS2+ (non-blocking CMSDK UART & QEMU Semihosting) HAL
-│   ├── sunshow-stm32f4/       # Register-level STM32F4 HAL (GPIO, EXTI, USART, SPI, I2C, IWDG)
-│   └── sunshow-stm32u5/       # Register-level STM32U5 HAL (GPIO, EXTI, USART, FIFO SPI, AUTOEND I2C, IWDG)
+│   ├── sunshow-stm32f4/       # Register-level STM32F4 HAL (GPIO, EXTI, USART, SPI, I2C, IWDG, internal NorFlash)
+│   └── sunshow-stm32u5/       # Register-level STM32U5 HAL (GPIO, EXTI, USART, FIFO SPI, AUTOEND I2C, IWDG, ECC NorFlash)
 ├── examples/                  # Reference firmware examples
 │   ├── minimal/               # TOML+Overlay codegen, hybrid scheduler & minimal footprint target
 │   ├── nucleo_f401re_app/     # 4-layer Clean Architecture firmware for NUCLEO-F401RE / F446RE
@@ -164,6 +178,9 @@ cargo test
 # Build ARM Cortex-M33 firmware (switch "qemu_mps2_an505" in build.rs for NUCLEO or a custom board.toml)
 cargo build --release --target thumbv8m.main-none-eabihf --features bare-metal
 ```
+
+> [!NOTE]
+> Because `sunshow-rtos` is pre-1.0 (`0.x`), `main` may introduce breaking changes. For repeatable downstream builds, pin the Git dependencies in your project's `Cargo.toml` to a specific `rev = "<commit-sha>"` or release `tag`.
 
 ---
 

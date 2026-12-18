@@ -25,14 +25,15 @@ use sunshow_hal::{HalError, SerialPort};
 #[cfg(target_arch = "arm")]
 use sunshow_kernel::CrashRecord;
 use sunshow_kernel::{
-    AsyncChannel, AtomicWakeFlag, CriticalCell, FaultKind, FaultResolution, KernelCell,
+    AsyncChannel, AtomicWakeFlag, CriticalCell, FaultKind, FaultResolution, IpcHandle, KernelCell,
     KernelDiagSummary, KernelError, Priority, PriorityMutex, TaskDiagSnapshot, TaskId,
-    TaskWakeBinding, cortex_m_idle_task, prepare_task_stack, prepare_task_stack_with_cushion,
-    syscall_now_ticks, syscall_read_ticks_to_ptr,
+    TaskWakeBinding, TypedIpcChannel, cortex_m_idle_task, prepare_task_stack,
+    prepare_task_stack_with_cushion, syscall_block_on, syscall_delay_ticks, syscall_now_ticks,
+    syscall_read_ticks_to_ptr, with_syscall_timeout,
 };
 use sunshow_mps2::{AN505_SYSTEM_CLOCK_HZ, CmsdkApbUartRegs, CmsdkUart, semihosting_exit};
 use sunshow_subsys::{
-    InteractiveShell, LineEditOutcome, LineEditor, LogLevel, TaskWatchdog,
+    LineEditOutcome, LineEditor, LogLevel, TaskWatchdog, dispatch_shell_line,
     write_kernel_diagnostics, write_log, write_u32_dec, write_u32_hex,
 };
 
@@ -54,7 +55,13 @@ pub struct SandboxMailbox {
     pub boundary_guard_passes: AtomicU32,
     /// FPU レジスタ破壊または `SVC` 境界検査漏れが万一検出された場合の異常フラグ。
     pub boundary_violation_detected: AtomicBool,
-    _pad: [u8; 27],
+    /// 特権 `ctrl_task` → 非特権 `net_sandbox` 間を `svc #0` で結ぶ OS IPC チャネルハンドル ID。
+    pub ipc_rx_handle: AtomicU8,
+    /// 第 2 の非特権隔離タスク `aux_sandbox` → `net_sandbox` 間を `svc #0` で結ぶピア IPC チャネルハンドル ID。
+    pub peer_ipc_rx_handle: AtomicU8,
+    /// 相互隔離検証用：別サンドボックス（`AUX_SANDBOX_ARENA`）の先頭アドレス（自タスクからのアクセスは拒否されるべき領域）。
+    pub peer_forbidden_addr: AtomicUsize,
+    _pad: [u8; 17],
 }
 
 impl SandboxMailbox {
@@ -66,7 +73,10 @@ impl SandboxMailbox {
             illegal_target_addr: AtomicUsize::new(0),
             boundary_guard_passes: AtomicU32::new(0),
             boundary_violation_detected: AtomicBool::new(false),
-            _pad: [0; 27],
+            ipc_rx_handle: AtomicU8::new(u8::MAX),
+            peer_ipc_rx_handle: AtomicU8::new(u8::MAX),
+            peer_forbidden_addr: AtomicUsize::new(0),
+            _pad: [0; 17],
         }
     }
 }
@@ -103,11 +113,59 @@ static mut SANDBOX_ARENA: SandboxArena = SandboxArena {
     mailbox: SandboxMailbox::new(),
 };
 
+/// 第 2 の独立非特権隔離タスク（`aux_sandbox`）専用のメールボックス。
+/// `PendSV` での PMSAv8 `Region 4..7` エイリアスレジスタ動的切替および非特権タスク間相互隔離を実証する。
+#[repr(C, align(32))]
+pub struct AuxSandboxMailbox {
+    pub peer_forbidden_addr: AtomicUsize,
+    pub peer_ipc_tx_handle: AtomicU8,
+    pub violation_detected: AtomicBool,
+    _pad0: [u8; 2],
+    pub peer_messages_sent: AtomicU32,
+    pub cross_sandbox_guard_passes: AtomicU32,
+    _pad1: [u8; 8],
+}
+
+impl AuxSandboxMailbox {
+    pub const fn new() -> Self {
+        Self {
+            peer_forbidden_addr: AtomicUsize::new(0),
+            peer_ipc_tx_handle: AtomicU8::new(u8::MAX),
+            violation_detected: AtomicBool::new(false),
+            _pad0: [0; 2],
+            peer_messages_sent: AtomicU32::new(0),
+            cross_sandbox_guard_passes: AtomicU32::new(0),
+            _pad1: [0; 8],
+        }
+    }
+}
+
+impl Default for AuxSandboxMailbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// `SANDBOX_ARENA` とは物理的に分離された第 2 の非特権タスク専用 32B 整列 MPU アリーナ。
+#[repr(C, align(32))]
+pub struct AuxSandboxArena {
+    pub stack: [u32; 376], // 1,504 bytes (下位 256B クッション + PSPLIM)
+    pub mailbox: AuxSandboxMailbox, // 32 bytes -> 合計 1,536 bytes (32B 整列倍数)
+}
+
+const _: () = assert!(core::mem::size_of::<AuxSandboxArena>().is_multiple_of(32));
+const _: () = assert!(core::mem::align_of::<AuxSandboxArena>() == 32);
+
+static mut AUX_SANDBOX_ARENA: AuxSandboxArena = AuxSandboxArena {
+    stack: [0; 376],
+    mailbox: AuxSandboxMailbox::new(),
+};
+
 /// 特権カーネルのみアクセス可能な機密カナリア変数（`SANDBOX_ARENA` 外の `.data` に配置）。
 static mut KERNEL_SECRET_VAULT: u32 = KERNEL_VAULT_CANARY;
 
 static mut CTRL_STACK: [u32; 256] = [0; 256];
-static mut SHELL_STACK: [u32; 768] = [0; 768];
+static mut SHELL_STACK: [u32; 1024] = [0; 1024];
 static mut IDLE_STACK: [u32; 192] = [0; 192];
 
 /// `sunshow-kernel` 標準の統合プリエンプティブ・カーネルランタイム。
@@ -119,6 +177,10 @@ static CTRL_WAKE: TaskWakeBinding<CortexMArch, { board::kernel_config::MAX_TASKS
 static SHELL_WAKE: TaskWakeBinding<CortexMArch, { board::kernel_config::MAX_TASKS }> =
     TaskWakeBinding::new(&KERNEL);
 static CONSOLE_RX_CH: AsyncChannel<CortexMArch, u8, 64> = AsyncChannel::new();
+/// 特権 `ctrl_task` から非特権 `net_sandbox` タスクへ `svc #0` (`TypedIpcChannel`) 経由でテレメトリを渡すカーネル IPC チャネル。
+static SANDBOX_TELEMETRY_CH: AsyncChannel<CortexMArch, u32, 4> = AsyncChannel::new();
+/// 非特権 `aux_sandbox` タスクから非特権 `net_sandbox` タスクへ直接メモリ共有なしで通信するカーネル IPC チャネル。
+static SANDBOX_PEER_IPC_CH: AsyncChannel<CortexMArch, u32, 4> = AsyncChannel::new();
 
 /// 高優先度制御タスク（`Priority(1)`）とスーパーバイザタスク（`Priority(2)`）が共有する監査台帳（非 `Copy` 構造体）。
 /// [`PriorityMutex::with_kernel`] により、競合時は優先度継承（Priority Inheritance）が自動発動する。
@@ -145,6 +207,7 @@ struct SupervisorState {
     usecase: IsolationSupervisorUseCase,
     ctrl_task: TaskId,
     sandbox_task: TaskId,
+    aux_sandbox_task: TaskId,
     last_seen_sandbox_hb: u32,
 }
 
@@ -168,6 +231,20 @@ unsafe fn prepare_sandbox_stack() -> Result<CortexMStackInit, sunshow_arch::Arch
     prepare_task_stack_with_cushion(
         stack_slice,
         net_sandbox_task_entry,
+        SANDBOX_PSPLIM_CUSHION_BYTES,
+    )
+}
+
+/// 第 2 の非特権隔離タスク（`aux_sandbox`）用の初期スタックフレームと `PSPLIM` 境界を構築する。
+///
+/// # Safety
+/// `aux_sandbox` が未起動または停止中の状態で特権層から呼ぶこと。
+unsafe fn prepare_aux_sandbox_stack() -> Result<CortexMStackInit, sunshow_arch::ArchError> {
+    // SAFETY: 停止中の AUX_SANDBOX_ARENA.stack を初期化する。
+    let stack_slice = unsafe { &mut *(&raw mut AUX_SANDBOX_ARENA.stack) };
+    prepare_task_stack_with_cushion(
+        stack_slice,
+        aux_sandbox_task_entry,
         SANDBOX_PSPLIM_CUSHION_BYTES,
     )
 }
@@ -243,6 +320,8 @@ fn ctrl_task_entry() -> ! {
             }
         });
         seq = seq.wrapping_add(1);
+        // 特権側から通常の AsyncChannel::try_send で送出し、非特権サンドボックス側の SVC IPC 待機を即起床させる
+        let _ = SANDBOX_TELEMETRY_CH.try_send(seq);
         let seed_a = 0x3FC0_0000u32.wrapping_add(seq); // ~1.5f32 + seq pattern
         let seed_b = 0xC215_0000u32.wrapping_sub(seq); // ~-37.25f32 - seq pattern
         if !sleep_and_verify_fpu_context(10, seed_a, seed_b) {
@@ -285,26 +364,53 @@ fn net_sandbox_task_entry() -> ! {
 
                 // 【境界検証 A】正当な自タスクスタック上のバッファを渡した SVC ReadNowTicks は成功すること
                 let now_ok = syscall_now_ticks().is_ok();
-                // 【境界検証 B】特権 KERNEL_SECRET_VAULT アドレスを偽装出力先に渡した Confused Deputy 攻撃は
-                // カーネルのポインタ境界検査により MemoryAccessDenied で確実に拒否されること！
+                let ipc_ch = TypedIpcChannel::<u32>::from_handle(IpcHandle(
+                    mailbox.ipc_rx_handle.load(Ordering::Acquire),
+                ));
+                let peer_rx_ch = TypedIpcChannel::<u32>::from_handle(IpcHandle(
+                    mailbox.peer_ipc_rx_handle.load(Ordering::Acquire),
+                ));
+                // 【境界検証 B】特権 KERNEL_SECRET_VAULT および隣接する別非特権タスク AUX_SANDBOX_ARENA アドレスを
+                // 偽装出力先に渡した Confused Deputy 攻撃はすべて MemoryAccessDenied により確実に拒否されること！
                 let forbidden_addr = mailbox.illegal_target_addr.load(Ordering::Acquire);
-                let deputy_blocked = if forbidden_addr != 0 {
+                let peer_addr = mailbox.peer_forbidden_addr.load(Ordering::Acquire);
+                let deputy_blocked = if forbidden_addr != 0 && peer_addr != 0 {
                     syscall_read_ticks_to_ptr(forbidden_addr as *mut u64)
                         == Err(KernelError::MemoryAccessDenied)
+                        && ipc_ch.try_recv_to_ptr(forbidden_addr as *mut u32)
+                            == Err(KernelError::MemoryAccessDenied)
+                        && syscall_read_ticks_to_ptr(peer_addr as *mut u64)
+                            == Err(KernelError::MemoryAccessDenied)
+                        && peer_rx_ch.try_recv_to_ptr(peer_addr as *mut u32)
+                            == Err(KernelError::MemoryAccessDenied)
                 } else {
                     true
                 };
 
-                // 【境界検証 C】非特権タスク独自の VFP s16/s31 パターンを保持したまま SVC で 20ms スリープし、
-                // 特権 ctrl_task の FPU 演算と相互プリエンプトしても 1 ビットも混線・破壊されないこと！
+                // 【境界検証 C】特権タスクおよび別非特権タスク (`aux_sandbox`) からの IPC チャネル受信
+                // ならびに非同期タイマ (`syscall_delay_ticks`) をゼロスピン `syscall_block_on` で待機・受信できること！
+                let ipc_ok = matches!(
+                    syscall_block_on(with_syscall_timeout(ipc_ch.recv(), 40)),
+                    Ok(Ok(_))
+                );
+                // aux_sandbox から到着済みのピアトークンがあれば回収してタグ検証する
+                let peer_ok = match peer_rx_ch.try_recv() {
+                    Ok(tok) => (tok & 0xFF00_0000) == 0xA500_0000,
+                    Err(KernelError::ChannelEmpty) => true,
+                    Err(_) => false,
+                };
+                syscall_block_on(syscall_delay_ticks(2));
+
+                // 【境界検証 D】非特権タスク独自の VFP s16/s31 パターンを保持したまま SVC で 18ms スリープし、
+                // 特権 ctrl_task および別非特権 aux_sandbox の FPU 演算と相互プリエンプトしても 1 ビットも混線しないこと！
                 let pkt = mailbox.async_packets.load(Ordering::Relaxed);
                 let fpu_ok = sleep_and_verify_fpu_context(
-                    20,
+                    18,
                     0x4480_1800u32.wrapping_add(pkt),
                     0xC600_0100u32.wrapping_sub(pkt),
                 );
 
-                if now_ok && deputy_blocked && fpu_ok {
+                if now_ok && deputy_blocked && ipc_ok && peer_ok && fpu_ok {
                     let prev = mailbox.boundary_guard_passes.load(Ordering::Relaxed);
                     mailbox
                         .boundary_guard_passes
@@ -335,6 +441,61 @@ fn net_sandbox_task_entry() -> ! {
                     core::hint::spin_loop();
                 }
             }
+        }
+    }
+}
+
+/// 【Task 3: 第 2 の独立非特権 MPU 隔離タスク】（`Priority(2)`, `Unprivileged` + PMSAv8 動的 `Region 4..7` + `PSPLIM`）
+/// `AUX_SANDBOX_ARENA` のみに閉じ込められ、`net_sandbox` の `SANDBOX_ARENA` とは相互にアクセス不可能な状態で
+/// `PendSV` ごとの動的 MPU エイリアス切替・独立 VFP コンテキスト保全・非特権間 `TypedIpcChannel` 通信を連続検証する。
+fn aux_sandbox_task_entry() -> ! {
+    // SAFETY: `AUX_SANDBOX_ARENA.mailbox` は本タスク専用 MPU リージョンで RW 許可された共有メールボックス。
+    let aux_mb: &AuxSandboxMailbox = unsafe { &*(&raw const AUX_SANDBOX_ARENA.mailbox) };
+    let mut seq: u32 = 0;
+
+    loop {
+        seq = seq.wrapping_add(1);
+        let peer_ch = TypedIpcChannel::<u32>::from_handle(IpcHandle(
+            aux_mb.peer_ipc_tx_handle.load(Ordering::Acquire),
+        ));
+
+        // 1. 隣接する別非特権タスク (`SANDBOX_ARENA`) アドレスへの Confused Deputy 書込は確実に拒否されること
+        let peer_addr = aux_mb.peer_forbidden_addr.load(Ordering::Acquire);
+        let cross_deputy_blocked = if peer_addr != 0 {
+            syscall_read_ticks_to_ptr(peer_addr as *mut u64)
+                == Err(KernelError::MemoryAccessDenied)
+        } else {
+            true
+        };
+
+        // 2. 非特権タスク間の正規チャネル `TypedIpcChannel` でトークンを送出（net_sandbox フォルト再起動中も満杯時は非破壊スキップ）
+        let token = 0xA500_0000u32 | (seq & 0x00FF_FFFF);
+        let ipc_send_ok = match peer_ch.try_send(&token) {
+            Ok(()) => {
+                let sent = aux_mb.peer_messages_sent.load(Ordering::Relaxed);
+                aux_mb
+                    .peer_messages_sent
+                    .store(sent.wrapping_add(1), Ordering::Release);
+                true
+            }
+            Err(KernelError::ChannelFull) => true,
+            Err(_) => false,
+        };
+
+        // 3. 第 3 の独立 VFP callee-saved パターンを保持したまま `PendSV` 動的 MPU 切替を跨いで 12ms スリープ
+        let fpu_ok = sleep_and_verify_fpu_context(
+            12,
+            0x4120_0000u32.wrapping_add(seq),
+            0xC190_0000u32.wrapping_sub(seq),
+        );
+
+        if cross_deputy_blocked && ipc_send_ok && fpu_ok {
+            let passes = aux_mb.cross_sandbox_guard_passes.load(Ordering::Relaxed);
+            aux_mb
+                .cross_sandbox_guard_passes
+                .store(passes.wrapping_add(1), Ordering::Release);
+        } else {
+            aux_mb.violation_detected.store(true, Ordering::Release);
         }
     }
 }
@@ -409,6 +570,30 @@ impl IsolationDemoPort for RuntimePortAdapter {
 
 static mut CONSOLE_UART: Option<CmsdkUart<'A', 0, 'A', 1, 1>> = None;
 
+#[inline(never)]
+fn write_selftest_passed_report(io: &mut dyn SerialPort) {
+    let adapter = RuntimePortAdapter;
+    let snap = adapter.health_snapshot();
+    let (diag_sum, diag_tasks, diag_count) = adapter.kernel_diagnostics();
+    let _ = io.write_bytes(b"\r\n======================================================================\r\n");
+    let _ = io.write_bytes(b"[PASS] ALL 3 HARDWARE FAULTS CONTAINED & AUTO-RECOVERED ON CORTEX-M33!\r\n");
+    let _ = io.write_bytes(b"       restarts=");
+    let _ = write_u32_dec(io, snap.sandbox_restarts);
+    let _ = io.write_bytes(b" | ctrl_cycles=");
+    let _ = write_u32_dec(io, snap.ctrl_cycles);
+    let _ = io.write_bytes(b" | ctrl_missed=");
+    let _ = write_u32_dec(io, snap.ctrl_missed_deadlines);
+    let _ = io.write_bytes(b" | vault=");
+    let _ = write_u32_hex(io, snap.vault_value);
+    let _ = io.write_bytes(b"\r\n----------------------------------------------------------------------\r\n");
+    let _ = write_kernel_diagnostics(
+        io,
+        &diag_sum,
+        diag_tasks.get(..diag_count).unwrap_or(&[]),
+    );
+    let _ = io.write_bytes(b"======================================================================\r\n");
+}
+
 /// 【Task 2: スーパーバイザ＆対話シェルタスク】（`Priority(2)`, `Privileged`）
 /// `KernelRuntime` が封じ込めたフォルト通知の回収・自動再起動、`TaskWatchdog` 監視、セルフテスト進行、
 /// および割り込み起床連動（[`TaskWakeBinding`]）の UART 対話シェルを担当する。
@@ -477,8 +662,9 @@ fn shell_supervisor_task_entry() -> ! {
                 let Some(sup) = slot.as_mut() else {
                     return;
                 };
-                // SAFETY: クリティカルセクション内でのカナリアおよびメールボックス読み取り。
+                // SAFETY: クリティカルセクション内でのカナリアおよび両サンドボックスメールボックス読み取り。
                 let mailbox = unsafe { &*(&raw const SANDBOX_ARENA.mailbox) };
+                let aux_mailbox = unsafe { &*(&raw const AUX_SANDBOX_ARENA.mailbox) };
                 let vault_val =
                     unsafe { core::ptr::read_volatile(&raw const KERNEL_SECRET_VAULT) };
                 let pkts = mailbox.async_packets.load(Ordering::Acquire);
@@ -507,19 +693,25 @@ fn shell_supervisor_task_entry() -> ! {
 
                 // 2. カーネルが封じ込めた MemManage / UsageFault (PSPLIM) / Watchdog 隔離タスクの自動再起動
                 if let Some(notice) = rt.take_contained_fault() {
-                    let ev = ContainedFaultEvent {
-                        kind: notice.kind,
-                        fault_addr: notice.fault_addr,
-                        fault_pc: notice.fault_pc,
-                        ctrl_cycles_at_fault: sup.usecase.ctrl_cycles(),
-                    };
-                    mailbox.pending_trigger.store(0, Ordering::Release);
-                    // SAFETY: 本タスクが CPU 上で実行中のため sandbox_task は停止中でありスタック再構築が安全。
-                    if let Ok(fresh_stack) = unsafe { prepare_sandbox_stack() } {
-                        let _ = rt.restart_task(sup.sandbox_task, fresh_stack);
-                        let _ = sup.watchdog.feed(sup.sandbox_task, now);
-                        sup.usecase.record_fault_recovery(ev);
-                        recovered_event = Some((ev, sup.usecase.sandbox_restarts(), vault_val));
+                    if notice.task_id == sup.aux_sandbox_task {
+                        // 第 2 非特権タスクは正常稼働し続けるべきであり、万一フォルトした場合は即テスト異常として記録
+                        aux_mailbox.violation_detected.store(true, Ordering::Release);
+                    } else {
+                        let ev = ContainedFaultEvent {
+                            kind: notice.kind,
+                            fault_addr: notice.fault_addr,
+                            fault_pc: notice.fault_pc,
+                            ctrl_cycles_at_fault: sup.usecase.ctrl_cycles(),
+                        };
+                        mailbox.pending_trigger.store(0, Ordering::Release);
+                        // SAFETY: 本タスクが CPU 上で実行中のため sandbox_task は停止中でありスタック再構築が安全。
+                        if let Ok(fresh_stack) = unsafe { prepare_sandbox_stack() } {
+                            let _ = rt.restart_task(sup.sandbox_task, fresh_stack);
+                            let _ = sup.watchdog.feed(sup.sandbox_task, now);
+                            sup.usecase.record_fault_recovery(ev);
+                            recovered_event =
+                                Some((ev, sup.usecase.sandbox_restarts(), vault_val));
+                        }
                     }
                 }
 
@@ -528,11 +720,22 @@ fn shell_supervisor_task_entry() -> ! {
                 if !audit_ok
                     || CTRL_FPU_CORRUPTED.load(Ordering::Acquire)
                     || mailbox.boundary_violation_detected.load(Ordering::Acquire)
+                    || aux_mailbox.violation_detected.load(Ordering::Acquire)
                 {
-                    selftest_action =
-                        SelfTestAction::Failed("FPU, PriorityMutex, or SVC pointer guard integrity check failed!");
+                    selftest_action = SelfTestAction::Failed(
+                        "FPU, dynamic multi-task MPU switch, PriorityMutex, or SVC pointer guard check failed!",
+                    );
                 } else {
-                    selftest_action = sup.usecase.step_selftest(now, vault_val, pkts);
+                    let next_act = sup.usecase.step_selftest(now, vault_val, pkts);
+                    if matches!(next_act, SelfTestAction::Passed)
+                        && aux_mailbox.cross_sandbox_guard_passes.load(Ordering::Acquire) == 0
+                    {
+                        selftest_action = SelfTestAction::Failed(
+                            "second unprivileged MPU task (aux_sandbox) did not complete dynamic isolation cycles!",
+                        );
+                    } else {
+                        selftest_action = next_act;
+                    }
                 }
                 quit_now = sup.usecase.is_quit_requested();
             });
@@ -580,26 +783,7 @@ fn shell_supervisor_task_entry() -> ! {
                         .store(trig as u8, Ordering::Release);
                 }
                 SelfTestAction::Passed => {
-                    let adapter = RuntimePortAdapter;
-                    let snap = adapter.health_snapshot();
-                    let (diag_sum, diag_tasks, diag_count) = adapter.kernel_diagnostics();
-                    let _ = io.write_bytes(b"\r\n======================================================================\r\n");
-                    let _ = io.write_bytes(b"[PASS] ALL 3 HARDWARE FAULTS CONTAINED & AUTO-RECOVERED ON CORTEX-M33!\r\n");
-                    let _ = io.write_bytes(b"       restarts=");
-                    let _ = write_u32_dec(io, snap.sandbox_restarts);
-                    let _ = io.write_bytes(b" | ctrl_cycles=");
-                    let _ = write_u32_dec(io, snap.ctrl_cycles);
-                    let _ = io.write_bytes(b" | ctrl_missed=");
-                    let _ = write_u32_dec(io, snap.ctrl_missed_deadlines);
-                    let _ = io.write_bytes(b" | vault=");
-                    let _ = write_u32_hex(io, snap.vault_value);
-                    let _ = io.write_bytes(b"\r\n----------------------------------------------------------------------\r\n");
-                    let _ = write_kernel_diagnostics(
-                        io,
-                        &diag_sum,
-                        diag_tasks.get(..diag_count).unwrap_or(&[]),
-                    );
-                    let _ = io.write_bytes(b"======================================================================\r\n");
+                    write_selftest_passed_report(io);
                     #[cfg(feature = "auto-selftest")]
                     {
                         semihosting_exit(true);
@@ -638,12 +822,6 @@ fn shell_supervisor_task_entry() -> ! {
                     if let Some(line) = editor.take_submitted(len) {
                         let mut port_adapter = RuntimePortAdapter;
                         let cmds = build_qemu_demo_commands();
-                        let shell: InteractiveShell<
-                            '_,
-                            QemuShellContext<'_, RuntimePortAdapter>,
-                            64,
-                            6,
-                        > = InteractiveShell::new(&cmds);
                         let mut ctx = QemuShellContext {
                             port: &mut port_adapter,
                             os_version: OS_VERSION,
@@ -652,7 +830,7 @@ fn shell_supervisor_task_entry() -> ! {
                             flash_kb: board::FLASH_KB,
                             ram_kb: board::RAM_KB,
                         };
-                        let _ = shell.execute_line(&mut ctx, line, io);
+                        let _ = dispatch_shell_line::<_, 6>(&cmds, &mut ctx, line, io);
                     }
                     let _ = editor.print_prompt(io);
                 }
@@ -758,8 +936,11 @@ pub unsafe fn initialize_runtime(
 
     let arena_addr = &raw const SANDBOX_ARENA as usize;
     let arena_size = core::mem::size_of::<SandboxArena>();
+    let aux_arena_addr = &raw const AUX_SANDBOX_ARENA as usize;
+    let aux_arena_size = core::mem::size_of::<AuxSandboxArena>();
     let common_regions = build_an505_common_mpu_regions();
     let sandbox_regions = build_an505_sandbox_task_mpu_regions(arena_addr, arena_size);
+    let aux_sandbox_regions = build_an505_sandbox_task_mpu_regions(aux_arena_addr, aux_arena_size);
 
     // SAFETY: パーティション型 PMSAv8 MPU (Region 0..3: 共通, Region 4..7: タスク動的切替) と SHCSR を構成する。
     let common_slots = unsafe {
@@ -767,14 +948,18 @@ pub unsafe fn initialize_runtime(
             .map_err(QemuBootError::Arch)?
     };
 
-    // サンドボックスが `fault mpu` および Confused Deputy `SVC` 検査で対象とする特権カーネル機密アドレスをセット
+    // サンドボックスが `fault mpu` および相互隔離 Confused Deputy `SVC` 検査で対象とするアドレスをセット
     CTRL_FPU_CORRUPTED.store(false, Ordering::Release);
     unsafe {
         core::ptr::write_volatile(&raw mut KERNEL_SECRET_VAULT, KERNEL_VAULT_CANARY);
         let mailbox = &*(&raw const SANDBOX_ARENA.mailbox);
+        let aux_mailbox = &*(&raw const AUX_SANDBOX_ARENA.mailbox);
         mailbox
             .illegal_target_addr
             .store(&raw const KERNEL_SECRET_VAULT as usize, Ordering::Release);
+        mailbox
+            .peer_forbidden_addr
+            .store(&raw const AUX_SANDBOX_ARENA.mailbox as usize, Ordering::Release);
         mailbox.pending_trigger.store(0, Ordering::Release);
         mailbox.async_packets.store(0, Ordering::Release);
         mailbox.heartbeat_seq.store(0, Ordering::Release);
@@ -782,6 +967,17 @@ pub unsafe fn initialize_runtime(
         mailbox
             .boundary_violation_detected
             .store(false, Ordering::Release);
+
+        aux_mailbox
+            .peer_forbidden_addr
+            .store(&raw const SANDBOX_ARENA.mailbox as usize, Ordering::Release);
+        aux_mailbox
+            .violation_detected
+            .store(false, Ordering::Release);
+        aux_mailbox.peer_messages_sent.store(0, Ordering::Release);
+        aux_mailbox
+            .cross_sandbox_guard_passes
+            .store(0, Ordering::Release);
     }
 
     let ctrl_init = unsafe {
@@ -789,6 +985,7 @@ pub unsafe fn initialize_runtime(
             .map_err(QemuBootError::Arch)?
     };
     let sandbox_init = unsafe { prepare_sandbox_stack().map_err(QemuBootError::Arch)? };
+    let aux_sandbox_init = unsafe { prepare_aux_sandbox_stack().map_err(QemuBootError::Arch)? };
     let shell_init = unsafe {
         prepare_task_stack(&mut *(&raw mut SHELL_STACK), shell_supervisor_task_entry)
             .map_err(QemuBootError::Arch)?
@@ -809,12 +1006,33 @@ pub unsafe fn initialize_runtime(
     let shell_task = KERNEL
         .spawn_task(Priority(2), PrivilegeLevel::Privileged, shell_init)
         .map_err(QemuBootError::Kernel)?;
+    let aux_sandbox_task = KERNEL
+        .spawn_isolated_task(Priority(2), aux_sandbox_init, &aux_sandbox_regions)
+        .map_err(QemuBootError::Kernel)?;
     let _idle_task = KERNEL
         .spawn_idle_task(idle_init)
         .map_err(QemuBootError::Kernel)?;
     CTRL_WAKE.bind_task(ctrl_task);
     SHELL_WAKE.bind_task(shell_task);
     while CONSOLE_RX_CH.try_recv().is_ok() {}
+    while SANDBOX_TELEMETRY_CH.try_recv().is_ok() {}
+    while SANDBOX_PEER_IPC_CH.try_recv().is_ok() {}
+    let sandbox_ipc = KERNEL
+        .register_ipc_channel(&SANDBOX_TELEMETRY_CH)
+        .map_err(QemuBootError::Kernel)?;
+    let peer_ipc = KERNEL
+        .register_ipc_channel(&SANDBOX_PEER_IPC_CH)
+        .map_err(QemuBootError::Kernel)?;
+    unsafe {
+        let mb = &*(&raw const SANDBOX_ARENA.mailbox);
+        mb.ipc_rx_handle
+            .store(sandbox_ipc.raw_handle().0, Ordering::Release);
+        mb.peer_ipc_rx_handle
+            .store(peer_ipc.raw_handle().0, Ordering::Release);
+        (*(&raw const AUX_SANDBOX_ARENA.mailbox))
+            .peer_ipc_tx_handle
+            .store(peer_ipc.raw_handle().0, Ordering::Release);
+    }
     if let Ok(mut ledger) = AUDIT_MUTEX.try_lock() {
         ledger.ctrl_commits = 0;
         ledger.supervisor_audits = 0;
@@ -835,6 +1053,7 @@ pub unsafe fn initialize_runtime(
             usecase: IsolationSupervisorUseCase::new(10, 25),
             ctrl_task,
             sandbox_task,
+            aux_sandbox_task,
             last_seen_sandbox_hb: 0,
         });
     });

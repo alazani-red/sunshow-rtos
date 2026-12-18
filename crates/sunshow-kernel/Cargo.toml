@@ -9,5 +9,8 @@ description = "Minimal preemptive kernel, in-task async executor, and fault cont
 [dependencies]
 sunshow-arch = { path = "../sunshow-arch" }
 
+[dev-dependencies]
+sunshow-arch = { path = "../sunshow-arch", features = ["std-test"] }
+
 [lints]
 workspace = true

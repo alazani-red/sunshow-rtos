@@ -394,13 +394,13 @@ pub unsafe fn enable_fpu_coprocessor() {
 }
 
 /// ARMv7-M / ARMv8-M Mainline において `MemManage`・`BusFault`・`UsageFault` を `HardFault` へエスカレーションさせず
-/// 個別ハンドラで精密捕捉できるよう `SCB->SHCSR` の有効化ビットをセットする（ARMv6-M では no-op）。
+/// 個別ハンドラで精密捕捉できるよう `SCB->SHCSR` の有効化ビットをセットする（ARMv6-M / Baseline では no-op）。
 ///
 /// # Safety
 /// Cortex-M 特権モードから呼び出すこと。
 #[inline]
 pub unsafe fn enable_configurable_fault_handlers() {
-    #[cfg(all(target_arch = "arm", target_has_atomic = "32"))]
+    #[cfg(all(target_arch = "arm", sunshow_has_configurable_faults))]
     {
         const SCB_SHCSR: *mut u32 = 0xE000_ED24 as *mut u32;
         const ENABLE_ALL_FAULTS: u32 = (1 << 16) | (1 << 17) | (1 << 18); // MEM | BUS | USG
@@ -513,14 +513,18 @@ pub struct FaultStatusSnapshot {
     pub bfar: u32,
     pub current_psp: usize,
     pub stacked_pc: u32,
+    pub stacked_lr: u32,
 }
 
-/// Cortex-M ハードウェア例外ハンドラ（`MemManage` / `BusFault` / `UsageFault` 等）から現在の `CFSR`、`MMFAR`、`BFAR`、
-/// およびタスク `PSP` 上の例外発生アドレス（`PC`）を読み取り、`CFSR` のスティッキービットをクリアする。
+/// `PSP` 上のメモリを一切デリファレンスせず、特権 SCB レジスタ（`CFSR` / `MMFAR` / `BFAR`）と `PSP` 値のみを安全に取得して
+/// `CFSR` のスティッキービットをクリアする。
+///
+/// 非特権タスクが不正・未マップな `PSP` を設定した状態で例外を起こした場合でも、カーネル側で先に [`PSP` 境界検査] を行ってから
+/// スタックフレームを読み取ることで、特権フォルトハンドラ内の二重フォルト（Lockup）を完全に防ぐ。
 ///
 /// # Safety
 /// Cortex-M 特権 Handler モードから呼び出すこと。
-pub unsafe fn capture_and_clear_fault_status() -> FaultStatusSnapshot {
+pub unsafe fn capture_and_clear_fault_registers() -> FaultStatusSnapshot {
     #[cfg(target_arch = "arm")]
     {
         const SCB_CFSR: *mut u32 = 0xE000_ED28 as *mut u32;
@@ -528,8 +532,7 @@ pub unsafe fn capture_and_clear_fault_status() -> FaultStatusSnapshot {
         const SCB_BFAR: *const u32 = 0xE000_ED38 as *const u32;
 
         let psp: usize;
-        // SAFETY: 特権 Handler モードでのシステムレジスタ・SCB 読み書き。
-        // MMFAR/BFAR は CFSR クリアと同時に無効化される実装があるため、必ず CFSR クリア前に読み取る。
+        // SAFETY: 特権 Handler モードでのシステムレジスタ・SCB 読み書きのみを行い、PSP 先の RAM は参照しない。
         unsafe {
             core::arch::asm!(
                 "mrs {0}, PSP",
@@ -539,25 +542,15 @@ pub unsafe fn capture_and_clear_fault_status() -> FaultStatusSnapshot {
             let cfsr = core::ptr::read_volatile(SCB_CFSR);
             let mmfar = core::ptr::read_volatile(SCB_MMFAR);
             let bfar = core::ptr::read_volatile(SCB_BFAR);
-            // スティッキーなフォルトフラグを Write-1-to-Clear で消去
             core::ptr::write_volatile(SCB_CFSR, cfsr);
-
-            // スタック関連エラー (STKOF / MSTKERR / STKERR) が無い有効な 4 バイト整列 PSP の場合のみ [PSP + 24] から PC を取得
-            let stack_frame_untrusted = (cfsr
-                & (cfsr_bits::UFSR_STKOF | cfsr_bits::MMFSR_MSTKERR | cfsr_bits::BFSR_STKERR))
-                != 0;
-            let stacked_pc = if !stack_frame_untrusted && psp != 0 && (psp & 0x3) == 0 {
-                core::ptr::read_volatile((psp as *const u32).add(6))
-            } else {
-                0
-            };
 
             FaultStatusSnapshot {
                 cfsr,
                 mmfar,
                 bfar,
                 current_psp: psp,
-                stacked_pc,
+                stacked_pc: 0,
+                stacked_lr: 0,
             }
         }
     }
@@ -569,8 +562,53 @@ pub unsafe fn capture_and_clear_fault_status() -> FaultStatusSnapshot {
             bfar: 0,
             current_psp: 0,
             stacked_pc: 0,
+            stacked_lr: 0,
         }
     }
+}
+
+/// 境界検証済みの `psp` ハードウェア例外フレームから退避済み `(PC, LR)`（`[PSP + 24]`, `[PSP + 20]`）を読み取る。
+///
+/// # Safety
+/// `psp` は最低 32 バイト（8 words）の有効かつ読み取り可能な 4 バイト整列例外フレーム先頭を指していること。
+#[inline]
+pub unsafe fn read_exception_pc_lr_at(psp: usize) -> (u32, u32) {
+    let base = psp as *const u32;
+    // SAFETY: 呼び出し元が psp .. psp + 32 の有効性を検証済み。
+    unsafe {
+        let lr = core::ptr::read_volatile(base.add(5));
+        let pc = core::ptr::read_volatile(base.add(6));
+        (pc, lr)
+    }
+}
+
+/// `CFSR` にスタック退避失敗ビット（`STKOF` / `MSTKERR` / `STKERR`）が含まれているかを返す。
+#[inline]
+pub const fn fault_cfsr_has_stacking_error(cfsr: u32) -> bool {
+    (cfsr & (cfsr_bits::UFSR_STKOF | cfsr_bits::MMFSR_MSTKERR | cfsr_bits::BFSR_STKERR)) != 0
+}
+
+/// Cortex-M ハードウェア例外ハンドラ（`MemManage` / `BusFault` / `UsageFault` 等）から現在の `CFSR`、`MMFAR`、`BFAR`、
+/// およびタスク `PSP` 上の例外発生アドレス（`PC` / `LR`）を読み取り、`CFSR` のスティッキービットをクリアする。
+///
+/// タスクスタック境界／MPU 領域との照合を伴う安全な取得には [`capture_and_clear_fault_registers`] と
+/// [`read_exception_pc_lr_at`] の組み合わせを推奨する。
+///
+/// # Safety
+/// Cortex-M 特権 Handler モードから呼び出すこと。
+pub unsafe fn capture_and_clear_fault_status() -> FaultStatusSnapshot {
+    // SAFETY: 特権 Handler モードからの呼び出し契約をそのまま委譲する。
+    let mut snap = unsafe { capture_and_clear_fault_registers() };
+    if !fault_cfsr_has_stacking_error(snap.cfsr)
+        && snap.current_psp != 0
+        && (snap.current_psp & 0x3) == 0
+    {
+        // SAFETY: スタックエラービット非セットかつ 4 バイト整列 PSP。
+        let (pc, lr) = unsafe { read_exception_pc_lr_at(snap.current_psp) };
+        snap.stacked_pc = pc;
+        snap.stacked_lr = lr;
+    }
+    snap
 }
 
 /// Handler モード（`HardFault` 等）から現在のタスク `PSP` と退避済み例外復帰 `PC`（`[PSP + 24]`）を読み取る。
@@ -747,6 +785,86 @@ pub unsafe fn clear_psp() {
     }
 }
 
+#[cfg(not(target_arch = "arm"))]
+pub type HostSvcallHook = fn(SvcallFrame, usize) -> u32;
+
+#[cfg(all(not(target_arch = "arm"), any(test, feature = "std-test")))]
+std::thread_local! {
+    static TLS_HOST_SVCALL: core::cell::Cell<Option<(HostSvcallHook, usize)>> =
+        const { core::cell::Cell::new(None) };
+}
+
+#[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+static HOST_SVCALL_FN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(all(not(target_arch = "arm"), not(any(test, feature = "std-test"))))]
+static HOST_SVCALL_CTX: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// 64-bit ホスト単体テスト用：[`issue_svcall_frame`] 発行時に呼び出されるカーネル SVCall エミュレーションフックを設定する。
+#[cfg(not(target_arch = "arm"))]
+pub fn set_host_svcall_hook(hook: Option<(HostSvcallHook, usize)>) {
+    #[cfg(any(test, feature = "std-test"))]
+    {
+        TLS_HOST_SVCALL.with(|c| c.set(hook));
+    }
+    #[cfg(not(any(test, feature = "std-test")))]
+    {
+        match hook {
+            Some((f, ctx)) => {
+                HOST_SVCALL_CTX.store(ctx, core::sync::atomic::Ordering::SeqCst);
+                HOST_SVCALL_FN.store(
+                    f as *const () as usize,
+                    core::sync::atomic::Ordering::SeqCst,
+                );
+            }
+            None => {
+                HOST_SVCALL_FN.store(0, core::sync::atomic::Ordering::SeqCst);
+                HOST_SVCALL_CTX.store(0, core::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// Thread モード（非特権／特権）から `usize` 幅の 4 引数 [`SvcallFrame`] システムコールを発行し、`R0` の戻り値を受け取る。
+///
+/// - 32-bit ARM 実機では `svc #0` 命令へ 1:1 展開される（ゼロオーバーヘッド）。
+/// - 64-bit ホスト単体テストでは 64-bit ポインタ引数を切り詰めず登録済みカーネルフックへ転送する。
+#[inline]
+pub fn issue_svcall_frame(frame: SvcallFrame) -> u32 {
+    #[cfg(target_arch = "arm")]
+    {
+        issue_svcall4_result(
+            frame.id,
+            frame.arg0 as u32,
+            frame.arg1 as u32,
+            frame.arg2 as u32,
+        )
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        #[cfg(any(test, feature = "std-test"))]
+        {
+            if let Some((hook, ctx)) = TLS_HOST_SVCALL.with(|c| c.get()) {
+                hook(frame, ctx)
+            } else {
+                0
+            }
+        }
+        #[cfg(not(any(test, feature = "std-test")))]
+        {
+            let raw_fn = HOST_SVCALL_FN.load(core::sync::atomic::Ordering::SeqCst);
+            if raw_fn != 0 {
+                let ctx = HOST_SVCALL_CTX.load(core::sync::atomic::Ordering::SeqCst);
+                // SAFETY: `set_host_svcall_hook` で登録された `HostSvcallHook` 関数ポインタを復元する。
+                let hook: HostSvcallHook =
+                    unsafe { core::mem::transmute::<usize, HostSvcallHook>(raw_fn) };
+                hook(frame, ctx)
+            } else {
+                0
+            }
+        }
+    }
+}
+
 /// Thread モード（非特権／特権）から最大 3 引数を伴うシステムコールを発行し（`svc #0`）、`R0` の戻り値を受け取る。
 #[inline]
 pub fn issue_svcall4_result(syscall_id: u32, arg0: u32, arg1: u32, arg2: u32) -> u32 {
@@ -768,8 +886,12 @@ pub fn issue_svcall4_result(syscall_id: u32, arg0: u32, arg1: u32, arg2: u32) ->
     }
     #[cfg(not(target_arch = "arm"))]
     {
-        let _ = (syscall_id, arg0, arg1, arg2);
-        0
+        issue_svcall_frame(SvcallFrame {
+            id: syscall_id,
+            arg0: arg0 as usize,
+            arg1: arg1 as usize,
+            arg2: arg2 as usize,
+        })
     }
 }
 
@@ -785,10 +907,53 @@ pub fn issue_svcall(syscall_id: u32, arg: u32) {
     let _ = issue_svcall_result(syscall_id, arg);
 }
 
-/// `SVCall` (`0xC0`)、`SysTick` (`0xE0`)、`PendSV` (`0xFF`: 最低優先度) のコア例外優先度階層を設定する。
+/// カーネルクリティカルセクション（`BASEPRI`）がマスクする境界優先度（`0x80`）。
 ///
-/// これにより高優先度ハードウェア割り込み (`0x00..0x80`) のゼロ遅延応答を妨げず、
-/// かつ `SVCall -> SysTick -> PendSV` の安全なテールチェイン順序を保証する。
+/// - `0x00..=0x7F`：ゼロ遅延ハードウェア割り込み帯（`KernelCell` クリティカルセクションおよび `PendSV` 中もマスクされない。カーネル API 呼出不可）。
+/// - `0x80..=0xFF`：OS 管理下割り込み帯（`TaskWakeBinding::wake` や `AsyncChannel::try_send` 等のカーネル API を安全に呼出可能）。
+pub const KERNEL_BASEPRI_MASK: u8 = 0x80;
+
+/// ブート時に全外部 NVIC IRQ（`0..96`）へ初期設定される安全な OS 管理下デフォルト優先度（`0xA0`）。
+///
+/// リセット直後の `NVIC_IPR = 0x00` のまま外部 IRQ を有効化すると `BASEPRI = 0x80` を貫通するため、
+/// ブート時に全スロットを `0xA0`（`KERNEL_BASEPRI_MASK` 以上、かつ `SVCall = 0xC0` より高優先）に初期化する。
+/// ゼロ遅延応答が必要な IRQ のみ [`nvic_set_irq_priority`] で明示的に `< 0x80` を設定する。
+pub const DEFAULT_KERNEL_IRQ_PRIORITY: u8 = 0xA0;
+
+/// ベクタテーブルがカバーする外部 IRQ 本数（96 本 = 24 x 32-bit `NVIC_IPR` レジスタ）。
+pub const EXTERNAL_IRQ_COUNT: usize = 96;
+
+/// 指定された `SHPR2`、`SHPR3`、および `NVIC_IPR[0..24]` レジスタアドレスへコア例外・外部 IRQ 優先度階層を書き込む。
+///
+/// # Safety
+/// `shpr2`、`shpr3` は有効な 32-bit レジスタ、`nvic_ipr_base` は連続 24 ワード分の有効な 32-bit レジスタ領域を指すこと。
+pub unsafe fn configure_exception_and_nvic_priorities_at(
+    shpr2: *mut u32,
+    shpr3: *mut u32,
+    nvic_ipr_base: *mut u32,
+) {
+    let default_ipr_word = u32::from_le_bytes([DEFAULT_KERNEL_IRQ_PRIORITY; 4]);
+    // SAFETY: ARMv6-M とも完全互換な 32-bit ワード単位アクセスのみで SHPR2/SHPR3/NVIC_IPR を設定する。
+    unsafe {
+        let prev2 = core::ptr::read_volatile(shpr2) & 0x00FF_FFFF;
+        core::ptr::write_volatile(shpr2, prev2 | (0xC0 << 24));
+
+        let prev3 = core::ptr::read_volatile(shpr3) & 0x0000_FFFF;
+        let val3 = prev3 | (0xFF << 16) | (0xE0 << 24);
+        core::ptr::write_volatile(shpr3, val3);
+
+        let ipr_words = EXTERNAL_IRQ_COUNT / 4;
+        for idx in 0..ipr_words {
+            core::ptr::write_volatile(nvic_ipr_base.add(idx), default_ipr_word);
+        }
+    }
+}
+
+/// `SVCall` (`0xC0`)、`SysTick` (`0xE0`)、`PendSV` (`0xFF`: 最低優先度)、および外部 NVIC IRQ 初期値 (`0xA0`) の優先度階層を設定する。
+///
+/// これにより明示設定した高優先度ハードウェア割り込み (`0x00..=0x7F`) のゼロ遅延応答を保証しつつ、
+/// 標準のペリフェラル IRQ が `BASEPRI = 0x80` クリティカルセクションを安全に遵守し、
+/// かつ `IRQ (0xA0) -> SVCall (0xC0) -> SysTick (0xE0) -> PendSV (0xFF)` のテールチェイン順序を確立する。
 ///
 /// # Safety
 /// Cortex-M 特権モードから呼び出すこと。
@@ -796,19 +961,12 @@ pub fn issue_svcall(syscall_id: u32, arg: u32) {
 pub unsafe fn configure_core_exception_priorities() {
     #[cfg(target_arch = "arm")]
     {
-        // ARMv6-M 互換のため SHPR2 / SHPR3 ともに必ず 32-bit ワード単位で読み書きする。
-        // SCB->SHPR2 (0xE000_ED1C): bits[31:24] = PRI_11 (SVCall = 0xC0)
-        // SCB->SHPR3 (0xE000_ED20): bits[23:16] = PRI_14 (PendSV = 0xFF), bits[31:24] = PRI_15 (SysTick = 0xE0)
         const SCB_SHPR2: *mut u32 = 0xE000_ED1C as *mut u32;
         const SCB_SHPR3: *mut u32 = 0xE000_ED20 as *mut u32;
-        // SAFETY: SHPR2/SHPR3 は Cortex-M0+/M3/M4/M33 共通のシステムハンドラ優先度レジスタ。
+        const NVIC_IPR_BASE: *mut u32 = 0xE000_E400 as *mut u32;
+        // SAFETY: Cortex-M 全世代共通の SCB SHPR2/SHPR3 および NVIC IPR アドレスを設定する。
         unsafe {
-            let prev2 = core::ptr::read_volatile(SCB_SHPR2) & 0x00FF_FFFF;
-            core::ptr::write_volatile(SCB_SHPR2, prev2 | (0xC0 << 24));
-
-            let prev3 = core::ptr::read_volatile(SCB_SHPR3) & 0x0000_FFFF;
-            let val3 = prev3 | (0xFF << 16) | (0xE0 << 24);
-            core::ptr::write_volatile(SCB_SHPR3, val3);
+            configure_exception_and_nvic_priorities_at(SCB_SHPR2, SCB_SHPR3, NVIC_IPR_BASE);
         }
     }
     let _ = CortexMArch;
@@ -840,6 +998,190 @@ pub unsafe fn system_reset() -> ! {
     }
     loop {
         CortexMArch::wait_for_interrupt();
+    }
+}
+
+/// Cortex-M ブートローダが遷移先アプリケーションスロットのベクタテーブルを事前検証した結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootVectorTarget {
+    /// `SCB->VTOR` へ設定する 128 バイト整列済みベクタテーブル先頭物理アドレス。
+    pub vector_table_addr: u32,
+    /// ベクタテーブル `[0]` から読み取った初期 `MSP`（8 バイト整列・有効 SRAM 範囲内）。
+    pub initial_msp: u32,
+    /// ベクタテーブル `[1]` から読み取った `Reset` エントリアドレス（Thumb `bit 0 == 1`・対象スロット範囲内）。
+    pub reset_handler: u32,
+}
+
+/// 指定ポインタ上のベクタテーブルを検証し、安全な遷移先 [`BootVectorTarget`] を構築する。
+///
+/// 以下の条件をすべて満たさない場合（未消去 `0xFFFF_FFFF` スロットや破損イメージ等）は
+/// `Err(ArchError::InvalidBootVector)` を返し、不正アドレスへの暴走ジャンプを未然に遮断する：
+/// 1. `vector_table_addr` が Cortex-M `VTOR` 最小要件の 128 バイト境界（`& 0x7F == 0`）に整列し、
+///    `code_range` 内に最低 16 エントリ（64B）分の領域があること。
+/// 2. `initial_msp` が AAPCS 8 バイト境界（`& 0x7 == 0`）に整列し、`(sram_start + 256) ..= sram_end` にあること。
+/// 3. `reset_handler` の Thumb ビット（`bit 0 == 1`）が立っており、命令アドレス（`& !1`）が `code_range` 内にあること。
+///
+/// # Safety
+/// `vector_ptr` は少なくとも 2 ワード（8 バイト）分の読み取り可能な 4 バイト整列メモリを指すこと。
+pub unsafe fn validate_boot_vector_table_at(
+    vector_ptr: *const u32,
+    vector_table_addr: u32,
+    sram_range: (u32, u32),
+    code_range: (u32, u32),
+) -> Result<BootVectorTarget, ArchError> {
+    let (sram_start, sram_end) = sram_range;
+    let (code_start, code_end) = code_range;
+    if vector_ptr.is_null()
+        || !(vector_ptr as usize).is_multiple_of(4)
+        || (vector_table_addr & 0x7F) != 0
+        || sram_end <= sram_start.saturating_add(256)
+        || code_end <= code_start.saturating_add(64)
+        || vector_table_addr < code_start
+        || vector_table_addr > code_end - 64
+    {
+        return Err(ArchError::InvalidBootVector);
+    }
+
+    // SAFETY: 呼び出し元が先頭 2 ワードの読み取り可能性を保証している。
+    let (initial_msp, reset_handler) = unsafe {
+        (
+            core::ptr::read_volatile(vector_ptr),
+            core::ptr::read_volatile(vector_ptr.add(1)),
+        )
+    };
+
+    let min_msp = sram_start + 256;
+    if (initial_msp & 0x7) != 0 || initial_msp < min_msp || initial_msp > sram_end {
+        return Err(ArchError::InvalidBootVector);
+    }
+
+    if (reset_handler & 1) == 0 {
+        return Err(ArchError::InvalidBootVector);
+    }
+    let reset_insn_addr = reset_handler & !1;
+    if reset_insn_addr < code_start || reset_insn_addr > code_end - 2 {
+        return Err(ArchError::InvalidBootVector);
+    }
+
+    Ok(BootVectorTarget {
+        vector_table_addr,
+        initial_msp,
+        reset_handler,
+    })
+}
+
+/// 実機物理アドレス `vector_table_addr` 上のベクタテーブルを直接検証する。
+///
+/// # Safety
+/// `vector_table_addr` が実機メモリマップ上の読み取り可能な Flash / RAM 領域を指していること。
+#[inline]
+pub unsafe fn validate_boot_vector_table(
+    vector_table_addr: u32,
+    sram_range: (u32, u32),
+    code_range: (u32, u32),
+) -> Result<BootVectorTarget, ArchError> {
+    if !vector_table_addr.is_multiple_of(4) {
+        return Err(ArchError::InvalidBootVector);
+    }
+    // SAFETY: 呼び出し元が実機アドレスの読み取り可能性を保証する。
+    unsafe {
+        validate_boot_vector_table_at(
+            vector_table_addr as usize as *const u32,
+            vector_table_addr,
+            sram_range,
+            code_range,
+        )
+    }
+}
+
+/// アプリケーションスロットへのジャンプ直前に、SysTick 停止・全 96 外部 NVIC IRQ 無効化＆保留クリア・
+/// 保留 PendSV/SysTick クリア・`SCB->VTOR` 再設定を一括実行する。
+///
+/// # Safety
+/// 各ポインタは有効なレジスタ（`nvic_icer_base` / `nvic_icpr_base` は連続 3 ワード以上）を指すこと。
+pub unsafe fn prepare_for_bootloader_jump_at(
+    systick: *mut SysTickRegs,
+    scb_vtor: *mut u32,
+    nvic_icer_base: *mut u32,
+    nvic_icpr_base: *mut u32,
+    scb_icsr: *mut u32,
+    vector_table_addr: u32,
+) {
+    const ICSR_PENDSVCLR: u32 = 1 << 27;
+    const ICSR_PENDSTCLR: u32 = 1 << 25;
+    // SAFETY: ブートローダ使用中のタイマ・外部割り込み・保留例外をすべて鎮静化してから VTOR を切り替える。
+    unsafe {
+        core::ptr::write_volatile(&raw mut (*systick).csr, 0);
+        core::ptr::write_volatile(&raw mut (*systick).rvr, 0);
+        core::ptr::write_volatile(&raw mut (*systick).cvr, 0);
+
+        for word_idx in 0..(EXTERNAL_IRQ_COUNT / 32) {
+            core::ptr::write_volatile(nvic_icer_base.add(word_idx), 0xFFFF_FFFF);
+            core::ptr::write_volatile(nvic_icpr_base.add(word_idx), 0xFFFF_FFFF);
+        }
+
+        core::ptr::write_volatile(scb_icsr, ICSR_PENDSVCLR | ICSR_PENDSTCLR);
+        core::ptr::write_volatile(scb_vtor, vector_table_addr);
+    }
+}
+
+/// 検証済みの [`BootVectorTarget`] に対して割り込み鎮静化・`SCB->VTOR` 再配置・`MSP` 装填を行い、
+/// 新ファームウェアの `Reset` ハンドラへ制御を移す（ブートローダ専用）。
+///
+/// # Safety
+/// - Cortex-M 特権 Thread モードから呼び出すこと。
+/// - `target` は [`validate_boot_vector_table`] により検証済みの有効なファームウェアスロットであること。
+pub unsafe fn relocate_vtor_and_jump(target: BootVectorTarget) -> ! {
+    #[cfg(target_arch = "arm")]
+    {
+        const SYSTICK_BASE: *mut SysTickRegs = SysTickRegs::BASE_ADDR as *mut SysTickRegs;
+        const SCB_ICSR: *mut u32 = 0xE000_ED04 as *mut u32;
+        const SCB_VTOR: *mut u32 = 0xE000_ED08 as *mut u32;
+        const NVIC_ICER_BASE: *mut u32 = 0xE000_E180 as *mut u32;
+        const NVIC_ICPR_BASE: *mut u32 = 0xE000_E280 as *mut u32;
+
+        // SAFETY: 割り込みを遮断した上でタイマ・NVIC・VTOR・スタックポインタをリセット直後と同等のクリーン状態に整えてジャンプする。
+        unsafe {
+            CortexMArch::disable_all_interrupts();
+            prepare_for_bootloader_jump_at(
+                SYSTICK_BASE,
+                SCB_VTOR,
+                NVIC_ICER_BASE,
+                NVIC_ICPR_BASE,
+                SCB_ICSR,
+                target.vector_table_addr,
+            );
+            crate::armv8m_mpu::set_armv8m_psplim(0);
+            #[cfg(sunshow_has_basepri)]
+            {
+                core::arch::asm!(
+                    "movs {z}, #0",
+                    "msr BASEPRI, {z}",
+                    z = out(reg) _,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            core::arch::asm!(
+                "msr CONTROL, {z}",
+                "msr PSP, {z}",
+                "dsb",
+                "isb",
+                "msr MSP, {msp}",
+                "cpsie i",
+                "bx {entry}",
+                z = in(reg) 0u32,
+                msp = in(reg) target.initial_msp,
+                entry = in(reg) target.reset_handler,
+                options(noreturn)
+            );
+        }
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        let _ = target;
+        loop {
+            CortexMArch::wait_for_interrupt();
+        }
     }
 }
 
@@ -1176,7 +1518,10 @@ pub const fn pack_pendsv_return_ext(
 #[unsafe(naked)]
 pub unsafe extern "C" fn pendsv_trampoline() {
     core::arch::naked_asm!(
-        "cpsid i",
+        // OS 管理下割り込み (0x80..0xFF) のみをマスクし、ゼロ遅延ハードウェア ISR (0x00..0x7F) は通過させる
+        "movs r2, #0x80",
+        "msr BASEPRI_MAX, r2",
+        "isb",
         "mrs r0, PSP",
         "movs r1, #0",
         // PSP == 0 (初回タスク起動前またはフォルト破棄直後) の場合は退避をスキップしてロードへ進む
@@ -1214,14 +1559,45 @@ pub unsafe extern "C" fn pendsv_trampoline() {
         "orr r3, r3, #0x10",
         "4:",
         "msr PSP, r0",
-        "cpsie i",
+        "movs r2, #0",
+        "msr BASEPRI, r2",
         "bx r3",
     );
 }
 
-/// FPU 非搭載・ソフトフロートターゲット（ARMv6-M Cortex-M0+ `thumbv6m-none-eabi` 等）向けの
+/// ソフトフロート ABI かつ `BASEPRI` 搭載ターゲット（Cortex-M3 `thumbv7m-none-eabi` 等）向けの
+/// `BASEPRI` 対応 `PendSV` コンテキストスイッチ・ネイキッドハンドラ。
+#[cfg(all(target_arch = "arm", not(target_abi = "eabihf"), sunshow_has_basepri))]
+#[unsafe(naked)]
+pub unsafe extern "C" fn pendsv_trampoline() {
+    core::arch::naked_asm!(
+        "movs r2, #0x80",
+        "msr BASEPRI_MAX, r2",
+        "isb",
+        "mrs r0, PSP",
+        "movs r1, #0",
+        "cmp r0, #0",
+        "beq 2f",
+        "stmdb r0!, {{r4-r11}}",
+        "2:",
+        "push {{r3, lr}}",
+        "bl __sunshow_pendsv_select",
+        "uxtb r2, r1",
+        "msr CONTROL, r2",
+        "isb",
+        "ldmia r0!, {{r4-r11}}",
+        "msr PSP, r0",
+        "pop {{r2, r3}}",
+        "orr r3, r3, #0x1C",
+        "movs r2, #0",
+        "msr BASEPRI, r2",
+        "bx r3",
+    );
+}
+
+/// FPU 非搭載・`BASEPRI` 非搭載ターゲット（ARMv6-M Cortex-M0+ `thumbv6m-none-eabi` / Cortex-M23 等）向けの
 /// Thumb-1 互換 `PendSV` コンテキストスイッチ・ネイキッドハンドラ。
-#[cfg(all(target_arch = "arm", not(target_abi = "eabihf")))]
+#[cfg(all(target_arch = "arm", not(target_abi = "eabihf"), not(sunshow_has_basepri)))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn pendsv_trampoline() {
     core::arch::naked_asm!(
@@ -1378,6 +1754,24 @@ mod tests {
 
         assert_eq!(unsafe { nvic_set_irq_priority(96, 0x80) }, Err(ArchError::InvalidIrq));
         assert_eq!(unsafe { nvic_set_irq_priority(38, 0x80) }, Ok(()));
+
+        // SHPR2/SHPR3 コア例外優先度および全 96 本の外部 NVIC IRQ 優先度 (0xA0 >= KERNEL_BASEPRI_MASK) 初期化検証
+        let mut shpr2: u32 = 0x0012_3456;
+        let mut shpr3: u32 = 0x0000_789A;
+        let mut nvic_ipr = [0u32; EXTERNAL_IRQ_COUNT / 4];
+        unsafe {
+            configure_exception_and_nvic_priorities_at(
+                &raw mut shpr2,
+                &raw mut shpr3,
+                nvic_ipr.as_mut_ptr(),
+            );
+        }
+        assert_eq!(shpr2, 0xC012_3456); // SVCall = 0xC0, lower reserved bits preserved
+        assert_eq!(shpr3, 0xE0FF_789A); // SysTick = 0xE0, PendSV = 0xFF
+        assert!(DEFAULT_KERNEL_IRQ_PRIORITY >= KERNEL_BASEPRI_MASK);
+        for word in nvic_ipr {
+            assert_eq!(word, 0xA0A0_A0A0);
+        }
     }
 
     #[test]
@@ -1431,5 +1825,84 @@ mod tests {
         assert_eq!(tickless.complete_sleep_and_restore(), 10);
         assert_eq!(regs.rvr, 15_999);
         assert_eq!(tickless.subtick_accum_cycles(), 0);
+    }
+
+    #[test]
+    fn bootloader_vector_table_validation_and_jump_preparation() {
+        let sram = (0x2000_0000u32, 0x2001_8000u32); // 96 KB SRAM
+        let slot_b = (0x0803_8080u32, 0x0806_8000u32); // OTA Slot B (+128B header)
+
+        // 1. 正常なベクタテーブル (MSP = SRAM 終端 8B 整列, Reset = Slot B 内 Thumb アドレス)
+        let valid_vec = [0x2001_8000u32, 0x0803_8101u32];
+        let target = unsafe {
+            validate_boot_vector_table_at(valid_vec.as_ptr(), 0x0803_8080, sram, slot_b).unwrap()
+        };
+        assert_eq!(
+            target,
+            BootVectorTarget {
+                vector_table_addr: 0x0803_8080,
+                initial_msp: 0x2001_8000,
+                reset_handler: 0x0803_8101,
+            }
+        );
+
+        // 2. VTOR 非 128B 整列は拒否
+        assert_eq!(
+            unsafe { validate_boot_vector_table_at(valid_vec.as_ptr(), 0x0803_8040, sram, slot_b) },
+            Err(ArchError::InvalidBootVector)
+        );
+
+        // 3. 未消去/白紙 Flash (0xFFFF_FFFF) は MSP 範囲外・非 8B 整列で拒否
+        let blank_vec = [0xFFFF_FFFFu32, 0xFFFF_FFFFu32];
+        assert_eq!(
+            unsafe { validate_boot_vector_table_at(blank_vec.as_ptr(), 0x0803_8080, sram, slot_b) },
+            Err(ArchError::InvalidBootVector)
+        );
+
+        // 4. Thumb ビット (bit 0) が 0 の Reset アドレスは INVSTATE 防止のため拒否
+        let arm_mode_vec = [0x2001_8000u32, 0x0803_8100u32];
+        assert_eq!(
+            unsafe {
+                validate_boot_vector_table_at(arm_mode_vec.as_ptr(), 0x0803_8080, sram, slot_b)
+            },
+            Err(ArchError::InvalidBootVector)
+        );
+
+        // 5. スロット外を指す Reset アドレスは拒否
+        let oob_code_vec = [0x2001_8000u32, 0x0800_0101u32];
+        assert_eq!(
+            unsafe {
+                validate_boot_vector_table_at(oob_code_vec.as_ptr(), 0x0803_8080, sram, slot_b)
+            },
+            Err(ArchError::InvalidBootVector)
+        );
+
+        // 6. ジャンプ前鎮静化シーケンス (SysTick 停止, NVIC ICER/ICPR クリア, ICSR 保留例外クリア, VTOR 書込)
+        let mut systick = SysTickRegs {
+            csr: 0b111,
+            rvr: 15_999,
+            cvr: 42,
+            calib: 0,
+        };
+        let mut vtor = 0x0800_0000u32;
+        let mut icer = [0u32; 3];
+        let mut icpr = [0u32; 3];
+        let mut icsr = 0u32;
+        unsafe {
+            prepare_for_bootloader_jump_at(
+                &raw mut systick,
+                &raw mut vtor,
+                icer.as_mut_ptr(),
+                icpr.as_mut_ptr(),
+                &raw mut icsr,
+                target.vector_table_addr,
+            );
+        }
+        assert_eq!(systick.csr, 0);
+        assert_eq!(systick.rvr, 0);
+        assert_eq!(icer, [0xFFFF_FFFF; 3]);
+        assert_eq!(icpr, [0xFFFF_FFFF; 3]);
+        assert_eq!(icsr, (1 << 27) | (1 << 25));
+        assert_eq!(vtor, 0x0803_8080);
     }
 }

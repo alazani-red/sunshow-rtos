@@ -7,6 +7,13 @@ license.workspace = true
 publish = false
 description = "Minimal sunshow-rtos firmware target demonstrating TOML+Overlay codegen, hybrid scheduler, and footprint budget"
 
+[[bin]]
+name = "minimal_fw"
+path = "src/bin/minimal_fw.rs"
+required-features = ["bare-metal"]
+test = false
+bench = false
+
 [features]
 default = ["board-nucleo-f401re", "shell"]
 board-nucleo-f401re = []

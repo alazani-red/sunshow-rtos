@@ -132,6 +132,10 @@ mod tests {
             mpu.ctrl,
             Armv8mMpuRegs::CTRL_ENABLE | Armv8mMpuRegs::CTRL_PRIVDEFENA
         );
+        // 2 つの独立した非特権アリーナ同士が互いにアクセス遮断されることを確認
+        let profile_b = build_an505_mpu_profile(0x3802_0000, 1536);
+        assert!(check_unprivileged_access(&profile_b, 0x3802_0100, 8, true, false).is_ok());
+        assert!(check_unprivileged_access(&profile_b, 0x3801_0000, 4, true, false).is_err());
 
         // 非特権タスク用 MPU プロファイルが自分のアリーナと RO Flash 以外（カーネル RAM 0x3800_0000 や UART0 0x5020_0000）を遮断することを確認
         let profile = build_an505_mpu_profile(0x3801_0000, 2048);

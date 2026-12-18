@@ -27,8 +27,8 @@ use sunshow_stm32f4::{
     F4GpioInput, F4GpioOutput, F4Usart, GpioRegs, HSI_CLOCK_HZ, PullMode, RccRegs, UsartRegs,
 };
 use sunshow_subsys::{
-    InteractiveShell, LineEditOutcome, LineEditor, LogLevel, ShellCommand, TaskWatchdog, write_log,
-    write_u32_dec,
+    LineEditOutcome, LineEditor, LogLevel, ShellCommand, TaskWatchdog, dispatch_shell_line,
+    write_log, write_u32_dec,
 };
 
 pub const OS_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -56,13 +56,7 @@ impl F401MmioMap {
 }
 
 #[cfg_attr(target_arch = "arm", unsafe(link_section = ".uninit"))]
-static mut PERSISTENT_CRASH: CrashRecord = CrashRecord {
-    magic: 0,
-    program_counter: 0,
-    task_id: 0,
-    fault_kind: 0,
-    reserved: 0,
-};
+static mut PERSISTENT_CRASH: CrashRecord = CrashRecord::empty();
 
 /// `sunshow-kernel` 標準の統合プリエンプティブ・カーネルランタイム。
 static KERNEL: KernelCell<CortexMArch, { board::kernel_config::MAX_TASKS }> = KernelCell::new();
@@ -89,14 +83,22 @@ pub unsafe fn emergency_failsafe_shutdown(
     fault: FaultKind,
     pc: u32,
 ) {
-    let _ = <CortexMArch as sunshow_arch::Arch>::enter_critical();
+    // SAFETY: 呼び出し元が gpioc の妥当性を保証している。
+    unsafe {
+        emergency_failsafe_shutdown_record(gpioc, CrashRecord::new(task_id, fault, pc));
+    }
+}
+
+/// 詳細な [`CrashRecord`]（`LR`・違反アドレス・`CFSR`・`CRC-32` 付き）を保持したまま緊急フェイルセーフ遮断を行う。
+///
+/// # Safety
+/// `gpioc` は有効な `GpioRegs` を指していること。
+pub unsafe fn emergency_failsafe_shutdown_record(gpioc: *mut GpioRegs, record: CrashRecord) {
+    CortexMArch::disable_all_interrupts();
     // SAFETY: PC6 BSRR リセットと `.uninit` クラッシュ記録書き込み。
     unsafe {
         core::ptr::write_volatile(&raw mut (*gpioc).bsrr, 1u32 << (6 + 16));
-        core::ptr::write_volatile(
-            &raw mut PERSISTENT_CRASH,
-            CrashRecord::new(task_id, fault, pc),
-        );
+        core::ptr::write_volatile(&raw mut PERSISTENT_CRASH, record);
     }
 }
 
@@ -367,8 +369,6 @@ fn dispatch_shell_command(
 ) -> Result<(), HalError> {
     let cmds: [ShellCommand<ShellAdapterContext<'_, DemoControlUseCase>>; 6] =
         build_demo_commands();
-    let shell: InteractiveShell<'_, ShellAdapterContext<'_, DemoControlUseCase>, 64, 6> =
-        InteractiveShell::new(&cmds);
     let mut ctx = ShellAdapterContext {
         usecase,
         os_version: OS_VERSION,
@@ -377,7 +377,7 @@ fn dispatch_shell_command(
         flash_kb: board::FLASH_KB,
         ram_kb: board::RAM_KB,
     };
-    shell.execute_line(&mut ctx, line, io)
+    dispatch_shell_line::<_, 6>(&cmds, &mut ctx, line, io)
 }
 
 fn drain_console_bytes(
@@ -438,10 +438,9 @@ fn write_bg_monitor_notice(
     let _ = editor.reprint_prompt_and_input(console);
 }
 
-fn read_prior_crash() -> Option<CrashRecord> {
-    // SAFETY: `.uninit` クラッシュスロットからの読み取り。
-    let rec = unsafe { core::ptr::read_volatile(&raw const PERSISTENT_CRASH) };
-    if rec.is_valid() { Some(rec) } else { None }
+fn take_prior_crash() -> Option<CrashRecord> {
+    // SAFETY: `.uninit` クラッシュスロットを CRC-32 検証付きで読み出し、同時にゼロクリアして次回通常起動への残留を防ぐ。
+    unsafe { CrashRecord::take_from_uninit(&raw mut PERSISTENT_CRASH) }
 }
 
 // ============================================================================
@@ -610,20 +609,7 @@ fn arm_main() -> ! {
             CortexMArch::wait_for_interrupt();
         }
     };
-    let prior_crash = read_prior_crash();
-    // 次回起動時に古いクラッシュ記録が残り続けないよう読み取り後にクリア
-    unsafe {
-        core::ptr::write_volatile(
-            &raw mut PERSISTENT_CRASH,
-            CrashRecord {
-                magic: 0,
-                program_counter: 0,
-                task_id: 0,
-                fault_kind: 0,
-                reserved: 0,
-            },
-        );
-    }
+    let prior_crash = take_prior_crash();
 
     let Ok((button_adapter, indicator_adapter, mut console)) =
         (unsafe { init_f4_peripherals(F401MmioMap::hardware(), res) })
@@ -713,14 +699,8 @@ fn arm_irq(irqn: u8) {
 
 #[cfg(target_arch = "arm")]
 fn on_fatal_kernel_fault(record: CrashRecord) -> ! {
-    let kind = FaultKind::from_code(record.fault_kind);
     unsafe {
-        emergency_failsafe_shutdown(
-            F401MmioMap::hardware().gpioc,
-            TaskId(record.task_id),
-            kind,
-            record.program_counter,
-        );
+        emergency_failsafe_shutdown_record(F401MmioMap::hardware().gpioc, record);
         system_reset()
     }
 }
@@ -744,7 +724,7 @@ pub extern "C" fn sunshow_f401re_firmware_entry() -> u32 {
             res,
             &mut *(&raw mut CTRL_STACK),
             &mut *(&raw mut SHELL_STACK),
-            read_prior_crash(),
+            take_prior_crash(),
         ) {
             Ok(s) => s,
             Err(_) => return 2,
