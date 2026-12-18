@@ -1,0 +1,13 @@
+[package]
+name = "sunshow-mps2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Register-level HAL driver for Arm MPS2+ (AN505 / SSE-200) CMSDK APB UART and QEMU semihosting"
+
+[dependencies]
+sunshow-hal = { path = "../sunshow-hal" }
+
+[lints]
+workspace = true

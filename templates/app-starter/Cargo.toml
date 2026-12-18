@@ -1,0 +1,44 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "my-sunshow-app"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Standalone application starter template powered by sunshow-rtos"
+
+[[bin]]
+name = "firmware"
+path = "src/bin/firmware.rs"
+required-features = ["bare-metal"]
+test = false
+bench = false
+
+[features]
+default = []
+bare-metal = ["sunshow-arch/mpu"]
+
+[dependencies]
+sunshow-arch = { git = "https://github.com/alazani-red/sunshow-rtos.git", branch = "main" }
+sunshow-hal = { git = "https://github.com/alazani-red/sunshow-rtos.git", branch = "main" }
+sunshow-kernel = { git = "https://github.com/alazani-red/sunshow-rtos.git", branch = "main" }
+sunshow-subsys = { git = "https://github.com/alazani-red/sunshow-rtos.git", branch = "main" }
+# Default target is QEMU Cortex-M33 (`mps2-an505`).
+# For STM32 real hardware, swap `sunshow-mps2` with `sunshow-stm32f4` or `sunshow-stm32u5`.
+sunshow-mps2 = { git = "https://github.com/alazani-red/sunshow-rtos.git", branch = "main" }
+
+[build-dependencies]
+sunshow-config = { git = "https://github.com/alazani-red/sunshow-rtos.git", branch = "main" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

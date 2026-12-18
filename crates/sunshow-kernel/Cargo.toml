@@ -1,0 +1,13 @@
+[package]
+name = "sunshow-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Minimal preemptive kernel, in-task async executor, and fault containment core for sunshow-rtos"
+
+[dependencies]
+sunshow-arch = { path = "../sunshow-arch" }
+
+[lints]
+workspace = true

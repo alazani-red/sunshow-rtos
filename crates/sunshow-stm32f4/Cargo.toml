@@ -1,0 +1,13 @@
+[package]
+name = "sunshow-stm32f4"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "STM32F401RE (RM0368) minimal register-level HAL drivers (RCC, GPIO, USART, IWDG) for sunshow-rtos"
+
+[dependencies]
+sunshow-hal = { path = "../sunshow-hal" }
+
+[lints]
+workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "sunshow-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "TOML board configuration, overlay merging, and pin-conflict validation for sunshow-rtos"
+
+[lints]
+workspace = true

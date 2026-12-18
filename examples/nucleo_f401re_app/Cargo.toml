@@ -1,0 +1,34 @@
+[package]
+name = "sunshow-nucleo-f401re-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Clean-Architecture STM32F4 Nucleo firmware supporting NUCLEO-F401RE and NUCLEO-F446RE"
+
+[[bin]]
+name = "nucleo_f4_fw"
+path = "src/bin/nucleo_f4_fw.rs"
+required-features = ["bare-metal"]
+test = false
+bench = false
+
+[features]
+default = ["board-nucleo-f401re"]
+board-nucleo-f401re = []
+board-nucleo-f446re = []
+bare-metal = []
+
+[dependencies]
+sunshow-arch = { path = "../../crates/sunshow-arch" }
+sunshow-hal = { path = "../../crates/sunshow-hal" }
+sunshow-kernel = { path = "../../crates/sunshow-kernel" }
+sunshow-subsys = { path = "../../crates/sunshow-subsys" }
+sunshow-stm32f4 = { path = "../../crates/sunshow-stm32f4" }
+
+[build-dependencies]
+sunshow-config = { path = "../../crates/sunshow-config" }
+
+[lints]
+workspace = true

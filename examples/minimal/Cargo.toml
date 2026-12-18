@@ -1,0 +1,27 @@
+[package]
+name = "sunshow-minimal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Minimal sunshow-rtos firmware target demonstrating TOML+Overlay codegen, hybrid scheduler, and footprint budget"
+
+[features]
+default = ["board-nucleo-f401re", "shell"]
+board-nucleo-f401re = []
+board-nucleo-u5a5zj-q = ["sunshow-arch/mpu"]
+shell = []
+bare-metal = []
+
+[dependencies]
+sunshow-arch = { path = "../../crates/sunshow-arch" }
+sunshow-hal = { path = "../../crates/sunshow-hal" }
+sunshow-kernel = { path = "../../crates/sunshow-kernel" }
+sunshow-subsys = { path = "../../crates/sunshow-subsys" }
+
+[build-dependencies]
+sunshow-config = { path = "../../crates/sunshow-config" }
+
+[lints]
+workspace = true

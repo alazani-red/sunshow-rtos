@@ -1,0 +1,14 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Build, verification, size-monitoring, and version management workflow tool for sunshow-rtos"
+
+[dependencies]
+sunshow-config = { path = "../crates/sunshow-config" }
+
+[lints]
+workspace = true

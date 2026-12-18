@@ -1,0 +1,12 @@
+# NUCLEO-F401RE 汎用評価ボードサンプル用 Overlay
+# オンボード LD2 (PA5), B1 ボタン (PC13), ST-Link VCP USART2 (PA2/PA3) に加え、
+# フェイルセーフ検証用の汎用補助出力 (PC6) を定義する。
+
+[kernel]
+tick_hz = 1000
+max_tasks = 4
+
+[gpio.aux_out]
+pin = "PC6"
+mode = "output_push_pull"
+active = "high"

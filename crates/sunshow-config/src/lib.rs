@@ -1,0 +1,1661 @@
+//! `sunshow-config`: ボード定義（`board.toml`）と機能別 Overlay（`*.overlay.toml`）を
+//! 合成し、ビルド時にピン二重割り当てや設定不整合を検証した上で、
+//! IDE 補完と所有権排他が効く型安全な `#![no_std]` Rust コードを生成するエンジン。
+
+use std::collections::BTreeMap;
+use std::fmt::{self, Write as _};
+
+/// 設定パース・検証・コード生成時のエラー。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    SyntaxError { line: usize, message: String },
+    MissingField { section: String, key: String },
+    InvalidValue {
+        section: String,
+        key: String,
+        value: String,
+    },
+    InvalidIdentifier { section: String, name: String },
+    InvalidPinFormat { owner: String, pin: String },
+    PinConflict {
+        pin: String,
+        first_owner: String,
+        second_owner: String,
+    },
+    PartitionOverlap {
+        storage: String,
+        first_partition: String,
+        second_partition: String,
+    },
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SyntaxError { line, message } => {
+                write!(f, "設定ファイルの構文エラー ({line}行目): {message}")
+            }
+            Self::MissingField { section, key } => {
+                write!(f, "必須項目が不足しています: [{section}] の `{key}`")
+            }
+            Self::InvalidValue {
+                section,
+                key,
+                value,
+            } => {
+                write!(f, "[{section}] の `{key}` の値 `{value}` が不正です")
+            }
+            Self::InvalidIdentifier { section, name } => {
+                write!(
+                    f,
+                    "[{section}] の識別子 `{name}` は Rust のフィールド名として使用できません"
+                )
+            }
+            Self::InvalidPinFormat { owner, pin } => {
+                write!(f, "`{owner}` のピン指定 `{pin}` が不正です (例: PA2, PC13)")
+            }
+            Self::PinConflict {
+                pin,
+                first_owner,
+                second_owner,
+            } => {
+                write!(
+                    f,
+                    "ピン競合を検出しました: ピン `{pin}` が `{first_owner}` と `{second_owner}` の両方に割り当てられています"
+                )
+            }
+            Self::PartitionOverlap {
+                storage,
+                first_partition,
+                second_partition,
+            } => {
+                write!(
+                    f,
+                    "Flash パーティション領域の重複を検出しました (`{storage}`): `{first_partition}` と `{second_partition}` のアドレス範囲が重なっています"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// セクション名 -> (キー -> 文字列化値) のフラットな設定マップ。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawConfig {
+    pub sections: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpioModeSpec {
+    OutputPushPull,
+    OutputOpenDrain,
+    Input,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpioIrqEdgeSpec {
+    None,
+    Rising,
+    Falling,
+    Both,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpioSpec {
+    pub name: String,
+    pub port: char,
+    pub pin_num: u8,
+    pub mode: GpioModeSpec,
+    pub active_high: bool,
+    pub irq_edge: GpioIrqEdgeSpec,
+    pub irqn: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UartSpec {
+    pub name: String,
+    pub peripheral: String,
+    pub tx_port: char,
+    pub tx_num: u8,
+    pub rx_port: char,
+    pub rx_num: u8,
+    pub af: u8,
+    pub baudrate: u32,
+    pub irqn: Option<u8>,
+    pub tx_buf_bytes: usize,
+    pub rx_buf_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpiSpec {
+    pub name: String,
+    pub peripheral: String,
+    pub sck_port: char,
+    pub sck_num: u8,
+    pub miso_port: char,
+    pub miso_num: u8,
+    pub mosi_port: char,
+    pub mosi_num: u8,
+    pub cs: Option<(char, u8)>,
+    pub af: u8,
+    pub freq_hz: u32,
+    pub mode: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct I2cSpec {
+    pub name: String,
+    pub peripheral: String,
+    pub scl_port: char,
+    pub scl_num: u8,
+    pub sda_port: char,
+    pub sda_num: u8,
+    pub af: u8,
+    pub freq_hz: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelSpec {
+    pub tick_hz: u32,
+    pub max_tasks: usize,
+    pub max_timers: usize,
+    pub mpu_enabled: bool,
+    pub tickless_idle: bool,
+    pub heap_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchdogSpec {
+    pub enabled: bool,
+    pub hw_timeout_ms: u32,
+    pub task_default_timeout_ticks: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionSpec {
+    pub name: String,
+    pub storage: String,
+    pub offset: u32,
+    pub size_kb: u32,
+    pub read_only: bool,
+}
+
+/// バリデーション完了後の構造化ボード＆OS設定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedBoardSummary {
+    pub board_name: String,
+    pub mcu: String,
+    pub arch: String,
+    pub flash_origin: String,
+    pub flash_kb: u32,
+    pub ram_origin: String,
+    pub ram_kb: u32,
+    pub kernel: KernelSpec,
+    pub watchdog: WatchdogSpec,
+    pub gpios: Vec<GpioSpec>,
+    pub uarts: Vec<UartSpec>,
+    pub spis: Vec<SpiSpec>,
+    pub i2cs: Vec<I2cSpec>,
+    pub partitions: Vec<PartitionSpec>,
+    pub assigned_pins: BTreeMap<String, String>,
+}
+
+impl RawConfig {
+    /// 軽量 TOML サブセットをパースする。
+    pub fn parse_toml(input: &str) -> Result<Self, ConfigError> {
+        let mut sections: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let mut current_section = String::new();
+
+        for (idx, raw_line) in input.lines().enumerate() {
+            let line_no = idx + 1;
+            let line = strip_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            if line.starts_with('[') && line.ends_with(']') {
+                let sec = line[1..line.len() - 1].trim();
+                if sec.is_empty() {
+                    return Err(ConfigError::SyntaxError {
+                        line: line_no,
+                        message: "空のセクション名です".into(),
+                    });
+                }
+                current_section = sec.to_string();
+                sections.entry(current_section.clone()).or_default();
+                continue;
+            }
+
+            let Some((raw_key, raw_val)) = line.split_once('=') else {
+                return Err(ConfigError::SyntaxError {
+                    line: line_no,
+                    message: "`key = value` 形式ではありません".into(),
+                });
+            };
+
+            if current_section.is_empty() {
+                return Err(ConfigError::SyntaxError {
+                    line: line_no,
+                    message: "セクション `[...]` の外にキーが定義されています".into(),
+                });
+            }
+
+            let key = raw_key.trim();
+            let val = unquote(raw_val.trim());
+            if key.is_empty() {
+                return Err(ConfigError::SyntaxError {
+                    line: line_no,
+                    message: "キー名が空です".into(),
+                });
+            }
+
+            sections
+                .entry(current_section.clone())
+                .or_default()
+                .insert(key.to_string(), val.to_string());
+        }
+
+        Ok(Self { sections })
+    }
+
+    /// Overlay 設定を上書き合成（マージ）する。
+    pub fn apply_overlay(&mut self, overlay: &RawConfig) {
+        for (sec_name, kv) in &overlay.sections {
+            let target = self.sections.entry(sec_name.clone()).or_default();
+            for (k, v) in kv {
+                target.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    /// 必須フィールドチェックおよび全 GPIO / UART / SPI / I2C のピン競合を検証し、構造化する。
+    pub fn validate(&self) -> Result<ValidatedBoardSummary, ConfigError> {
+        let board_sec = self.sections.get("board").ok_or_else(|| ConfigError::MissingField {
+            section: "board".into(),
+            key: "name".into(),
+        })?;
+        let board_name = get_required(board_sec, "board", "name")?.to_string();
+        let mcu = get_required(board_sec, "board", "mcu")?.to_string();
+        let arch = board_sec
+            .get("arch")
+            .cloned()
+            .unwrap_or_else(|| "unknown".into());
+        let flash_origin = parse_opt_hex_addr(board_sec, "board", "flash_origin", "0x08000000")?;
+        let flash_kb = parse_opt_u32(board_sec, "board", "flash_kb", 64)?;
+        let ram_origin = parse_opt_hex_addr(board_sec, "board", "ram_origin", "0x20000000")?;
+        let ram_kb = parse_opt_u32(board_sec, "board", "ram_kb", 16)?;
+
+        let kernel = if let Some(ksec) = self.sections.get("kernel") {
+            let tick_hz = parse_opt_u32(ksec, "kernel", "tick_hz", 1000)?;
+            if tick_hz == 0 {
+                return Err(ConfigError::InvalidValue {
+                    section: "kernel".into(),
+                    key: "tick_hz".into(),
+                    value: "0".into(),
+                });
+            }
+            let max_tasks = parse_opt_u32(ksec, "kernel", "max_tasks", 8)? as usize;
+            if max_tasks == 0 || max_tasks > 254 {
+                return Err(ConfigError::InvalidValue {
+                    section: "kernel".into(),
+                    key: "max_tasks".into(),
+                    value: max_tasks.to_string(),
+                });
+            }
+            let max_timers = parse_opt_u32(ksec, "kernel", "max_timers", 8)? as usize;
+            if max_timers == 0 {
+                return Err(ConfigError::InvalidValue {
+                    section: "kernel".into(),
+                    key: "max_timers".into(),
+                    value: "0".into(),
+                });
+            }
+            KernelSpec {
+                tick_hz,
+                max_tasks,
+                max_timers,
+                mpu_enabled: parse_opt_bool(ksec, "kernel", "mpu_enabled", false)?,
+                tickless_idle: parse_opt_bool(ksec, "kernel", "tickless_idle", false)?,
+                heap_bytes: parse_opt_u32(ksec, "kernel", "heap_bytes", 0)? as usize,
+            }
+        } else {
+            KernelSpec {
+                tick_hz: 1000,
+                max_tasks: 8,
+                max_timers: 8,
+                mpu_enabled: false,
+                tickless_idle: false,
+                heap_bytes: 0,
+            }
+        };
+
+        let watchdog = if let Some(wsec) = self.sections.get("watchdog") {
+            let enabled = parse_opt_bool(wsec, "watchdog", "enabled", false)?;
+            let hw_timeout_ms = parse_opt_u32(wsec, "watchdog", "hw_timeout_ms", 1000)?;
+            let task_default_timeout_ticks =
+                parse_opt_u32(wsec, "watchdog", "task_default_timeout_ticks", 500)? as u64;
+            if hw_timeout_ms == 0 {
+                return Err(ConfigError::InvalidValue {
+                    section: "watchdog".into(),
+                    key: "hw_timeout_ms".into(),
+                    value: "0".into(),
+                });
+            }
+            if task_default_timeout_ticks == 0 {
+                return Err(ConfigError::InvalidValue {
+                    section: "watchdog".into(),
+                    key: "task_default_timeout_ticks".into(),
+                    value: "0".into(),
+                });
+            }
+            WatchdogSpec {
+                enabled,
+                hw_timeout_ms,
+                task_default_timeout_ticks,
+            }
+        } else {
+            WatchdogSpec {
+                enabled: false,
+                hw_timeout_ms: 1000,
+                task_default_timeout_ticks: 500,
+            }
+        };
+
+        let mut pin_owners: BTreeMap<String, String> = BTreeMap::new();
+        let mut gpios = Vec::new();
+        let mut uarts = Vec::new();
+        let mut spis = Vec::new();
+        let mut i2cs = Vec::new();
+        let mut partitions: Vec<PartitionSpec> = Vec::new();
+
+        for (sec_name, kv) in &self.sections {
+            if kv.get("status").map(String::as_str) == Some("disabled") {
+                continue;
+            }
+
+            if let Some(gpio_name) = sec_name.strip_prefix("gpio.") {
+                validate_ident(sec_name, gpio_name)?;
+                let pin = get_required(kv, sec_name, "pin")?;
+                let (port, pin_num) = register_pin(&mut pin_owners, sec_name, pin)?;
+                let mode = match kv.get("mode").map(String::as_str).unwrap_or("output_push_pull") {
+                    "output_push_pull" => GpioModeSpec::OutputPushPull,
+                    "output_open_drain" => GpioModeSpec::OutputOpenDrain,
+                    "input" | "input_pull_up" | "input_pull_down" | "input_floating" => {
+                        GpioModeSpec::Input
+                    }
+                    other => {
+                        return Err(ConfigError::InvalidValue {
+                            section: sec_name.clone(),
+                            key: "mode".into(),
+                            value: other.into(),
+                        });
+                    }
+                };
+                let active_high = match kv.get("active").map(String::as_str).unwrap_or("high") {
+                    "high" => true,
+                    "low" => false,
+                    other => {
+                        return Err(ConfigError::InvalidValue {
+                            section: sec_name.clone(),
+                            key: "active".into(),
+                            value: other.into(),
+                        });
+                    }
+                };
+                let irq_edge = match kv.get("irq_edge").map(String::as_str).unwrap_or("none") {
+                    "none" => GpioIrqEdgeSpec::None,
+                    "rising" => GpioIrqEdgeSpec::Rising,
+                    "falling" => GpioIrqEdgeSpec::Falling,
+                    "both" => GpioIrqEdgeSpec::Both,
+                    other => {
+                        return Err(ConfigError::InvalidValue {
+                            section: sec_name.clone(),
+                            key: "irq_edge".into(),
+                            value: other.into(),
+                        });
+                    }
+                };
+                let irqn = parse_opt_irqn(kv, sec_name)?;
+                gpios.push(GpioSpec {
+                    name: gpio_name.to_string(),
+                    port,
+                    pin_num,
+                    mode,
+                    active_high,
+                    irq_edge,
+                    irqn,
+                });
+            } else if let Some(uart_name) = sec_name.strip_prefix("uart.") {
+                validate_ident(sec_name, uart_name)?;
+                let peripheral = get_required(kv, sec_name, "peripheral")?.to_string();
+                let tx_pin = get_required(kv, sec_name, "tx")?;
+                let rx_pin = get_required(kv, sec_name, "rx")?;
+                let (tx_port, tx_num) =
+                    register_pin(&mut pin_owners, &format!("{sec_name}.tx"), tx_pin)?;
+                let (rx_port, rx_num) =
+                    register_pin(&mut pin_owners, &format!("{sec_name}.rx"), rx_pin)?;
+                let af = parse_af(kv, sec_name, 0)?;
+                let baudrate = parse_opt_u32(kv, sec_name, "baudrate", 115_200)?;
+                if baudrate == 0 {
+                    return Err(ConfigError::InvalidValue {
+                        section: sec_name.clone(),
+                        key: "baudrate".into(),
+                        value: "0".into(),
+                    });
+                }
+                let irqn = parse_opt_irqn(kv, sec_name)?;
+                let tx_buf_bytes = parse_opt_u32(kv, sec_name, "tx_buf_bytes", 64)? as usize;
+                let rx_buf_bytes = parse_opt_u32(kv, sec_name, "rx_buf_bytes", 64)? as usize;
+                if tx_buf_bytes == 0 || rx_buf_bytes == 0 {
+                    return Err(ConfigError::InvalidValue {
+                        section: sec_name.clone(),
+                        key: "tx_buf_bytes/rx_buf_bytes".into(),
+                        value: "0".into(),
+                    });
+                }
+                uarts.push(UartSpec {
+                    name: uart_name.to_string(),
+                    peripheral,
+                    tx_port,
+                    tx_num,
+                    rx_port,
+                    rx_num,
+                    af,
+                    baudrate,
+                    irqn,
+                    tx_buf_bytes,
+                    rx_buf_bytes,
+                });
+            } else if let Some(spi_name) = sec_name.strip_prefix("spi.") {
+                validate_ident(sec_name, spi_name)?;
+                let peripheral = get_required(kv, sec_name, "peripheral")?.to_string();
+                let sck_pin = get_required(kv, sec_name, "sck")?;
+                let miso_pin = get_required(kv, sec_name, "miso")?;
+                let mosi_pin = get_required(kv, sec_name, "mosi")?;
+                let (sck_port, sck_num) =
+                    register_pin(&mut pin_owners, &format!("{sec_name}.sck"), sck_pin)?;
+                let (miso_port, miso_num) =
+                    register_pin(&mut pin_owners, &format!("{sec_name}.miso"), miso_pin)?;
+                let (mosi_port, mosi_num) =
+                    register_pin(&mut pin_owners, &format!("{sec_name}.mosi"), mosi_pin)?;
+                let cs = if let Some(cs_pin) = kv.get("cs") {
+                    Some(register_pin(
+                        &mut pin_owners,
+                        &format!("{sec_name}.cs"),
+                        cs_pin,
+                    )?)
+                } else {
+                    None
+                };
+                let af = parse_af(kv, sec_name, 5)?;
+                let freq_hz = parse_opt_u32(kv, sec_name, "freq_hz", 1_000_000)?;
+                if freq_hz == 0 {
+                    return Err(ConfigError::InvalidValue {
+                        section: sec_name.clone(),
+                        key: "freq_hz".into(),
+                        value: "0".into(),
+                    });
+                }
+                let mode_u32 = parse_opt_u32(kv, sec_name, "mode", 0)?;
+                if mode_u32 > 3 {
+                    return Err(ConfigError::InvalidValue {
+                        section: sec_name.clone(),
+                        key: "mode".into(),
+                        value: mode_u32.to_string(),
+                    });
+                }
+                spis.push(SpiSpec {
+                    name: spi_name.to_string(),
+                    peripheral,
+                    sck_port,
+                    sck_num,
+                    miso_port,
+                    miso_num,
+                    mosi_port,
+                    mosi_num,
+                    cs,
+                    af,
+                    freq_hz,
+                    mode: mode_u32 as u8,
+                });
+            } else if let Some(i2c_name) = sec_name.strip_prefix("i2c.") {
+                validate_ident(sec_name, i2c_name)?;
+                let peripheral = get_required(kv, sec_name, "peripheral")?.to_string();
+                let scl_pin = get_required(kv, sec_name, "scl")?;
+                let sda_pin = get_required(kv, sec_name, "sda")?;
+                let (scl_port, scl_num) =
+                    register_pin(&mut pin_owners, &format!("{sec_name}.scl"), scl_pin)?;
+                let (sda_port, sda_num) =
+                    register_pin(&mut pin_owners, &format!("{sec_name}.sda"), sda_pin)?;
+                let af = parse_af(kv, sec_name, 4)?;
+                let freq_hz = parse_opt_u32(kv, sec_name, "freq_hz", 100_000)?;
+                if freq_hz == 0 || freq_hz > 1_000_000 {
+                    return Err(ConfigError::InvalidValue {
+                        section: sec_name.clone(),
+                        key: "freq_hz".into(),
+                        value: freq_hz.to_string(),
+                    });
+                }
+                i2cs.push(I2cSpec {
+                    name: i2c_name.to_string(),
+                    peripheral,
+                    scl_port,
+                    scl_num,
+                    sda_port,
+                    sda_num,
+                    af,
+                    freq_hz,
+                });
+            } else if let Some(part_name) = sec_name.strip_prefix("partition.") {
+                validate_ident(sec_name, part_name)?;
+                let storage = kv
+                    .get("storage")
+                    .cloned()
+                    .unwrap_or_else(|| "internal_flash".into());
+                validate_ident(sec_name, &storage)?;
+                let offset_raw = get_required(kv, sec_name, "offset")?;
+                let offset = parse_u32_dec_or_hex(sec_name, "offset", offset_raw)?;
+                let size_kb = parse_required_u32(kv, sec_name, "size_kb")?;
+                if size_kb == 0 {
+                    return Err(ConfigError::InvalidValue {
+                        section: sec_name.clone(),
+                        key: "size_kb".into(),
+                        value: "0".into(),
+                    });
+                }
+                let size_bytes =
+                    size_kb
+                        .checked_mul(1024)
+                        .ok_or_else(|| ConfigError::InvalidValue {
+                            section: sec_name.clone(),
+                            key: "size_kb".into(),
+                            value: size_kb.to_string(),
+                        })?;
+                let end_offset =
+                    offset
+                        .checked_add(size_bytes)
+                        .ok_or_else(|| ConfigError::InvalidValue {
+                            section: sec_name.clone(),
+                            key: "offset".into(),
+                            value: offset_raw.to_string(),
+                        })?;
+                if storage == "internal_flash" {
+                    let total_flash_bytes = u64::from(flash_kb) * 1024;
+                    if u64::from(end_offset) > total_flash_bytes {
+                        return Err(ConfigError::InvalidValue {
+                            section: sec_name.clone(),
+                            key: "size_kb".into(),
+                            value: format!(
+                                "{size_kb} (offset 0x{offset:08X} + {size_kb}KB exceeds board flash_kb {flash_kb}KB)"
+                            ),
+                        });
+                    }
+                }
+                let read_only = parse_opt_bool(kv, sec_name, "read_only", false)?;
+
+                for existing in &partitions {
+                    if existing.storage == storage {
+                        let ex_start = existing.offset;
+                        let ex_end = ex_start + existing.size_kb * 1024;
+                        if offset < ex_end && ex_start < end_offset {
+                            return Err(ConfigError::PartitionOverlap {
+                                storage: storage.clone(),
+                                first_partition: format!("partition.{}", existing.name),
+                                second_partition: sec_name.clone(),
+                            });
+                        }
+                    }
+                }
+
+                partitions.push(PartitionSpec {
+                    name: part_name.to_string(),
+                    storage,
+                    offset,
+                    size_kb,
+                    read_only,
+                });
+            }
+        }
+
+        Ok(ValidatedBoardSummary {
+            board_name,
+            mcu,
+            arch,
+            flash_origin,
+            flash_kb,
+            ram_origin,
+            ram_kb,
+            kernel,
+            watchdog,
+            gpios,
+            uarts,
+            spis,
+            i2cs,
+            partitions,
+            assigned_pins: pin_owners,
+        })
+    }
+}
+
+impl ValidatedBoardSummary {
+    /// 検証済み設定から、`#![no_std]` 互換かつ型安全な `BoardResources` Rust コードを生成する。
+    pub fn generate_rust_code(&self) -> String {
+        let mut out = String::with_capacity(2048);
+        let _ = writeln!(
+            out,
+            "// @generated by sunshow-config — DO NOT EDIT MANUALLY"
+        );
+        let _ = writeln!(out, "pub const BOARD_NAME: &str = {:?};", self.board_name);
+        let _ = writeln!(out, "pub const MCU_NAME: &str = {:?};", self.mcu);
+        let _ = writeln!(out, "pub const ARCH_NAME: &str = {:?};", self.arch);
+        let _ = writeln!(out, "pub const FLASH_KB: u32 = {};", self.flash_kb);
+        let _ = writeln!(out, "pub const RAM_KB: u32 = {};\n", self.ram_kb);
+
+        let _ = writeln!(out, "pub mod kernel_config {{");
+        let _ = writeln!(out, "    pub const TICK_HZ: u32 = {};", self.kernel.tick_hz);
+        let _ = writeln!(
+            out,
+            "    pub const MAX_TASKS: usize = {};",
+            self.kernel.max_tasks
+        );
+        let _ = writeln!(
+            out,
+            "    pub const MAX_TIMERS: usize = {};",
+            self.kernel.max_timers
+        );
+        let _ = writeln!(
+            out,
+            "    pub const MPU_ENABLED: bool = {};",
+            self.kernel.mpu_enabled
+        );
+        let _ = writeln!(
+            out,
+            "    pub const TICKLESS_IDLE: bool = {};",
+            self.kernel.tickless_idle
+        );
+        let _ = writeln!(
+            out,
+            "    pub const HEAP_BYTES: usize = {};",
+            self.kernel.heap_bytes
+        );
+        let _ = writeln!(out, "}}\n");
+
+        let _ = writeln!(out, "pub mod watchdog_config {{");
+        let _ = writeln!(
+            out,
+            "    pub const ENABLED: bool = {};",
+            self.watchdog.enabled
+        );
+        let _ = writeln!(
+            out,
+            "    pub const HW_TIMEOUT_MS: u32 = {};",
+            self.watchdog.hw_timeout_ms
+        );
+        let _ = writeln!(
+            out,
+            "    pub const TASK_DEFAULT_TIMEOUT_TICKS: u64 = {};",
+            self.watchdog.task_default_timeout_ticks
+        );
+        let _ = writeln!(out, "}}\n");
+
+        let _ = writeln!(out, "pub mod partitions {{");
+        for p in &self.partitions {
+            let size_bytes = p.size_kb * 1024;
+            let _ = writeln!(out, "    pub mod {} {{", p.name);
+            let _ = writeln!(out, "        pub const STORAGE: &str = {:?};", p.storage);
+            let _ = writeln!(out, "        pub const OFFSET: u32 = 0x{:08X};", p.offset);
+            let _ = writeln!(out, "        pub const SIZE_KB: u32 = {};", p.size_kb);
+            let _ = writeln!(out, "        pub const SIZE_BYTES: u32 = {};", size_bytes);
+            let _ = writeln!(out, "        pub const READ_ONLY: bool = {};", p.read_only);
+            let _ = writeln!(out, "    }}");
+        }
+        let _ = writeln!(out, "}}\n");
+
+        // GPIO 構造体定義
+        let _ = writeln!(out, "pub struct BoardGpio {{");
+        for g in &self.gpios {
+            let mode_ty = match g.mode {
+                GpioModeSpec::OutputPushPull => "::sunshow_hal::OutputPushPull",
+                GpioModeSpec::OutputOpenDrain => "::sunshow_hal::OutputOpenDrain",
+                GpioModeSpec::Input => "::sunshow_hal::Input",
+            };
+            let _ = writeln!(
+                out,
+                "    pub {}: ::sunshow_hal::Pin<{:?}, {}, {mode_ty}>,",
+                g.name, g.port, g.pin_num
+            );
+        }
+        let _ = writeln!(out, "}}\n");
+
+        // UART ごとのリソース構造体定義
+        for u in &self.uarts {
+            let struct_name = format!("Uart{}Resources", to_pascal_case(&u.name));
+            let _ = writeln!(out, "pub struct {struct_name} {{");
+            let _ = writeln!(
+                out,
+                "    pub tx: ::sunshow_hal::Pin<{:?}, {}, ::sunshow_hal::Alternate<{}>>,",
+                u.tx_port, u.tx_num, u.af
+            );
+            let _ = writeln!(
+                out,
+                "    pub rx: ::sunshow_hal::Pin<{:?}, {}, ::sunshow_hal::Alternate<{}>>,",
+                u.rx_port, u.rx_num, u.af
+            );
+            let _ = writeln!(out, "    pub baudrate: u32,");
+            let _ = writeln!(out, "    pub peripheral: &'static str,");
+            let _ = writeln!(out, "}}\n");
+            let _ = writeln!(out, "impl {struct_name} {{");
+            let _ = writeln!(out, "    pub const AF: u8 = {};", u.af);
+            let _ = writeln!(out, "    pub const BAUDRATE: u32 = {};", u.baudrate);
+            let _ = writeln!(out, "    pub const IRQN: Option<u8> = {:?};", u.irqn);
+            let _ = writeln!(out, "    pub const TX_BUF_BYTES: usize = {};", u.tx_buf_bytes);
+            let _ = writeln!(out, "    pub const RX_BUF_BYTES: usize = {};", u.rx_buf_bytes);
+            let _ = writeln!(out, "}}\n");
+        }
+
+        let _ = writeln!(out, "pub struct BoardUarts {{");
+        for u in &self.uarts {
+            let struct_name = format!("Uart{}Resources", to_pascal_case(&u.name));
+            let _ = writeln!(out, "    pub {}: {struct_name},", u.name);
+        }
+        let _ = writeln!(out, "}}\n");
+
+        // SPI ごとのリソース構造体定義
+        for s in &self.spis {
+            let struct_name = format!("Spi{}Resources", to_pascal_case(&s.name));
+            let _ = writeln!(out, "pub struct {struct_name} {{");
+            let _ = writeln!(
+                out,
+                "    pub sck: ::sunshow_hal::Pin<{:?}, {}, ::sunshow_hal::Alternate<{}>>,",
+                s.sck_port, s.sck_num, s.af
+            );
+            let _ = writeln!(
+                out,
+                "    pub miso: ::sunshow_hal::Pin<{:?}, {}, ::sunshow_hal::Alternate<{}>>,",
+                s.miso_port, s.miso_num, s.af
+            );
+            let _ = writeln!(
+                out,
+                "    pub mosi: ::sunshow_hal::Pin<{:?}, {}, ::sunshow_hal::Alternate<{}>>,",
+                s.mosi_port, s.mosi_num, s.af
+            );
+            if let Some((cs_port, cs_num)) = s.cs {
+                let _ = writeln!(
+                    out,
+                    "    pub cs: ::sunshow_hal::Pin<{:?}, {}, ::sunshow_hal::OutputPushPull>,",
+                    cs_port, cs_num
+                );
+            }
+            let _ = writeln!(out, "    pub freq_hz: u32,");
+            let _ = writeln!(out, "    pub mode: ::sunshow_hal::SpiMode,");
+            let _ = writeln!(out, "    pub peripheral: &'static str,");
+            let _ = writeln!(out, "}}\n");
+            let _ = writeln!(out, "impl {struct_name} {{");
+            let _ = writeln!(out, "    pub const AF: u8 = {};", s.af);
+            let _ = writeln!(out, "    pub const FREQ_HZ: u32 = {};", s.freq_hz);
+            let _ = writeln!(out, "}}\n");
+        }
+
+        let _ = writeln!(out, "pub struct BoardSpis {{");
+        for s in &self.spis {
+            let struct_name = format!("Spi{}Resources", to_pascal_case(&s.name));
+            let _ = writeln!(out, "    pub {}: {struct_name},", s.name);
+        }
+        let _ = writeln!(out, "}}\n");
+
+        // I2C ごとのリソース構造体定義（オープンドレイン AF 型を自動適用）
+        for i in &self.i2cs {
+            let struct_name = format!("I2c{}Resources", to_pascal_case(&i.name));
+            let _ = writeln!(out, "pub struct {struct_name} {{");
+            let _ = writeln!(
+                out,
+                "    pub scl: ::sunshow_hal::Pin<{:?}, {}, ::sunshow_hal::AlternateOpenDrain<{}>>,",
+                i.scl_port, i.scl_num, i.af
+            );
+            let _ = writeln!(
+                out,
+                "    pub sda: ::sunshow_hal::Pin<{:?}, {}, ::sunshow_hal::AlternateOpenDrain<{}>>,",
+                i.sda_port, i.sda_num, i.af
+            );
+            let _ = writeln!(out, "    pub freq_hz: u32,");
+            let _ = writeln!(out, "    pub peripheral: &'static str,");
+            let _ = writeln!(out, "}}\n");
+            let _ = writeln!(out, "impl {struct_name} {{");
+            let _ = writeln!(out, "    pub const AF: u8 = {};", i.af);
+            let _ = writeln!(out, "    pub const FREQ_HZ: u32 = {};", i.freq_hz);
+            let _ = writeln!(out, "}}\n");
+        }
+
+        let _ = writeln!(out, "pub struct BoardI2cs {{");
+        for i in &self.i2cs {
+            let struct_name = format!("I2c{}Resources", to_pascal_case(&i.name));
+            let _ = writeln!(out, "    pub {}: {struct_name},", i.name);
+        }
+        let _ = writeln!(out, "}}\n");
+
+        // BoardResources シングルトン取得（二重初期化を型とアトミックフラグで防止）
+        let _ = writeln!(out, "pub struct BoardResources {{");
+        let _ = writeln!(out, "    pub gpio: BoardGpio,");
+        let _ = writeln!(out, "    pub uart: BoardUarts,");
+        let _ = writeln!(out, "    pub spi: BoardSpis,");
+        let _ = writeln!(out, "    pub i2c: BoardI2cs,");
+        let _ = writeln!(out, "}}\n");
+
+        let _ = writeln!(
+            out,
+            "static BOARD_TAKEN: ::core::sync::atomic::AtomicBool = ::core::sync::atomic::AtomicBool::new(false);\n"
+        );
+        let _ = writeln!(out, "impl BoardResources {{");
+        let _ = writeln!(
+            out,
+            "    /// ボード全体のペリフェラル・ピン所有権を単一取得する（2回目以降は `Err(HalError::BusBusy)`）。"
+        );
+        let _ = writeln!(
+            out,
+            "    pub fn take() -> Result<Self, ::sunshow_hal::HalError> {{"
+        );
+        let _ = writeln!(
+            out,
+            "        if ::sunshow_arch::atomic_swap_bool(&BOARD_TAKEN, true) {{"
+        );
+        let _ = writeln!(
+            out,
+            "            return Err(::sunshow_hal::HalError::BusBusy);"
+        );
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "        // SAFETY: BOARD_TAKEN によりシステム内で1度だけ生成され、ピン競合は sunshow-config で事前検証済み。");
+        let _ = writeln!(out, "        unsafe {{");
+        let _ = writeln!(out, "            Ok(Self {{");
+        let _ = writeln!(out, "                gpio: BoardGpio {{");
+        for g in &self.gpios {
+            let conv = match g.mode {
+                GpioModeSpec::OutputPushPull => "into_push_pull_output()",
+                GpioModeSpec::OutputOpenDrain => "into_open_drain_output()",
+                GpioModeSpec::Input => "into_input()",
+            };
+            let _ = writeln!(
+                out,
+                "                    {}: ::sunshow_hal::Pin::<{:?}, {}>::summon().{conv},",
+                g.name, g.port, g.pin_num
+            );
+        }
+        let _ = writeln!(out, "                }},");
+        let _ = writeln!(out, "                uart: BoardUarts {{");
+        for u in &self.uarts {
+            let struct_name = format!("Uart{}Resources", to_pascal_case(&u.name));
+            let _ = writeln!(out, "                    {}: {struct_name} {{", u.name);
+            let _ = writeln!(
+                out,
+                "                        tx: ::sunshow_hal::Pin::<{:?}, {}>::summon().into_alternate::<{}>(),",
+                u.tx_port, u.tx_num, u.af
+            );
+            let _ = writeln!(
+                out,
+                "                        rx: ::sunshow_hal::Pin::<{:?}, {}>::summon().into_alternate::<{}>(),",
+                u.rx_port, u.rx_num, u.af
+            );
+            let _ = writeln!(out, "                        baudrate: {},", u.baudrate);
+            let _ = writeln!(
+                out,
+                "                        peripheral: {:?},",
+                u.peripheral
+            );
+            let _ = writeln!(out, "                    }},");
+        }
+        let _ = writeln!(out, "                }},");
+        let _ = writeln!(out, "                spi: BoardSpis {{");
+        for s in &self.spis {
+            let struct_name = format!("Spi{}Resources", to_pascal_case(&s.name));
+            let mode_expr = match s.mode {
+                0 => "::sunshow_hal::SpiMode::Mode0",
+                1 => "::sunshow_hal::SpiMode::Mode1",
+                2 => "::sunshow_hal::SpiMode::Mode2",
+                _ => "::sunshow_hal::SpiMode::Mode3",
+            };
+            let _ = writeln!(out, "                    {}: {struct_name} {{", s.name);
+            let _ = writeln!(
+                out,
+                "                        sck: ::sunshow_hal::Pin::<{:?}, {}>::summon().into_alternate::<{}>(),",
+                s.sck_port, s.sck_num, s.af
+            );
+            let _ = writeln!(
+                out,
+                "                        miso: ::sunshow_hal::Pin::<{:?}, {}>::summon().into_alternate::<{}>(),",
+                s.miso_port, s.miso_num, s.af
+            );
+            let _ = writeln!(
+                out,
+                "                        mosi: ::sunshow_hal::Pin::<{:?}, {}>::summon().into_alternate::<{}>(),",
+                s.mosi_port, s.mosi_num, s.af
+            );
+            if let Some((cs_port, cs_num)) = s.cs {
+                let _ = writeln!(
+                    out,
+                    "                        cs: ::sunshow_hal::Pin::<{:?}, {}>::summon().into_push_pull_output(),",
+                    cs_port, cs_num
+                );
+            }
+            let _ = writeln!(out, "                        freq_hz: {},", s.freq_hz);
+            let _ = writeln!(out, "                        mode: {mode_expr},");
+            let _ = writeln!(
+                out,
+                "                        peripheral: {:?},",
+                s.peripheral
+            );
+            let _ = writeln!(out, "                    }},");
+        }
+        let _ = writeln!(out, "                }},");
+        let _ = writeln!(out, "                i2c: BoardI2cs {{");
+        for i in &self.i2cs {
+            let struct_name = format!("I2c{}Resources", to_pascal_case(&i.name));
+            let _ = writeln!(out, "                    {}: {struct_name} {{", i.name);
+            let _ = writeln!(
+                out,
+                "                        scl: ::sunshow_hal::Pin::<{:?}, {}>::summon().into_alternate_open_drain::<{}>(),",
+                i.scl_port, i.scl_num, i.af
+            );
+            let _ = writeln!(
+                out,
+                "                        sda: ::sunshow_hal::Pin::<{:?}, {}>::summon().into_alternate_open_drain::<{}>(),",
+                i.sda_port, i.sda_num, i.af
+            );
+            let _ = writeln!(out, "                        freq_hz: {},", i.freq_hz);
+            let _ = writeln!(
+                out,
+                "                        peripheral: {:?},",
+                i.peripheral
+            );
+            let _ = writeln!(out, "                    }},");
+        }
+        let _ = writeln!(out, "                }},");
+        let _ = writeln!(out, "            }})");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}");
+
+        out
+    }
+
+    /// Cortex-M リンカスクリプト用の `memory.x` 定義をボード仕様から自動生成する。
+    pub fn generate_memory_x(&self) -> String {
+        format!(
+            "/* @generated by sunshow-config for {} ({}) */\nMEMORY\n{{\n  FLASH : ORIGIN = {}, LENGTH = {}K\n  RAM   : ORIGIN = {}, LENGTH = {}K\n}}\n",
+            self.board_name,
+            self.mcu,
+            self.flash_origin,
+            self.flash_kb,
+            self.ram_origin,
+            self.ram_kb
+        )
+    }
+
+    /// Cortex-M ベアメタル起動用の最小リンカスクリプト（`sunshow_link.x`）を生成する。
+    /// `.uninit` セクションを `.bss` ゼロクリア対象から分離し、リセットを跨ぐ `CrashRecord` 保持に対応する。
+    pub fn generate_cortex_m_linker_script(&self) -> String {
+        "\
+INCLUDE memory.x
+
+ENTRY(Reset);
+EXTERN(Reset);
+EXTERN(VECTOR_TABLE);
+
+_stack_start = ORIGIN(RAM) + LENGTH(RAM);
+
+SECTIONS
+{
+  .vector_table ORIGIN(FLASH) :
+  {
+    KEEP(*(.vector_table));
+  } > FLASH
+
+  .text :
+  {
+    *(.text .text.*);
+    . = ALIGN(4);
+  } > FLASH
+
+  .rodata : ALIGN(4)
+  {
+    *(.rodata .rodata.*);
+    . = ALIGN(4);
+  } > FLASH
+
+  .data : ALIGN(4)
+  {
+    _sdata = .;
+    *(.data .data.*);
+    . = ALIGN(4);
+    _edata = .;
+  } > RAM AT > FLASH
+
+  _sidata = LOADADDR(.data);
+
+  .bss (NOLOAD) : ALIGN(4)
+  {
+    _sbss = .;
+    *(.bss .bss.*);
+    *(COMMON);
+    . = ALIGN(4);
+    _ebss = .;
+  } > RAM
+
+  .uninit (NOLOAD) : ALIGN(4)
+  {
+    _suninit = .;
+    *(.uninit .uninit.*);
+    . = ALIGN(4);
+    _euninit = .;
+  } > RAM
+
+  /DISCARD/ :
+  {
+    *(.ARM.exidx .ARM.exidx.*);
+    *(.ARM.extab .ARM.extab.*);
+  }
+}
+"
+        .into()
+    }
+}
+
+/// OS 標準同梱の汎用評価ボード定義（`board.toml`）を名前で解決して返す。
+/// 外部リポジトリから `sunshow-config` を Git 依存で利用する場合でも、`boards/` ディレクトリをコピーせずに
+/// 標準評価ボード名（`"qemu_mps2_an505"`, `"nucleo_f446re"` 等）を直接指定できる。
+pub fn builtin_board_toml(board_name: &str) -> Option<&'static str> {
+    match board_name {
+        "nucleo_f401re" => Some(include_str!("../../../boards/nucleo_f401re/board.toml")),
+        "nucleo_f446re" => Some(include_str!("../../../boards/nucleo_f446re/board.toml")),
+        "nucleo_u5a5zj_q" => Some(include_str!("../../../boards/nucleo_u5a5zj_q/board.toml")),
+        "qemu_mps2_an505" => Some(include_str!("../../../boards/qemu_mps2_an505/board.toml")),
+        _ => None,
+    }
+}
+
+/// アプリケーションの `build.rs` から 1 行で呼び出せる設定検証・型安全 Rust コード＆リンカスクリプト生成ヘルパ。
+///
+/// - `board_or_path`: 標準ボード名（例: `"qemu_mps2_an505"`, `"nucleo_f446re"`）または
+///   アプリパッケージからの相対 TOML パス（例: `"custom_board.toml"`）。
+/// - `overlay_rel_path`: 上書き合成する Overlay TOML の相対パス（例: `Some("app.overlay.toml")`、不要なら `None`）。
+pub fn build_firmware_config(board_or_path: &str, overlay_rel_path: Option<&str>) {
+    use std::env;
+    use std::fs;
+    use std::path::PathBuf;
+
+    let manifest_dir = PathBuf::from(
+        env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set by Cargo"),
+    );
+
+    let base_text = if let Some(embedded) = builtin_board_toml(board_or_path) {
+        embedded.to_string()
+    } else {
+        let custom_path = manifest_dir.join(board_or_path);
+        println!("cargo:rerun-if-changed={}", custom_path.display());
+        fs::read_to_string(&custom_path).unwrap_or_else(|e| {
+            panic!(
+                "failed to read board config `{}` (not a built-in board name and file read failed): {e}",
+                custom_path.display()
+            )
+        })
+    };
+
+    let mut cfg = RawConfig::parse_toml(&base_text)
+        .unwrap_or_else(|e| panic!("base board TOML error ({board_or_path}): {e}"));
+
+    if let Some(rel) = overlay_rel_path {
+        let overlay_path = manifest_dir.join(rel);
+        println!("cargo:rerun-if-changed={}", overlay_path.display());
+        let overlay_text = fs::read_to_string(&overlay_path).unwrap_or_else(|e| {
+            panic!(
+                "failed to read overlay TOML `{}`: {e}",
+                overlay_path.display()
+            )
+        });
+        let overlay = RawConfig::parse_toml(&overlay_text)
+            .unwrap_or_else(|e| panic!("overlay TOML error ({rel}): {e}"));
+        cfg.apply_overlay(&overlay);
+    }
+
+    let validated = cfg
+        .validate()
+        .unwrap_or_else(|e| panic!("sunshow-config board validation failed: {e}"));
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
+    fs::write(out_dir.join("board_gen.rs"), validated.generate_rust_code())
+        .expect("write OUT_DIR/board_gen.rs");
+    fs::write(out_dir.join("memory.x"), validated.generate_memory_x())
+        .expect("write OUT_DIR/memory.x");
+    fs::write(
+        out_dir.join("sunshow_link.x"),
+        validated.generate_cortex_m_linker_script(),
+    )
+    .expect("write OUT_DIR/sunshow_link.x");
+
+    println!("cargo:rustc-link-search={}", out_dir.display());
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("arm") {
+        println!("cargo:rustc-link-arg-bins=-Tsunshow_link.x");
+        println!("cargo:rustc-link-arg-bins=--nmagic");
+    }
+}
+
+fn get_required<'a>(
+    kv: &'a BTreeMap<String, String>,
+    section: &str,
+    key: &str,
+) -> Result<&'a str, ConfigError> {
+    kv.get(key)
+        .map(String::as_str)
+        .ok_or_else(|| ConfigError::MissingField {
+            section: section.into(),
+            key: key.into(),
+        })
+}
+
+fn parse_opt_hex_addr(
+    kv: &BTreeMap<String, String>,
+    section: &str,
+    key: &str,
+    default: &str,
+) -> Result<String, ConfigError> {
+    let Some(raw) = kv.get(key) else {
+        return Ok(default.to_string());
+    };
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .ok_or_else(|| ConfigError::InvalidValue {
+            section: section.into(),
+            key: key.into(),
+            value: raw.clone(),
+        })?;
+    if hex.is_empty() || hex.len() > 8 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(ConfigError::InvalidValue {
+            section: section.into(),
+            key: key.into(),
+            value: raw.clone(),
+        });
+    }
+    Ok(format!("0x{}", hex.to_ascii_uppercase()))
+}
+
+fn parse_opt_u32(
+    kv: &BTreeMap<String, String>,
+    section: &str,
+    key: &str,
+    default: u32,
+) -> Result<u32, ConfigError> {
+    let Some(raw) = kv.get(key) else {
+        return Ok(default);
+    };
+    raw.parse::<u32>().map_err(|_| ConfigError::InvalidValue {
+        section: section.into(),
+        key: key.into(),
+        value: raw.clone(),
+    })
+}
+
+fn parse_required_u32(
+    kv: &BTreeMap<String, String>,
+    section: &str,
+    key: &str,
+) -> Result<u32, ConfigError> {
+    let raw = get_required(kv, section, key)?;
+    raw.parse::<u32>().map_err(|_| ConfigError::InvalidValue {
+        section: section.into(),
+        key: key.into(),
+        value: raw.to_string(),
+    })
+}
+
+fn parse_u32_dec_or_hex(section: &str, key: &str, raw: &str) -> Result<u32, ConfigError> {
+    let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
+    if let Some(hex) = cleaned
+        .strip_prefix("0x")
+        .or_else(|| cleaned.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).map_err(|_| ConfigError::InvalidValue {
+            section: section.into(),
+            key: key.into(),
+            value: raw.to_string(),
+        })
+    } else {
+        cleaned.parse::<u32>().map_err(|_| ConfigError::InvalidValue {
+            section: section.into(),
+            key: key.into(),
+            value: raw.to_string(),
+        })
+    }
+}
+
+fn parse_opt_bool(
+    kv: &BTreeMap<String, String>,
+    section: &str,
+    key: &str,
+    default: bool,
+) -> Result<bool, ConfigError> {
+    let Some(raw) = kv.get(key) else {
+        return Ok(default);
+    };
+    match raw.as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(ConfigError::InvalidValue {
+            section: section.into(),
+            key: key.into(),
+            value: raw.clone(),
+        }),
+    }
+}
+
+fn parse_af(
+    kv: &BTreeMap<String, String>,
+    section: &str,
+    default: u8,
+) -> Result<u8, ConfigError> {
+    let af_u32 = parse_opt_u32(kv, section, "af", default as u32)?;
+    if af_u32 > 15 {
+        return Err(ConfigError::InvalidValue {
+            section: section.into(),
+            key: "af".into(),
+            value: af_u32.to_string(),
+        });
+    }
+    Ok(af_u32 as u8)
+}
+
+fn parse_opt_irqn(
+    kv: &BTreeMap<String, String>,
+    section: &str,
+) -> Result<Option<u8>, ConfigError> {
+    let Some(raw) = kv.get("irqn") else {
+        return Ok(None);
+    };
+    let val = raw.parse::<u32>().map_err(|_| ConfigError::InvalidValue {
+        section: section.into(),
+        key: "irqn".into(),
+        value: raw.clone(),
+    })?;
+    if val >= 96 {
+        return Err(ConfigError::InvalidValue {
+            section: section.into(),
+            key: "irqn".into(),
+            value: raw.clone(),
+        });
+    }
+    Ok(Some(val as u8))
+}
+
+fn validate_ident(section: &str, name: &str) -> Result<(), ConfigError> {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return Err(ConfigError::InvalidIdentifier {
+            section: section.into(),
+            name: name.into(),
+        });
+    };
+    if !(first.is_ascii_lowercase() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(ConfigError::InvalidIdentifier {
+            section: section.into(),
+            name: name.into(),
+        });
+    }
+    Ok(())
+}
+
+fn to_pascal_case(snake: &str) -> String {
+    let mut out = String::with_capacity(snake.len());
+    for part in snake.split('_') {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            for c in chars {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+fn register_pin(
+    pin_owners: &mut BTreeMap<String, String>,
+    owner: &str,
+    pin: &str,
+) -> Result<(char, u8), ConfigError> {
+    let Some((port, num)) = parse_pin_name(pin) else {
+        return Err(ConfigError::InvalidPinFormat {
+            owner: owner.into(),
+            pin: pin.into(),
+        });
+    };
+    if let Some(existing_owner) = pin_owners.get(pin) {
+        return Err(ConfigError::PinConflict {
+            pin: pin.into(),
+            first_owner: existing_owner.clone(),
+            second_owner: owner.into(),
+        });
+    }
+    pin_owners.insert(pin.into(), owner.into());
+    Ok((port, num))
+}
+
+fn parse_pin_name(pin: &str) -> Option<(char, u8)> {
+    let bytes = pin.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b'P' || !bytes[1].is_ascii_uppercase() {
+        return None;
+    }
+    let num = pin[2..].parse::<u8>().ok()?;
+    if num <= 31 {
+        Some((bytes[1] as char, num))
+    } else {
+        None
+    }
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    for (idx, ch) in line.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == '#' && !in_quotes {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn unquote(val: &str) -> &str {
+    if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+        &val[1..val.len() - 1]
+    } else {
+        val
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE_TOML: &str = r#"
+[board]
+name = "nucleo_f401re"
+mcu = "STM32F401RE"
+arch = "armv7em"
+flash_kb = 512
+ram_kb = 96
+
+[kernel]
+tick_hz = 1000
+max_tasks = 8
+
+[gpio.user_led]
+pin = "PA5"
+mode = "output_push_pull"
+
+[uart.console]
+peripheral = "USART2"
+tx = "PA2"
+rx = "PA3"
+baudrate = 115200
+"#;
+
+    #[test]
+    fn overlay_merge_and_pin_conflict_detection() {
+        let mut cfg = RawConfig::parse_toml(BASE_TOML).unwrap();
+        let summary = cfg.validate().unwrap();
+        assert_eq!(summary.board_name, "nucleo_f401re");
+        assert_eq!(summary.assigned_pins.len(), 3);
+
+        let bad_overlay = RawConfig::parse_toml(
+            r#"
+[gpio.aux_pin]
+pin = "PA2"
+"#,
+        )
+        .unwrap();
+        cfg.apply_overlay(&bad_overlay);
+        assert_eq!(
+            cfg.validate(),
+            Err(ConfigError::PinConflict {
+                pin: "PA2".into(),
+                first_owner: "gpio.aux_pin".into(),
+                second_owner: "uart.console.tx".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn rust_code_and_memory_x_generation() {
+        let mut cfg = RawConfig::parse_toml(BASE_TOML).unwrap();
+        let valid_overlay = RawConfig::parse_toml(
+            r#"
+[kernel]
+max_tasks = 6
+
+[gpio.status_out]
+pin = "PC6"
+mode = "output_push_pull"
+"#,
+        )
+        .unwrap();
+        cfg.apply_overlay(&valid_overlay);
+
+        let validated = cfg.validate().unwrap();
+        assert_eq!(validated.kernel.max_tasks, 6);
+        assert_eq!(validated.gpios.len(), 2);
+
+        let code = validated.generate_rust_code();
+        assert!(code.contains("pub const BOARD_NAME: &str = \"nucleo_f401re\";"));
+        assert!(code.contains("pub const MAX_TASKS: usize = 6;"));
+        assert!(code.contains("pub status_out: ::sunshow_hal::Pin<'C', 6, ::sunshow_hal::OutputPushPull>,"));
+        assert!(code.contains("pub console: UartConsoleResources,"));
+
+        let mem_x = validated.generate_memory_x();
+        assert!(mem_x.contains("ORIGIN = 0x08000000, LENGTH = 512K"));
+        assert!(mem_x.contains("ORIGIN = 0x20000000, LENGTH = 96K"));
+
+        // QEMU MPS2-AN505 等のカスタムオリジン指定も正しく生成されることを検証
+        let custom_origin_toml = r#"
+[board]
+name = "qemu_mps2_an505"
+mcu = "IOTKIT_CM33"
+arch = "armv8m.main"
+flash_origin = "0x10000000"
+flash_kb = 512
+ram_origin = "0x38000000"
+ram_kb = 256
+"#;
+        let an505 = RawConfig::parse_toml(custom_origin_toml)
+            .unwrap()
+            .validate()
+            .unwrap();
+        let an505_mem_x = an505.generate_memory_x();
+        assert!(an505_mem_x.contains("FLASH : ORIGIN = 0x10000000, LENGTH = 512K"));
+        assert!(an505_mem_x.contains("RAM   : ORIGIN = 0x38000000, LENGTH = 256K"));
+    }
+
+    #[test]
+    fn all_builtin_boards_parse_and_validate() {
+        for name in [
+            "nucleo_f401re",
+            "nucleo_f446re",
+            "nucleo_u5a5zj_q",
+            "qemu_mps2_an505",
+        ] {
+            let toml_str = builtin_board_toml(name).expect("built-in board exists");
+            let summary = RawConfig::parse_toml(toml_str).unwrap().validate().unwrap();
+            assert_eq!(summary.board_name, name);
+        }
+        assert!(builtin_board_toml("nonexistent_board").is_none());
+    }
+
+    #[test]
+    fn spi_i2c_open_drain_watchdog_tickless_and_disabled_overlay_codegen() {
+        let mut cfg = RawConfig::parse_toml(BASE_TOML).unwrap();
+        let full_overlay = RawConfig::parse_toml(
+            r#"
+[kernel]
+max_timers = 12
+tickless_idle = true
+
+[watchdog]
+enabled = true
+hw_timeout_ms = 1500
+task_default_timeout_ticks = 300
+
+# 既存の PA5 (user_led) を disabled にして SPI1 SCK へ再割り当て可能であることを検証
+[gpio.user_led]
+status = "disabled"
+
+[gpio.alarm_od]
+pin = "PC8"
+mode = "output_open_drain"
+irq_edge = "falling"
+irqn = 23
+
+[spi.ext_flash]
+peripheral = "SPI1"
+sck = "PA5"
+miso = "PA6"
+mosi = "PA7"
+cs = "PA4"
+af = 5
+freq_hz = 4000000
+mode = 3
+
+[i2c.env_sensors]
+peripheral = "I2C1"
+scl = "PB8"
+sda = "PB9"
+af = 4
+freq_hz = 400000
+"#,
+        )
+        .unwrap();
+        cfg.apply_overlay(&full_overlay);
+
+        let summary = cfg.validate().unwrap();
+        assert_eq!(summary.kernel.max_timers, 12);
+        assert!(summary.kernel.tickless_idle);
+        assert!(summary.watchdog.enabled);
+        assert_eq!(summary.watchdog.hw_timeout_ms, 1500);
+        assert_eq!(summary.spis.len(), 1);
+        assert_eq!(summary.i2cs.len(), 1);
+        assert_eq!(summary.gpios.len(), 1);
+        assert_eq!(summary.gpios[0].mode, GpioModeSpec::OutputOpenDrain);
+        assert_eq!(summary.gpios[0].irq_edge, GpioIrqEdgeSpec::Falling);
+        assert_eq!(summary.gpios[0].irqn, Some(23));
+
+        let code = summary.generate_rust_code();
+        assert!(code.contains("pub const MAX_TIMERS: usize = 12;"));
+        assert!(code.contains("pub const TICKLESS_IDLE: bool = true;"));
+        assert!(code.contains("pub const HW_TIMEOUT_MS: u32 = 1500;"));
+        assert!(code.contains("pub ext_flash: SpiExtFlashResources,"));
+        assert!(code.contains("mode: ::sunshow_hal::SpiMode::Mode3,"));
+        assert!(code.contains("pub cs: ::sunshow_hal::Pin<'A', 4, ::sunshow_hal::OutputPushPull>,"));
+        assert!(code.contains(
+            "pub scl: ::sunshow_hal::Pin<'B', 8, ::sunshow_hal::AlternateOpenDrain<4>>,"
+        ));
+        assert!(code.contains(".into_alternate_open_drain::<4>()"));
+        assert!(code.contains(".into_open_drain_output()"));
+
+        // SPI と I2C 間のピン競合も正確に検出されること
+        let conflict_ov = RawConfig::parse_toml(
+            r#"
+[i2c.bad_bus]
+peripheral = "I2C2"
+scl = "PA7"
+sda = "PB3"
+"#,
+        )
+        .unwrap();
+        cfg.apply_overlay(&conflict_ov);
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::PinConflict { ref pin, .. }) if pin == "PA7"
+        ));
+    }
+
+    #[test]
+    fn flash_partition_codegen_overlap_and_bounds_detection() {
+        let mut cfg = RawConfig::parse_toml(BASE_TOML).unwrap();
+        let part_overlay = RawConfig::parse_toml(
+            r#"
+[partition.bootloader]
+offset = "0x00000000"
+size_kb = 32
+read_only = true
+
+[partition.slot_a]
+offset = "0x00008000"
+size_kb = 192
+
+[partition.slot_b]
+offset = "0x00038000"
+size_kb = 192
+
+[partition.nvs_storage]
+offset = "0x00068000"
+size_kb = 64
+
+# 外部 SPI Flash 上のパーティションは別 storage 空間なので offset 0x0 でも競合しない
+[partition.ext_ring_log]
+storage = "ext_spi_flash"
+offset = "0x00000000"
+size_kb = 256
+"#,
+        )
+        .unwrap();
+        cfg.apply_overlay(&part_overlay);
+        let summary = cfg.validate().unwrap();
+        assert_eq!(summary.partitions.len(), 5);
+
+        let code = summary.generate_rust_code();
+        assert!(code.contains("pub mod partitions {"));
+        assert!(code.contains("pub mod slot_a {"));
+        assert!(code.contains("pub const OFFSET: u32 = 0x00008000;"));
+        assert!(code.contains("pub const SIZE_BYTES: u32 = 196608;"));
+        assert!(code.contains("pub const READ_ONLY: bool = true;"));
+
+        // 同一 storage 空間内のアドレス重複はビルド時エラーで遮断されること
+        let mut overlap_cfg = cfg.clone();
+        overlap_cfg.apply_overlay(
+            &RawConfig::parse_toml(
+                r#"
+[partition.bad_overlap]
+offset = "0x00030000"
+size_kb = 64
+"#,
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            overlap_cfg.validate(),
+            Err(ConfigError::PartitionOverlap {
+                ref storage,
+                ref first_partition,
+                ref second_partition,
+            }) if storage == "internal_flash"
+                && first_partition == "partition.bad_overlap"
+                && second_partition == "partition.slot_a"
+        ));
+
+        // 内蔵 Flash 容量 (512 KB = 0x00080000) を超えるパーティションもビルド時に遮断されること
+        let mut oob_cfg = cfg;
+        oob_cfg.apply_overlay(
+            &RawConfig::parse_toml(
+                r#"
+[partition.too_large]
+offset = "0x00078000"
+size_kb = 64
+"#,
+            )
+            .unwrap(),
+        );
+        assert!(matches!(
+            oob_cfg.validate(),
+            Err(ConfigError::InvalidValue { ref section, .. }) if section == "partition.too_large"
+        ));
+    }
+}

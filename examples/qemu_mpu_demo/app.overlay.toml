@@ -1,0 +1,12 @@
+# QEMU MPS2-AN505 MPU 隔離＆フォルト復旧デモ用アプリケーション Overlay
+
+[kernel]
+tick_hz = 1000
+max_tasks = 6
+mpu_enabled = true
+heap_bytes = 0
+
+[gpio.fault_indicator]
+pin = "PA6"
+mode = "output_push_pull"
+active = "high"

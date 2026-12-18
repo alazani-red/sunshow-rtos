@@ -1,0 +1,31 @@
+# Arm MPS2+ AN505 (Cortex-M33 / IoT Kit, QEMU `-machine mps2-an505`) 汎用評価ボード定義
+# 実機ボードなしで ARMv8-M プリエンプティブ実行・PMSAv8 MPU 隔離・PSPLIM・Interactive Shell を検証可能
+
+[board]
+name = "qemu_mps2_an505"
+mcu = "IOTKIT_CM33"
+arch = "armv8m.main"
+flash_origin = "0x10000000"
+flash_kb = 512
+ram_origin = "0x38000000"
+ram_kb = 256
+
+[kernel]
+tick_hz = 1000
+max_tasks = 8
+max_timers = 8
+mpu_enabled = true
+tickless_idle = true
+heap_bytes = 0
+
+[gpio.user_led]
+pin = "PA5"
+mode = "output_push_pull"
+active = "high"
+
+[uart.console]
+peripheral = "CMSDK_UART0"
+tx = "PA0"
+rx = "PA1"
+af = 1
+baudrate = 115200

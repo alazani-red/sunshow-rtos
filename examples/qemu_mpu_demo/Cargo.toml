@@ -1,0 +1,33 @@
+[package]
+name = "sunshow-qemu-mpu-demo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "ARMv8-M QEMU (mps2-an505) interactive & CI-verifiable demo of preemptive scheduling, MPU isolation, PSPLIM, and fault recovery"
+
+[[bin]]
+name = "qemu_an505_fw"
+path = "src/bin/qemu_an505_fw.rs"
+required-features = ["bare-metal"]
+test = false
+bench = false
+
+[features]
+default = []
+bare-metal = ["sunshow-arch/mpu"]
+auto-selftest = ["bare-metal"]
+
+[dependencies]
+sunshow-arch = { path = "../../crates/sunshow-arch" }
+sunshow-hal = { path = "../../crates/sunshow-hal" }
+sunshow-kernel = { path = "../../crates/sunshow-kernel" }
+sunshow-mps2 = { path = "../../crates/sunshow-mps2" }
+sunshow-subsys = { path = "../../crates/sunshow-subsys" }
+
+[build-dependencies]
+sunshow-config = { path = "../../crates/sunshow-config" }
+
+[lints]
+workspace = true

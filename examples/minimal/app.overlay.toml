@@ -1,0 +1,10 @@
+# minimal サンプルアプリ用 Overlay 定義
+# 汎用ベースボード (nucleo_f401re または nucleo_u5a5zj_q) の上に合成される。
+
+[kernel]
+max_tasks = 4
+
+[gpio.aux_out]
+pin = "PC6"
+mode = "output_push_pull"
+active = "high"

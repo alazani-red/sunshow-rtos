@@ -1,0 +1,13 @@
+[package]
+name = "sunshow-stm32u5"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "STM32U5A5 (RM0456) register-level HAL drivers (RCC, PWR VDDIO2, GPIO, FIFO USART/LPUART, IWDG) for sunshow-rtos"
+
+[dependencies]
+sunshow-hal = { path = "../sunshow-hal" }
+
+[lints]
+workspace = true

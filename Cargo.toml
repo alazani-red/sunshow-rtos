@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sunshow-arch",
+    "crates/sunshow-kernel",
+    "crates/sunshow-hal",
+    "crates/sunshow-config",
+    "crates/sunshow-subsys",
+    "crates/sunshow-drivers",
+    "crates/sunshow-mps2",
+    "crates/sunshow-stm32f4",
+    "crates/sunshow-stm32u5",
+    "examples/minimal",
+    "examples/nucleo_f401re_app",
+    "examples/qemu_mpu_demo",
+    "xtask",
+]
+exclude = [
+    "templates/app-starter",
+]
+
+[workspace.package]
+version = "0.1.0+0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+# 組み込み実機向け最小フットプリント設定（最小カーネル構成で 6〜8KB ROM 以下を狙う）
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

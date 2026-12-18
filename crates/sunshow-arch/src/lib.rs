@@ -1,0 +1,540 @@
+#![no_std]
+//! `sunshow-arch`: CPU アーキテクチャ依存操作の抽象化レイヤ。
+//!
+//! ARM Cortex-M（ARMv6-M / v7E-M / v8-M）およびホスト PC テスト環境を
+//! 共通の [`Arch`] トレイト境界で分離し、将来的な RISC-V 等の追加を容易にする。
+
+#[cfg(test)]
+extern crate std;
+
+pub mod armv8m_mpu;
+pub mod cortex_m;
+
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+/// ARMv6-M（Cortex-M0+：CAS / `LDREX` 命令非搭載）と ARMv7-M / v8-M / ホストの両方で動作する
+/// `AtomicBool` のアトミックスワップヘルパ。
+#[inline]
+pub fn atomic_swap_bool(cell: &AtomicBool, new_val: bool) -> bool {
+    #[cfg(target_has_atomic = "8")]
+    {
+        cell.swap(new_val, Ordering::AcqRel)
+    }
+    #[cfg(not(target_has_atomic = "8"))]
+    {
+        CortexMArch::with_critical(|| {
+            let prev = cell.load(Ordering::Acquire);
+            cell.store(new_val, Ordering::Release);
+            prev
+        })
+    }
+}
+
+/// ARMv6-M（Cortex-M0+）と ARMv7-M / v8-M / ホストの両方で動作する `AtomicU8` のアトミックスワップヘルパ。
+#[inline]
+pub fn atomic_swap_u8(cell: &AtomicU8, new_val: u8) -> u8 {
+    #[cfg(target_has_atomic = "8")]
+    {
+        cell.swap(new_val, Ordering::AcqRel)
+    }
+    #[cfg(not(target_has_atomic = "8"))]
+    {
+        CortexMArch::with_critical(|| {
+            let prev = cell.load(Ordering::Acquire);
+            cell.store(new_val, Ordering::Release);
+            prev
+        })
+    }
+}
+
+/// タスクの実行特権レベル（選択的 MPU 隔離で使用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivilegeLevel {
+    /// カーネル・信頼済み制御タスク（MPU 切替コストなしで高速動作）。
+    Privileged,
+    /// 外部通信・パーサ等の隔離対象タスク（MPU リージョン内にアクセスを制限）。
+    Unprivileged,
+}
+
+impl PrivilegeLevel {
+    /// Cortex-M の `CONTROL` レジスタ設定値を返す（bit1: SPSEL=1 \[PSP使用\], bit0: nPRIV）。
+    #[inline]
+    pub const fn cortex_m_control_bits(self) -> u32 {
+        match self {
+            Self::Privileged => 0b10,   // PSP 使用 + 特権 Thread モード
+            Self::Unprivileged => 0b11, // PSP 使用 + 非特権 Thread モード
+        }
+    }
+}
+
+/// 選択的 MPU 隔離用のメモリ領域記述子。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MpuRegion {
+    pub base_addr: usize,
+    pub size_bytes: usize,
+    pub writable: bool,
+    pub executable: bool,
+}
+
+/// アーキテクチャ層のエラー種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchError {
+    /// 当該 CPU が MPU を搭載していない、またはリージョン数が上限を超えている。
+    MpuUnsupported,
+    /// アライメントやサイズ制約、または PMSAv8 リージョン重複禁止制約に違反している。
+    InvalidRegion,
+    /// コンテキストスイッチ用の初期スタックフレームを配置するにはスタックが小さすぎる。
+    StackTooSmall,
+    /// SysTick 等のクロック分周・リロード値がハードウェア許容範囲外。
+    InvalidClock,
+    /// 指定された割り込み番号（IRQn）がハードウェア許容範囲外。
+    InvalidIrq,
+}
+
+/// 非特権 MPU 隔離タスクにおける `PSPLIM` 下限クッションの推奨最小サイズ（128 バイト = 32 words）。
+///
+/// FPU 使用タスクの `PendSV` ソフトウェア退避フレーム（`R4..R11` 32B + `S16..S31` 64B = 最大 96B）を
+/// タスク専用 MPU アリーナ内部で安全に受け止め、隣接カーネル RAM への越境書き込みを物理的に防ぐ。
+pub const MIN_ISOLATED_PSPLIM_CUSHION_BYTES: usize = 128;
+
+/// スタック・ハイウォーターマーク（最大スタック消費量）計測用に未使用スタック領域へ事前充填するカナリア値。
+pub const STACK_PAINT_CANARY: u32 = 0xA5A5_A5A5;
+
+/// Cortex-M タスクスタックの構成結果（初期 PSP と ARMv8-M 用 PSPLIM 下限アドレス）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CortexMStackInit {
+    /// 初回コンテキストスイッチでロードする PSP（Process Stack Pointer）。
+    pub initial_psp: usize,
+    /// ARMv8-M (`PSPLIM`) 等に設定するスタック下限ガードアドレス。
+    pub stack_limit: usize,
+}
+
+/// デフォルトのタスク終了トラップ関数（タスク関数が万一リターンした場合に安全に待機させる）。
+pub fn default_task_exit_trap() -> ! {
+    loop {
+        #[cfg(target_arch = "arm")]
+        {
+            CortexMArch::wait_for_interrupt();
+        }
+        #[cfg(not(target_arch = "arm"))]
+        {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Cortex-M（v6-M / v7E-M / v8-M）用の初期タスクスタックフレーム（64 バイト = 16 words）を構築する。
+///
+/// スタックレイアウト（上位アドレスから下位アドレスへ成長）：
+/// - ハードウェア自動復帰フレーム (8 words): `[R0, R1, R2, R3, R12, LR, PC, xPSR]`
+/// - ソフトウェア退避フレーム (8 words): `[R4, R5, R6, R7, R8, R9, R10, R11]`
+pub fn init_cortex_m_stack(
+    stack_words: &mut [u32],
+    entry_fn: usize,
+    arg0: u32,
+    exit_lr: u32,
+) -> Result<CortexMStackInit, ArchError> {
+    init_cortex_m_stack_with_cushion(stack_words, entry_fn, arg0, exit_lr, 0)
+}
+
+/// ARMv8-M `PSPLIM` 用の下限クッション領域（バイト単位、8バイト整列切り上げ）を指定して
+/// Cortex-M 初期タスクスタックフレームを構築する。
+///
+/// 非特権 MPU 隔離タスクでは、`PSPLIM` 到達時の例外エントリ処理やハンドラ遷移余地として
+/// スタック下端にクッション（例：128〜256 バイト）を確保できる。
+pub fn init_cortex_m_stack_with_cushion(
+    stack_words: &mut [u32],
+    entry_fn: usize,
+    arg0: u32,
+    exit_lr: u32,
+    psplim_cushion_bytes: usize,
+) -> Result<CortexMStackInit, ArchError> {
+    // 最低 16 ワード (64B) ＋ 8バイトアライン調整余地 1 ワード = 17 ワード以上を要求
+    if stack_words.len() < 17 {
+        return Err(ArchError::StackTooSmall);
+    }
+
+    let base_addr = stack_words.as_ptr() as usize;
+    let end_idx = stack_words.len();
+    let raw_top_addr = base_addr + end_idx * core::mem::size_of::<u32>();
+    // AAPCS 規約に従いスタックトップを 8 バイト境界へ切り下げ整列
+    let aligned_top_addr = raw_top_addr & !0x7;
+    let top_idx = (aligned_top_addr - base_addr) / core::mem::size_of::<u32>();
+
+    if top_idx < 16 {
+        return Err(ArchError::StackTooSmall);
+    }
+
+    let frame_start = top_idx - 16;
+    let initial_psp = base_addr + frame_start * core::mem::size_of::<u32>();
+    // PSPLIM 用に下限＋クッションを 8 バイト境界へ切り上げ
+    let cushioned_base = base_addr
+        .checked_add(psplim_cushion_bytes)
+        .ok_or(ArchError::StackTooSmall)?;
+    let stack_limit = (cushioned_base + 7) & !0x7;
+
+    // 初期 PSP より上に stack_limit が食い込む（実質スタック余地がない）設定を拒否
+    if stack_limit >= initial_psp {
+        return Err(ArchError::StackTooSmall);
+    }
+
+    // ウォーターマーク計測のため、初期 16-word フレームより下側の全領域をカナリアパターンでペイントする
+    for word in stack_words.iter_mut().take(frame_start) {
+        *word = STACK_PAINT_CANARY;
+    }
+
+    let frame = stack_words
+        .get_mut(frame_start..top_idx)
+        .ok_or(ArchError::StackTooSmall)?;
+
+    // ソフトウェア退避領域 (R4..R11) をゼロ初期化
+    for reg in frame.iter_mut().take(8) {
+        *reg = 0;
+    }
+
+    // ハードウェア例外復帰フレーム (R0..xPSR)
+    const XPSR_THUMB_BIT: u32 = 1 << 24;
+    frame[8] = arg0;                       // R0 (第1引数)
+    frame[9] = 0;                          // R1
+    frame[10] = 0;                         // R2
+    frame[11] = 0;                         // R3
+    frame[12] = 0;                         // R12
+    frame[13] = exit_lr | 1;               // LR (タスク終了トラップ関数, Thumb bit)
+    frame[14] = (entry_fn as u32) | 1;     // PC (エントリ関数アドレス, Thumb bit 必須)
+    frame[15] = XPSR_THUMB_BIT;            // xPSR (Thumb 状態ビット = 1)
+
+    Ok(CortexMStackInit {
+        initial_psp,
+        stack_limit,
+    })
+}
+
+/// [`STACK_PAINT_CANARY`] でペイント済みのタスクスタック領域 `[stack_limit .. stack_top)` を下端から走査し、
+/// これまでに一度でも書き込まれた最大スタック消費量（High-Water Mark、バイト単位）を返す。
+///
+/// # Safety
+/// `stack_limit .. stack_top` は 4 バイト整列された有効な読み取り可能スタックメモリ範囲を指していること。
+pub unsafe fn scan_painted_stack_peak_used(stack_limit: usize, stack_top: usize) -> usize {
+    if stack_limit == 0
+        || stack_top <= stack_limit
+        || (stack_limit & 0x3) != 0
+        || (stack_top & 0x3) != 0
+    {
+        return 0;
+    }
+    let total_words = (stack_top - stack_limit) / core::mem::size_of::<u32>();
+    let base_ptr = stack_limit as *const u32;
+    let mut untouched_words = 0usize;
+    while untouched_words < total_words {
+        // SAFETY: 呼び出し元が `[stack_limit .. stack_top)` の有効な `u32` スライス境界を保証している。
+        let val = unsafe { core::ptr::read_volatile(base_ptr.add(untouched_words)) };
+        if val != STACK_PAINT_CANARY {
+            break;
+        }
+        untouched_words += 1;
+    }
+    (total_words - untouched_words) * core::mem::size_of::<u32>()
+}
+
+/// CPU 依存機能（割り込み制御・コンテキストスイッチ起票・省電力待機・MPU 設定）の抽象トレイト。
+pub trait Arch {
+    /// 割り込みマスク状態を保持するトークン型。
+    type InterruptState: Copy;
+
+    /// 割り込みをマスクしてクリティカルセクションに入り、以前の状態を返す。
+    fn enter_critical() -> Self::InterruptState;
+
+    /// クリティカルセクションを抜け、割り込み状態を復元する。
+    fn exit_critical(state: Self::InterruptState);
+
+    /// クリティカルセクション内でクロージャを実行するヘルパ。
+    #[inline]
+    fn with_critical<R>(f: impl FnOnce() -> R) -> R {
+        let state = Self::enter_critical();
+        let result = f();
+        Self::exit_critical(state);
+        result
+    }
+
+    /// コンテキストスイッチ（Cortex-M における PendSV 等）を保留・要求する。
+    fn pend_context_switch();
+
+    /// 次の割り込みが発生するまで CPU を省電力待機（WFI 等）させる。
+    fn wait_for_interrupt();
+
+    /// 現在 CPU が非特権 Thread モード（`IPSR == 0` かつ `CONTROL.nPRIV == 1`）で実行中かを返す。
+    #[inline]
+    fn is_unprivileged_thread() -> bool {
+        false
+    }
+
+    /// MPU を搭載・有効化しているかどうかを返す。
+    fn supports_mpu() -> bool;
+
+    /// 非特権隔離タスク向けの MPU リージョンを構成する。
+    fn configure_mpu(regions: &[MpuRegion]) -> Result<(), ArchError>;
+}
+
+/// カーネルの Tickless Idle 省電力制御と連動する動的インターバルタイマ抽象トレイト。
+///
+/// Cortex-M 標準の 24-bit `SysTick`（[`cortex_m::SysTickTickless`]）や、
+/// Stop モード中も動作する低消費電力タイマ（`LPTIM` / `RTC` 等）を統一インターフェースで差し替え可能にする。
+pub trait TicklessClock {
+    /// ハードウェアカウンタが 1 回で連続抑制可能な最大ティック数を返す。
+    fn max_suppress_ticks(&self) -> u64;
+
+    /// 通常の 1-tick 周期割り込みを一時延長し、最大 `requested_ticks` 後に割り込みが発生するよう再プログラムする。
+    /// 実際にハードウェアへ設定された目標抑制ティック数を返す（抑制を行わない場合は `0`）。
+    fn arm_suppress_ticks(&mut self, requested_ticks: u64) -> u64;
+
+    /// `WFI`（省電力スリープ）起床直後に呼び出し、実際に経過した整数ティック数を算出するとともに
+    /// 通常の 1-tick 周期タイマ動作へ復帰させる（サブティック端数も内部で保全する）。
+    fn complete_sleep_and_restore(&mut self) -> u64;
+}
+
+/// ホスト PC 単体テスト・シミュレーション用の模擬アーキテクチャ実装。
+pub struct HostArch;
+
+static HOST_IRQ_DISABLED: AtomicBool = AtomicBool::new(false);
+static HOST_SWITCH_PENDED: AtomicBool = AtomicBool::new(false);
+
+impl HostArch {
+    /// テスト用：コンテキストスイッチ要求が起票されたかを取得しクリアする。
+    pub fn take_pended_switch() -> bool {
+        atomic_swap_bool(&HOST_SWITCH_PENDED, false)
+    }
+}
+
+impl Arch for HostArch {
+    type InterruptState = bool;
+
+    fn enter_critical() -> Self::InterruptState {
+        atomic_swap_bool(&HOST_IRQ_DISABLED, true)
+    }
+
+    fn exit_critical(prev_disabled: Self::InterruptState) {
+        HOST_IRQ_DISABLED.store(prev_disabled, Ordering::SeqCst);
+    }
+
+    fn pend_context_switch() {
+        HOST_SWITCH_PENDED.store(true, Ordering::SeqCst);
+    }
+
+    fn wait_for_interrupt() {
+        core::hint::spin_loop();
+    }
+
+    fn supports_mpu() -> bool {
+        true
+    }
+
+    fn configure_mpu(regions: &[MpuRegion]) -> Result<(), ArchError> {
+        if regions.len() > 8 {
+            return Err(ArchError::MpuUnsupported);
+        }
+        for region in regions {
+            if region.size_bytes == 0 || (region.base_addr & 0x1F) != 0 {
+                return Err(ArchError::InvalidRegion);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// ARM Cortex-M（v6-M / v7E-M / v8-M）向けアーキテクチャ実装。
+pub struct CortexMArch;
+
+impl Arch for CortexMArch {
+    type InterruptState = u32;
+
+    #[inline]
+    fn enter_critical() -> Self::InterruptState {
+        #[cfg(target_arch = "arm")]
+        {
+            let primask: u32;
+            // SAFETY: PRIMASK の読み取りと割り込み無効化（cpsid i）は特権モードで安全に実行可能。
+            unsafe {
+                core::arch::asm!(
+                    "mrs {0}, PRIMASK",
+                    "cpsid i",
+                    out(reg) primask,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            primask
+        }
+        #[cfg(not(target_arch = "arm"))]
+        {
+            0
+        }
+    }
+
+    #[inline]
+    fn exit_critical(primask: Self::InterruptState) {
+        #[cfg(target_arch = "arm")]
+        {
+            if (primask & 1) == 0 {
+                // SAFETY: enter_critical 時点で割り込みが有効だった場合のみ再有効化する。
+                unsafe {
+                    core::arch::asm!("cpsie i", options(nomem, nostack, preserves_flags));
+                }
+            }
+        }
+        #[cfg(not(target_arch = "arm"))]
+        {
+            let _ = primask;
+        }
+    }
+
+    #[inline]
+    fn pend_context_switch() {
+        #[cfg(target_arch = "arm")]
+        {
+            // SCB->ICSR (0xE000_ED04) の PENDSVSET ビット (bit 28) をセット
+            const SCB_ICSR: *mut u32 = 0xE000_ED04 as *mut u32;
+            const PENDSVSET: u32 = 1 << 28;
+            // SAFETY: Cortex-M 全世代で固定された SCB ICSR レジスタへの書き込みであり、
+            // DSB + ISB により Thread モードからの自発的サスペンド時もパイプライン遅延なく即座に PendSV へ突入させる。
+            unsafe {
+                core::ptr::write_volatile(SCB_ICSR, PENDSVSET);
+                core::arch::asm!("dsb", "isb", options(nomem, nostack, preserves_flags));
+            }
+        }
+    }
+
+    #[inline]
+    fn is_unprivileged_thread() -> bool {
+        #[cfg(target_arch = "arm")]
+        {
+            let control: u32;
+            let ipsr: u32;
+            // SAFETY: MRS CONTROL は非特権モードからでも読み取りが許可されている。
+            // なお非特権モードで MRS IPSR は 0 を返し、特権 Handler モードでは非ゼロを返すため両モードで正確。
+            unsafe {
+                core::arch::asm!(
+                    "mrs {0}, CONTROL",
+                    "mrs {1}, IPSR",
+                    out(reg) control,
+                    out(reg) ipsr,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            (ipsr & 0x1FF) == 0 && (control & 0x1) != 0
+        }
+        #[cfg(not(target_arch = "arm"))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn wait_for_interrupt() {
+        #[cfg(target_arch = "arm")]
+        {
+            // SAFETY: WFI 命令は次の割り込みまでコアをスリープさせるのみでメモリ安全性を損なわない。
+            unsafe {
+                core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
+            }
+        }
+    }
+
+    fn supports_mpu() -> bool {
+        cfg!(feature = "mpu")
+    }
+
+    fn configure_mpu(regions: &[MpuRegion]) -> Result<(), ArchError> {
+        for region in regions {
+            if region.size_bytes < 32 || (region.base_addr & 0x1F) != 0 {
+                return Err(ArchError::InvalidRegion);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_critical_section_and_pend_switch() {
+        assert!(!HostArch::take_pended_switch());
+        let val = HostArch::with_critical(|| {
+            HostArch::pend_context_switch();
+            42
+        });
+        assert_eq!(val, 42);
+        assert!(HostArch::take_pended_switch());
+        assert!(!HostArch::take_pended_switch());
+    }
+
+    #[test]
+    fn mpu_region_alignment_validation() {
+        let valid = [MpuRegion {
+            base_addr: 0x2000_0000,
+            size_bytes: 1024,
+            writable: true,
+            executable: false,
+        }];
+        assert_eq!(HostArch::configure_mpu(&valid), Ok(()));
+
+        let unaligned = [MpuRegion {
+            base_addr: 0x2000_0003,
+            size_bytes: 1024,
+            writable: true,
+            executable: false,
+        }];
+        assert_eq!(
+            HostArch::configure_mpu(&unaligned),
+            Err(ArchError::InvalidRegion)
+        );
+    }
+
+    #[test]
+    fn cortex_m_stack_frame_layout_and_bounds() {
+        let mut tiny = [0u32; 8];
+        assert_eq!(
+            init_cortex_m_stack(&mut tiny, 0x0800_0100, 0, 0x0800_0200),
+            Err(ArchError::StackTooSmall)
+        );
+
+        let mut stack = [0xDEAD_BEEFu32; 64];
+        let info = init_cortex_m_stack(&mut stack, 0x0800_0400, 0x1234_5678, 0x0800_00AA).unwrap();
+        assert_eq!(info.initial_psp & 0x7, 0, "PSP must be 8-byte aligned");
+        assert_eq!(info.stack_limit & 0x7, 0, "PSPLIM must be 8-byte aligned");
+
+        // PSP から 16 words を読み取ってレジスタ初期値を検証
+        let psp_ptr = info.initial_psp as *const u32;
+        // SAFETY: stack スライスの範囲内に配置された 16 words を読み取る。
+        let frame = unsafe { core::slice::from_raw_parts(psp_ptr, 16) };
+        assert_eq!(frame[0..8], [0u32; 8]); // R4..R11
+        assert_eq!(frame[8], 0x1234_5678); // R0
+        assert_eq!(frame[13], 0x0800_00AB); // LR | 1
+        assert_eq!(frame[14], 0x0800_0401); // PC | 1 (Thumb)
+        assert_eq!(frame[15], 1 << 24); // xPSR Thumb bit
+
+        assert_eq!(PrivilegeLevel::Privileged.cortex_m_control_bits(), 0b10);
+        assert_eq!(PrivilegeLevel::Unprivileged.cortex_m_control_bits(), 0b11);
+
+        // PSPLIM 下限クッション指定時の境界計算と過大クッション拒否の検証
+        let cushioned =
+            init_cortex_m_stack_with_cushion(&mut stack, 0x0800_0400, 0, 0x0800_00AA, 64).unwrap();
+        assert_eq!(cushioned.stack_limit, info.stack_limit + 64);
+        let stack_top = cushioned.initial_psp + 64;
+        // 初期状態では 16-word 初期フレーム (64B) のみが使用済みで、下側はカナリアペイントされていること
+        let initial_peak =
+            unsafe { scan_painted_stack_peak_used(cushioned.stack_limit, stack_top) };
+        assert_eq!(initial_peak, 64);
+        // スタックを深さ 128B 分掘り下げた状態を模擬すると High-Water Mark が正確に 128B になること
+        unsafe {
+            core::ptr::write_volatile((stack_top - 128) as *mut u32, 0x1122_3344);
+        }
+        let deep_peak = unsafe { scan_painted_stack_peak_used(cushioned.stack_limit, stack_top) };
+        assert_eq!(deep_peak, 128);
+
+        assert_eq!(
+            init_cortex_m_stack_with_cushion(&mut stack, 0x0800_0400, 0, 0x0800_00AA, 256),
+            Err(ArchError::StackTooSmall)
+        );
+    }
+}

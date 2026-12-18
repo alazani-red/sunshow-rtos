@@ -1,0 +1,31 @@
+# NUCLEO-U5A5ZJ-Q (STM32U5A5ZJT6Q / ARM Cortex-M33) ST純正汎用評価ボード定義
+
+[board]
+name = "nucleo_u5a5zj_q"
+mcu = "STM32U5A5ZJ"
+arch = "armv8m.main"
+flash_kb = 4096
+ram_kb = 2560
+
+[kernel]
+tick_hz = 1000
+max_tasks = 16
+mpu_enabled = true
+heap_bytes = 0
+
+[gpio.user_led]
+pin = "PC7"
+mode = "output_push_pull"
+active = "high"
+
+[gpio.user_button]
+pin = "PC13"
+mode = "input"
+active = "high"
+
+[uart.console]
+peripheral = "USART1"
+tx = "PA9"
+rx = "PA10"
+af = 7
+baudrate = 115200

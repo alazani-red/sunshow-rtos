@@ -1,0 +1,1545 @@
+#![no_std]
+//! `sunshow-stm32u5`: STM32U575/585/595/5A5 (RM0456) 向け軽量レジスタレベル汎用 HAL ドライバ。
+//!
+//! 特定の応用製品や基板に依存せず、STM32U5 シリーズ標準の以下のハードウェア機構を抽象化する：
+//! - **RCC** (`0x4602_0C00`): GPIOA..I (`AHB2ENR1`), `USART1/2` / `LPUART1`, `SPI1/2`, `I2C1/2`, HSI16 (16MHz) 選択
+//! - **PWR** (`0x4602_0800`): `GPIOG` (`PG2..PG15`) 利用時に必須となる独立 I/O 電源 `VDDIO2` (`SVMCR.IO2SV`) 有効化
+//! - **GPIO** (`0x4202_0000..`): 所有権 `Pin` を消費する `DigitalOutput` / `DigitalInput` / Push-Pull & Open-Drain AF 構成
+//! - **USART / LPUART** (`USART1`, `USART2`, `LPUART1`): 8段 FIFO・LPUART 256倍 BRR・`SerialPort` & `NonBlockingSerialHw`
+//! - **SPI v2** (`SPI1 = 0x4001_3000`, `SPI2 = 0x4000_3800`): 独立 `TXDR`/`RXDR` 8-bit FIFO アクセス対応 `SpiBus`
+//! - **I2C v2** (`I2C1 = 0x4000_5400`, `I2C2 = 0x4000_5800`): `TIMINGR` / `CR2.AUTOEND` / NACK 自動解除対応 `I2cBus`
+//! - **IWDG** (`0x4000_3000`): ミリ秒指定自動分周対応 `HardwareWatchdog`
+
+#[cfg(test)]
+extern crate std;
+
+use sunshow_hal::{
+    Alternate, AlternateOpenDrain, DigitalInput, DigitalOutput, HalError, HardwareWatchdog,
+    I2cBus, Input, NonBlockingSerialHw, OutputPushPull, Pin, SerialPort, SpiBus, SpiMode,
+};
+
+/// STM32U5 リセット時のデフォルト MSIS クロック周波数（4 MHz）。
+pub const MSIS_DEFAULT_HZ: u32 = 4_000_000;
+/// 内蔵高速発振器 HSI16 のクロック周波数（16 MHz）。
+pub const HSI16_CLOCK_HZ: u32 = 16_000_000;
+
+/// STM32U5 RCC レジスタマップ（RM0456 Section 11.8.36, Non-Secure Base: `0x4602_0C00`）。
+#[repr(C)]
+pub struct U5RccRegs {
+    pub cr: u32,         // 0x00 Clock control register
+    _pad0: [u32; 34],    // 0x04..0x88
+    pub ahb2enr1: u32,   // 0x8C AHB2 peripheral clock enable register 1 (GPIOA..I)
+    pub ahb2enr2: u32,   // 0x90
+    pub ahb3enr: u32,    // 0x94 AHB3 peripheral clock enable register (bit 2: PWREN)
+    _pad1: u32,          // 0x98
+    pub apb1enr1: u32,   // 0x9C APB1 peripheral clock enable register 1 (bit 17: USART2EN)
+    pub apb1enr2: u32,   // 0xA0
+    pub apb2enr: u32,    // 0xA4 APB2 peripheral clock enable register (bit 14: USART1EN)
+    pub apb3enr: u32,    // 0xA8 APB3 peripheral clock enable register (bit 6: LPUART1EN)
+    _pad2: [u32; 13],    // 0xAC..0xDC
+    pub ccipr1: u32,     // 0xE0 Peripherals independent clock config 1 (USART2SEL bits[3:2])
+    pub ccipr2: u32,     // 0xE4
+    pub ccipr3: u32,     // 0xE8 Peripherals independent clock config 3 (LPUART1SEL bits[2:0])
+}
+
+impl U5RccRegs {
+    pub const BASE_ADDR: usize = 0x4602_0C00;
+    pub const CR_HSION: u32 = 1 << 8;
+    pub const CR_HSIRDY: u32 = 1 << 10;
+
+    /// 指定 GPIO ポート (`'A'`..=`'I'`) の AHB2 クロックを有効化する。
+    ///
+    /// # Safety
+    /// `rcc` は有効な `U5RccRegs` を指していること。
+    pub unsafe fn enable_gpio_port(rcc: *mut Self, port: char) -> Result<(), HalError> {
+        let bit = match port {
+            'A'..='I' => (port as u32) - ('A' as u32),
+            _ => return Err(HalError::InvalidConfig),
+        };
+        // SAFETY: 呼び出し元が有効な RCC ポインタを保証する。
+        unsafe {
+            let cur = core::ptr::read_volatile(&raw const (*rcc).ahb2enr1);
+            core::ptr::write_volatile(&raw mut (*rcc).ahb2enr1, cur | (1 << bit));
+            let _ = core::ptr::read_volatile(&raw const (*rcc).ahb2enr1);
+        }
+        Ok(())
+    }
+
+    /// HSI16 (16 MHz) を起動し、指定された UART/LPUART のクロックを有効化＆HSI16 ソースへ接続する。
+    ///
+    /// # Safety
+    /// `rcc` は有効な `U5RccRegs` を指していること。
+    pub unsafe fn enable_uart_with_hsi16(
+        rcc: *mut Self,
+        peripheral: &str,
+        max_hsi_spins: u32,
+    ) -> Result<(), HalError> {
+        let p = peripheral.as_bytes();
+        // SAFETY: 呼び出し元が有効な RCC ポインタを保証する。
+        unsafe {
+            let cr = core::ptr::read_volatile(&raw const (*rcc).cr);
+            if (cr & Self::CR_HSION) == 0 {
+                core::ptr::write_volatile(&raw mut (*rcc).cr, cr | Self::CR_HSION);
+            }
+            let mut spins = 0u32;
+            while (core::ptr::read_volatile(&raw const (*rcc).cr) & Self::CR_HSIRDY) == 0 {
+                spins = spins.saturating_add(1);
+                if spins > max_hsi_spins {
+                    return Err(HalError::Timeout);
+                }
+            }
+
+            if eq_bytes(p, b"USART2") {
+                // CCIPR1.USART2SEL (bits[3:2]) = 0b10 (HSI16)
+                let cc1 = (core::ptr::read_volatile(&raw const (*rcc).ccipr1) & !(0b11 << 2))
+                    | (0b10 << 2);
+                core::ptr::write_volatile(&raw mut (*rcc).ccipr1, cc1);
+
+                let en = core::ptr::read_volatile(&raw const (*rcc).apb1enr1) | (1 << 17);
+                core::ptr::write_volatile(&raw mut (*rcc).apb1enr1, en);
+                let _ = core::ptr::read_volatile(&raw const (*rcc).apb1enr1);
+                Ok(())
+            } else if eq_bytes(p, b"LPUART1") {
+                // CCIPR3.LPUART1SEL (bits[2:0]) = 0b010 (HSI16)
+                let cc3 = (core::ptr::read_volatile(&raw const (*rcc).ccipr3) & !0b111) | 0b010;
+                core::ptr::write_volatile(&raw mut (*rcc).ccipr3, cc3);
+
+                let en = core::ptr::read_volatile(&raw const (*rcc).apb3enr) | (1 << 6);
+                core::ptr::write_volatile(&raw mut (*rcc).apb3enr, en);
+                let _ = core::ptr::read_volatile(&raw const (*rcc).apb3enr);
+                Ok(())
+            } else if eq_bytes(p, b"USART1") {
+                // CCIPR1.USART1SEL (bits[1:0]) = 0b10 (HSI16)
+                let cc1 = (core::ptr::read_volatile(&raw const (*rcc).ccipr1) & !0b11) | 0b10;
+                core::ptr::write_volatile(&raw mut (*rcc).ccipr1, cc1);
+
+                let en = core::ptr::read_volatile(&raw const (*rcc).apb2enr) | (1 << 14);
+                core::ptr::write_volatile(&raw mut (*rcc).apb2enr, en);
+                let _ = core::ptr::read_volatile(&raw const (*rcc).apb2enr);
+                Ok(())
+            } else {
+                Err(HalError::InvalidConfig)
+            }
+        }
+    }
+
+    /// 指定 SPI ペリフェラル (`"SPI1"`, `"SPI2"`) の APB クロックを有効化する。
+    ///
+    /// # Safety
+    /// `rcc` は有効な `U5RccRegs` を指していること。
+    pub unsafe fn enable_spi(rcc: *mut Self, peripheral: &str) -> Result<(), HalError> {
+        let p = peripheral.as_bytes();
+        // SAFETY: 呼び出し元が有効な RCC ポインタを保証する。
+        unsafe {
+            if eq_bytes(p, b"SPI1") {
+                let en = core::ptr::read_volatile(&raw const (*rcc).apb2enr) | (1 << 12);
+                core::ptr::write_volatile(&raw mut (*rcc).apb2enr, en);
+                let _ = core::ptr::read_volatile(&raw const (*rcc).apb2enr);
+                Ok(())
+            } else if eq_bytes(p, b"SPI2") {
+                let en = core::ptr::read_volatile(&raw const (*rcc).apb1enr1) | (1 << 14);
+                core::ptr::write_volatile(&raw mut (*rcc).apb1enr1, en);
+                let _ = core::ptr::read_volatile(&raw const (*rcc).apb1enr1);
+                Ok(())
+            } else {
+                Err(HalError::InvalidConfig)
+            }
+        }
+    }
+
+    /// HSI16 (16 MHz) を起動し、指定 I2C ペリフェラル (`"I2C1"`, `"I2C2"`) を HSI16 クロックソースで有効化する。
+    ///
+    /// # Safety
+    /// `rcc` は有効な `U5RccRegs` を指していること。
+    pub unsafe fn enable_i2c_with_hsi16(
+        rcc: *mut Self,
+        peripheral: &str,
+        max_hsi_spins: u32,
+    ) -> Result<(), HalError> {
+        let p = peripheral.as_bytes();
+        let (cc_shift, apb_bit) = if eq_bytes(p, b"I2C1") {
+            (10u32, 21u32)
+        } else if eq_bytes(p, b"I2C2") {
+            (12u32, 22u32)
+        } else {
+            return Err(HalError::InvalidConfig);
+        };
+
+        // SAFETY: 呼び出し元が有効な RCC ポインタを保証する。
+        unsafe {
+            let cr = core::ptr::read_volatile(&raw const (*rcc).cr);
+            if (cr & Self::CR_HSION) == 0 {
+                core::ptr::write_volatile(&raw mut (*rcc).cr, cr | Self::CR_HSION);
+            }
+            let mut spins = 0u32;
+            while (core::ptr::read_volatile(&raw const (*rcc).cr) & Self::CR_HSIRDY) == 0 {
+                spins = spins.saturating_add(1);
+                if spins > max_hsi_spins {
+                    return Err(HalError::Timeout);
+                }
+            }
+            // CCIPR1: I2CxSEL = 0b10 (HSI16)
+            let cc1 = (core::ptr::read_volatile(&raw const (*rcc).ccipr1) & !(0b11 << cc_shift))
+                | (0b10 << cc_shift);
+            core::ptr::write_volatile(&raw mut (*rcc).ccipr1, cc1);
+
+            let en = core::ptr::read_volatile(&raw const (*rcc).apb1enr1) | (1 << apb_bit);
+            core::ptr::write_volatile(&raw mut (*rcc).apb1enr1, en);
+            let _ = core::ptr::read_volatile(&raw const (*rcc).apb1enr1);
+        }
+        Ok(())
+    }
+}
+
+/// STM32U5 PWR レジスタマップ（RM0456 Section 10.8, Non-Secure Base: `0x4602_0800`）。
+#[repr(C)]
+pub struct U5PwrRegs {
+    pub cr1: u32,   // 0x00
+    pub cr2: u32,   // 0x04
+    pub cr3: u32,   // 0x08
+    pub vosr: u32,  // 0x0C
+    pub svmcr: u32, // 0x10 Supply voltage monitoring control register (bit 29: IO2SV)
+}
+
+impl U5PwrRegs {
+    pub const BASE_ADDR: usize = 0x4602_0800;
+    pub const SVMCR_IO2SV: u32 = 1 << 29;
+
+    /// `GPIOG` (`PG2..PG15`) を使用する際に必須となる独立 I/O 電源ドメイン
+    /// `VDDIO2` の有効化（`PWR_SVMCR.IO2SV = 1`）を行う。
+    ///
+    /// # Safety
+    /// `rcc` および `pwr` は有効なレジスタ構造体を指していること。
+    pub unsafe fn enable_vddio2(rcc: *mut U5RccRegs, pwr: *mut Self) {
+        // SAFETY: PWR クロック (AHB3ENR bit 2) を有効化してから SVMCR.IO2SV をセットする。
+        unsafe {
+            let ahb3 = core::ptr::read_volatile(&raw const (*rcc).ahb3enr) | (1 << 2);
+            core::ptr::write_volatile(&raw mut (*rcc).ahb3enr, ahb3);
+            let _ = core::ptr::read_volatile(&raw const (*rcc).ahb3enr);
+
+            let svmcr = core::ptr::read_volatile(&raw const (*pwr).svmcr) | Self::SVMCR_IO2SV;
+            core::ptr::write_volatile(&raw mut (*pwr).svmcr, svmcr);
+        }
+    }
+}
+
+/// STM32U5 GPIO ポートレジスタマップ（RM0456 Section 13.4, `GPIOA = 0x4202_0000`, stride `0x0400`）。
+#[repr(C)]
+pub struct U5GpioRegs {
+    pub moder: u32,   // 0x00
+    pub otyper: u32,  // 0x04
+    pub ospeedr: u32, // 0x08
+    pub pupdr: u32,   // 0x0C
+    pub idr: u32,     // 0x10
+    pub odr: u32,     // 0x14
+    pub bsrr: u32,    // 0x18
+    pub lckr: u32,    // 0x1C
+    pub afrl: u32,    // 0x20
+    pub afrh: u32,    // 0x24
+    pub brr: u32,     // 0x28
+}
+
+impl U5GpioRegs {
+    pub const GPIOA_BASE: usize = 0x4202_0000;
+    pub const PORT_STRIDE: usize = 0x0400;
+
+    pub const fn hardware_addr(port: char) -> Result<usize, HalError> {
+        match port {
+            'A'..='I' => {
+                let idx = (port as usize) - ('A' as usize);
+                Ok(Self::GPIOA_BASE + idx * Self::PORT_STRIDE)
+            }
+            _ => Err(HalError::InvalidConfig),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum U5PullMode {
+    Floating = 0b00,
+    PullUp = 0b01,
+    PullDown = 0b10,
+}
+
+/// 所有権 `Pin<PORT, NUM, OutputPushPull>` を保持する STM32U5 デジタル出力ドライバ。
+pub struct U5GpioOutput<const PORT: char, const NUM: u8> {
+    regs: *mut U5GpioRegs,
+    _pin: Pin<PORT, NUM, OutputPushPull>,
+}
+
+impl<const PORT: char, const NUM: u8> U5GpioOutput<PORT, NUM> {
+    /// 指定レジスタベースに対して出力ピンを構成する（グリッチ防止のため初期レベルを先に BSRR 設定）。
+    ///
+    /// # Safety
+    /// `regs` は有効な `U5GpioRegs` を指していること。
+    pub unsafe fn new_at(
+        regs: *mut U5GpioRegs,
+        pin: Pin<PORT, NUM, OutputPushPull>,
+        initial_high: bool,
+    ) -> Result<Self, HalError> {
+        if NUM > 15 {
+            return Err(HalError::InvalidConfig);
+        }
+        let shift2 = (NUM as u32) * 2;
+        // SAFETY: 呼び出し元が有効なレジスタ領域を保証する。
+        unsafe {
+            let bsrr_bit = if initial_high {
+                1u32 << NUM
+            } else {
+                1u32 << (NUM + 16)
+            };
+            core::ptr::write_volatile(&raw mut (*regs).bsrr, bsrr_bit);
+
+            let otyper = core::ptr::read_volatile(&raw const (*regs).otyper) & !(1u32 << NUM);
+            core::ptr::write_volatile(&raw mut (*regs).otyper, otyper);
+
+            let moder = (core::ptr::read_volatile(&raw const (*regs).moder) & !(0b11 << shift2))
+                | (0b01 << shift2);
+            core::ptr::write_volatile(&raw mut (*regs).moder, moder);
+        }
+        Ok(Self { regs, _pin: pin })
+    }
+}
+
+impl<const PORT: char, const NUM: u8> DigitalOutput for U5GpioOutput<PORT, NUM> {
+    #[inline]
+    fn set_high(&mut self) -> Result<(), HalError> {
+        // SAFETY: アトミックな BSRR セット書き込み。
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*self.regs).bsrr, 1u32 << NUM);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn set_low(&mut self) -> Result<(), HalError> {
+        // SAFETY: アトミックな BSRR リセット書き込み。
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*self.regs).bsrr, 1u32 << (NUM + 16));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn toggle(&mut self) -> Result<(), HalError> {
+        // SAFETY: ODR の対象ビットを読み取り BSRR で反転する。
+        let is_set = unsafe {
+            (core::ptr::read_volatile(&raw const (*self.regs).odr) & (1u32 << NUM)) != 0
+        };
+        if is_set {
+            self.set_low()
+        } else {
+            self.set_high()
+        }
+    }
+}
+
+/// 所有権 `Pin<PORT, NUM, Input>` を保持する STM32U5 デジタル入力ドライバ。
+pub struct U5GpioInput<const PORT: char, const NUM: u8> {
+    regs: *const U5GpioRegs,
+    _pin: Pin<PORT, NUM, Input>,
+}
+
+impl<const PORT: char, const NUM: u8> U5GpioInput<PORT, NUM> {
+    /// 指定レジスタベースに対して入力ピンを構成する。
+    ///
+    /// # Safety
+    /// `regs` は有効な `U5GpioRegs` を指していること。
+    pub unsafe fn new_at(
+        regs: *mut U5GpioRegs,
+        pin: Pin<PORT, NUM, Input>,
+        pull: U5PullMode,
+    ) -> Result<Self, HalError> {
+        if NUM > 15 {
+            return Err(HalError::InvalidConfig);
+        }
+        let shift2 = (NUM as u32) * 2;
+        // SAFETY: 呼び出し元が有効なレジスタ領域を保証する。
+        unsafe {
+            let moder = core::ptr::read_volatile(&raw const (*regs).moder) & !(0b11 << shift2);
+            core::ptr::write_volatile(&raw mut (*regs).moder, moder);
+
+            let pupdr = (core::ptr::read_volatile(&raw const (*regs).pupdr) & !(0b11 << shift2))
+                | ((pull as u32) << shift2);
+            core::ptr::write_volatile(&raw mut (*regs).pupdr, pupdr);
+        }
+        Ok(Self { regs, _pin: pin })
+    }
+}
+
+impl<const PORT: char, const NUM: u8> DigitalInput for U5GpioInput<PORT, NUM> {
+    #[inline]
+    fn is_high(&self) -> Result<bool, HalError> {
+        // SAFETY: IDR からの読み取り専用アクセス。
+        let idr = unsafe { core::ptr::read_volatile(&raw const (*self.regs).idr) };
+        Ok((idr & (1u32 << NUM)) != 0)
+    }
+}
+
+/// GPIO ピンを Alternate Function モードに設定する。
+///
+/// # Safety
+/// `regs` は有効な `U5GpioRegs` を指していること。
+pub unsafe fn configure_u5_gpio_af(
+    regs: *mut U5GpioRegs,
+    pin_num: u8,
+    af: u8,
+) -> Result<(), HalError> {
+    if pin_num > 15 || af > 15 {
+        return Err(HalError::InvalidConfig);
+    }
+    let shift2 = (pin_num as u32) * 2;
+    // SAFETY: 呼び出し元が有効なレジスタ領域を保証する。
+    unsafe {
+        if pin_num < 8 {
+            let af_shift = (pin_num as u32) * 4;
+            let afrl = (core::ptr::read_volatile(&raw const (*regs).afrl) & !(0xF << af_shift))
+                | ((af as u32) << af_shift);
+            core::ptr::write_volatile(&raw mut (*regs).afrl, afrl);
+        } else {
+            let af_shift = ((pin_num - 8) as u32) * 4;
+            let afrh = (core::ptr::read_volatile(&raw const (*regs).afrh) & !(0xF << af_shift))
+                | ((af as u32) << af_shift);
+            core::ptr::write_volatile(&raw mut (*regs).afrh, afrh);
+        }
+
+        let pupdr = (core::ptr::read_volatile(&raw const (*regs).pupdr) & !(0b11 << shift2))
+            | (0b01 << shift2);
+        core::ptr::write_volatile(&raw mut (*regs).pupdr, pupdr);
+
+        let moder = (core::ptr::read_volatile(&raw const (*regs).moder) & !(0b11 << shift2))
+            | (0b10 << shift2);
+        core::ptr::write_volatile(&raw mut (*regs).moder, moder);
+    }
+    Ok(())
+}
+
+/// GPIO ピンをオープンドレイン Alternate Function モード（I2C SDA/SCL 等）に設定する。
+///
+/// # Safety
+/// `regs` は有効な `U5GpioRegs` を指していること。
+pub unsafe fn configure_u5_gpio_af_open_drain(
+    regs: *mut U5GpioRegs,
+    pin_num: u8,
+    af: u8,
+) -> Result<(), HalError> {
+    if pin_num > 15 || af > 15 {
+        return Err(HalError::InvalidConfig);
+    }
+    // SAFETY: 呼び出し元が有効なレジスタ領域を保証する。
+    unsafe {
+        let otyper = core::ptr::read_volatile(&raw const (*regs).otyper) | (1u32 << pin_num);
+        core::ptr::write_volatile(&raw mut (*regs).otyper, otyper);
+        configure_u5_gpio_af(regs, pin_num, af)
+    }
+}
+
+/// STM32U5 新世代 FIFO 対応 USART / LPUART 共通レジスタマップ
+/// （RM0456 Section 62.8 / 63.7: `USART2 = 0x4000_4400`, `LPUART1 = 0x4600_2400`）。
+#[repr(C)]
+pub struct U5UsartRegs {
+    pub cr1: u32,   // 0x00 Control register 1
+    pub cr2: u32,   // 0x04 Control register 2
+    pub cr3: u32,   // 0x08 Control register 3
+    pub brr: u32,   // 0x0C Baud rate register
+    pub gtpr: u32,  // 0x10
+    pub rtor: u32,  // 0x14
+    pub rqr: u32,   // 0x18
+    pub isr: u32,   // 0x1C Interrupt and status register
+    pub icr: u32,   // 0x20 Interrupt flag clear register
+    pub rdr: u32,   // 0x24 Receive data register
+    pub tdr: u32,   // 0x28 Transmit data register
+    pub presc: u32, // 0x2C Prescaler register
+}
+
+/// 通常 USART と低消費電力 LPUART1 のボーレート分周方式の区別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum U5UartKind {
+    /// 通常の USART1/2/3/UART4/5（OVER8=0 時 `BRR = clk / baud`）。
+    StandardUsart,
+    /// LPUART1（RM0456 規定により `BRR = 256 * clk / baud`, 許容範囲 `0x300..=0xFFFFF`）。
+    LpUart,
+}
+
+impl U5UsartRegs {
+    pub const USART2_BASE: usize = 0x4000_4400;
+    pub const USART1_BASE: usize = 0x4001_3800;
+    pub const LPUART1_BASE: usize = 0x4600_2400;
+
+    /// STM32U5 RM0456 NVIC 外部割り込み番号。
+    pub const USART1_IRQN: u8 = 61;
+    pub const USART2_IRQN: u8 = 62;
+    pub const LPUART1_IRQN: u8 = 66;
+
+    pub const CR1_UE: u32 = 1 << 0;
+    pub const CR1_RE: u32 = 1 << 2;
+    pub const CR1_TE: u32 = 1 << 3;
+    pub const CR1_RXFNEIE: u32 = 1 << 5;
+    pub const CR1_TCIE: u32 = 1 << 6;
+    pub const CR1_TXFNFIE: u32 = 1 << 7;
+    pub const CR1_FIFOEN: u32 = 1 << 29;
+
+    pub const ISR_FE: u32 = 1 << 1;
+    pub const ISR_ORE: u32 = 1 << 3;
+    pub const ISR_RXFNE: u32 = 1 << 5;
+    pub const ISR_TC: u32 = 1 << 6;
+    pub const ISR_TXFNF: u32 = 1 << 7;
+
+    pub const ICR_FECF: u32 = 1 << 1;
+    pub const ICR_ORECF: u32 = 1 << 3;
+
+    pub const fn compute_brr(
+        kind: U5UartKind,
+        ker_clk_hz: u32,
+        baudrate: u32,
+    ) -> Result<u32, HalError> {
+        if baudrate == 0 {
+            return Err(HalError::InvalidConfig);
+        }
+        match kind {
+            U5UartKind::StandardUsart => {
+                if ker_clk_hz < baudrate * 16 {
+                    return Err(HalError::InvalidConfig);
+                }
+                let brr = (ker_clk_hz + (baudrate / 2)) / baudrate;
+                if brr == 0 || brr > 0xFFFF {
+                    return Err(HalError::InvalidConfig);
+                }
+                Ok(brr)
+            }
+            U5UartKind::LpUart => {
+                // RM0456 Section 63.4.4: f_ck は 3*baud .. 4096*baud の範囲、BRR >= 0x300
+                if (ker_clk_hz as u64) < (baudrate as u64) * 3 {
+                    return Err(HalError::InvalidConfig);
+                }
+                let scaled = (256u64 * (ker_clk_hz as u64)) + ((baudrate as u64) / 2);
+                let brr = scaled / (baudrate as u64);
+                if brr < 0x300 || brr > 0x000F_FFFF {
+                    return Err(HalError::InvalidConfig);
+                }
+                Ok(brr as u32)
+            }
+        }
+    }
+}
+
+/// STM32U5 ハードウェア FIFO 有効化・タイムアウト上限付き USART / LPUART ドライバ。
+pub struct U5Uart<
+    const TX_PORT: char,
+    const TX_NUM: u8,
+    const RX_PORT: char,
+    const RX_NUM: u8,
+    const AF: u8,
+> {
+    regs: *mut U5UsartRegs,
+    max_tx_spins: u32,
+    _tx: Pin<TX_PORT, TX_NUM, Alternate<AF>>,
+    _rx: Pin<RX_PORT, RX_NUM, Alternate<AF>>,
+}
+
+// SAFETY: 単一タスク専有または `CriticalCell` / `PriorityMutex` により直列化される。
+unsafe impl<
+    const TX_PORT: char,
+    const TX_NUM: u8,
+    const RX_PORT: char,
+    const RX_NUM: u8,
+    const AF: u8,
+> Send for U5Uart<TX_PORT, TX_NUM, RX_PORT, RX_NUM, AF>
+{
+}
+
+impl<
+    const TX_PORT: char,
+    const TX_NUM: u8,
+    const RX_PORT: char,
+    const RX_NUM: u8,
+    const AF: u8,
+> U5Uart<TX_PORT, TX_NUM, RX_PORT, RX_NUM, AF>
+{
+    /// 指定レジスタ群を初期化し、8段ハードウェア FIFO と送受信を有効化する。
+    ///
+    /// # Safety
+    /// `uart_regs`, `tx_gpio_regs`, `rx_gpio_regs` は有効なレジスタ構造体を指していること。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new_at(
+        uart_regs: *mut U5UsartRegs,
+        tx_gpio_regs: *mut U5GpioRegs,
+        rx_gpio_regs: *mut U5GpioRegs,
+        kind: U5UartKind,
+        tx: Pin<TX_PORT, TX_NUM, Alternate<AF>>,
+        rx: Pin<RX_PORT, RX_NUM, Alternate<AF>>,
+        ker_clk_hz: u32,
+        baudrate: u32,
+        max_tx_spins: u32,
+    ) -> Result<Self, HalError> {
+        let brr = U5UsartRegs::compute_brr(kind, ker_clk_hz, baudrate)?;
+        // SAFETY: 呼び出し元が各レジスタポインタの妥当性を保証している。
+        unsafe {
+            configure_u5_gpio_af(tx_gpio_regs, TX_NUM, AF)?;
+            configure_u5_gpio_af(rx_gpio_regs, RX_NUM, AF)?;
+
+            core::ptr::write_volatile(&raw mut (*uart_regs).cr1, 0);
+            core::ptr::write_volatile(&raw mut (*uart_regs).cr2, 0);
+            core::ptr::write_volatile(&raw mut (*uart_regs).cr3, 0);
+            core::ptr::write_volatile(&raw mut (*uart_regs).presc, 0);
+            core::ptr::write_volatile(&raw mut (*uart_regs).brr, brr);
+            core::ptr::write_volatile(
+                &raw mut (*uart_regs).cr1,
+                U5UsartRegs::CR1_FIFOEN
+                    | U5UsartRegs::CR1_TE
+                    | U5UsartRegs::CR1_RE
+                    | U5UsartRegs::CR1_UE,
+            );
+        }
+
+        Ok(Self {
+            regs: uart_regs,
+            max_tx_spins,
+            _tx: tx,
+            _rx: rx,
+        })
+    }
+
+    /// 受信 FIFO 非空割り込み（`CR1.RXFNEIE`）を有効化する。
+    #[inline]
+    pub fn enable_rx_interrupt(&mut self) {
+        self.set_rx_interrupt(true);
+    }
+
+    /// ISR 内から 1 バイト非ブロッキング読み出しを行う（ORE/FE ラッチの `ICR` 自動クリア付き）。
+    ///
+    /// # Safety
+    /// `regs` は有効な `U5UsartRegs` を指していること。
+    #[inline]
+    pub unsafe fn read_byte_in_isr(regs: *mut U5UsartRegs) -> Option<u8> {
+        // SAFETY: ISR 確認・エラーラッチ解除・RDR 読み取り。
+        unsafe {
+            let isr = core::ptr::read_volatile(&raw const (*regs).isr);
+            if (isr & (U5UsartRegs::ISR_ORE | U5UsartRegs::ISR_FE)) != 0 {
+                core::ptr::write_volatile(
+                    &raw mut (*regs).icr,
+                    U5UsartRegs::ICR_ORECF | U5UsartRegs::ICR_FECF,
+                );
+            }
+            if (isr & U5UsartRegs::ISR_RXFNE) != 0 {
+                Some((core::ptr::read_volatile(&raw const (*regs).rdr) & 0xFF) as u8)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+impl<
+    const TX_PORT: char,
+    const TX_NUM: u8,
+    const RX_PORT: char,
+    const RX_NUM: u8,
+    const AF: u8,
+> SerialPort for U5Uart<TX_PORT, TX_NUM, RX_PORT, RX_NUM, AF>
+{
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), HalError> {
+        for &byte in bytes {
+            let mut spins = 0u32;
+            loop {
+                // SAFETY: ISR レジスタの TXFNF (Transmit FIFO Not Full) 確認。
+                let isr = unsafe { core::ptr::read_volatile(&raw const (*self.regs).isr) };
+                if (isr & U5UsartRegs::ISR_TXFNF) != 0 {
+                    break;
+                }
+                spins = spins.saturating_add(1);
+                if spins > self.max_tx_spins {
+                    return Err(HalError::Timeout);
+                }
+            }
+            // SAFETY: TDR レジスタへの 8bit 書き込み。
+            unsafe {
+                core::ptr::write_volatile(&raw mut (*self.regs).tdr, byte as u32);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_byte(&mut self) -> Result<Option<u8>, HalError> {
+        // SAFETY: ISR 確認および ICR による ORE/FE ラッチ自動解除。
+        unsafe {
+            let isr = core::ptr::read_volatile(&raw const (*self.regs).isr);
+            if (isr & (U5UsartRegs::ISR_ORE | U5UsartRegs::ISR_FE)) != 0 {
+                core::ptr::write_volatile(
+                    &raw mut (*self.regs).icr,
+                    U5UsartRegs::ICR_ORECF | U5UsartRegs::ICR_FECF,
+                );
+                if (isr & U5UsartRegs::ISR_ORE) != 0 {
+                    return Err(HalError::Overrun);
+                }
+                return Err(HalError::Framing);
+            }
+            if (isr & U5UsartRegs::ISR_RXFNE) != 0 {
+                let b = (core::ptr::read_volatile(&raw const (*self.regs).rdr) & 0xFF) as u8;
+                Ok(Some(b))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl<
+    const TX_PORT: char,
+    const TX_NUM: u8,
+    const RX_PORT: char,
+    const RX_NUM: u8,
+    const AF: u8,
+> NonBlockingSerialHw for U5Uart<TX_PORT, TX_NUM, RX_PORT, RX_NUM, AF>
+{
+    #[inline]
+    fn try_read_byte(&mut self) -> Result<Option<u8>, HalError> {
+        self.read_byte()
+    }
+
+    #[inline]
+    fn try_write_byte(&mut self, byte: u8) -> Result<bool, HalError> {
+        // SAFETY: ISR.TXFNF (8段 TX FIFO に空きあり) のときのみスピンせず 1 バイト書き込む。
+        unsafe {
+            let isr = core::ptr::read_volatile(&raw const (*self.regs).isr);
+            if (isr & U5UsartRegs::ISR_TXFNF) == 0 {
+                return Ok(false);
+            }
+            core::ptr::write_volatile(&raw mut (*self.regs).tdr, byte as u32);
+            Ok(true)
+        }
+    }
+
+    #[inline]
+    fn is_tx_complete(&self) -> bool {
+        // SAFETY: ISR.TC (Transmission Complete) の読み取り確認。
+        let isr = unsafe { core::ptr::read_volatile(&raw const (*self.regs).isr) };
+        (isr & U5UsartRegs::ISR_TC) != 0
+    }
+
+    #[inline]
+    fn set_rx_interrupt(&mut self, enabled: bool) {
+        // SAFETY: CR1.RXFNEIE ビットを更新する。
+        unsafe {
+            let prev = core::ptr::read_volatile(&raw const (*self.regs).cr1);
+            let next = if enabled {
+                prev | U5UsartRegs::CR1_RXFNEIE
+            } else {
+                prev & !U5UsartRegs::CR1_RXFNEIE
+            };
+            core::ptr::write_volatile(&raw mut (*self.regs).cr1, next);
+        }
+    }
+
+    #[inline]
+    fn set_tx_empty_interrupt(&mut self, enabled: bool) {
+        // SAFETY: CR1.TXFNFIE ビットを更新する。
+        unsafe {
+            let prev = core::ptr::read_volatile(&raw const (*self.regs).cr1);
+            let next = if enabled {
+                prev | U5UsartRegs::CR1_TXFNFIE
+            } else {
+                prev & !U5UsartRegs::CR1_TXFNFIE
+            };
+            core::ptr::write_volatile(&raw mut (*self.regs).cr1, next);
+        }
+    }
+}
+
+/// STM32U5 新世代 SPI v2 レジスタマップ（RM0456 Section 61.11: `SPI1 = 0x4001_3000`, `SPI2 = 0x4000_3800`）。
+#[repr(C)]
+pub struct U5SpiRegs {
+    pub cr1: u32,       // 0x00 Control register 1
+    pub cr2: u32,       // 0x04 Control register 2
+    pub cfg1: u32,      // 0x08 Configuration register 1
+    pub cfg2: u32,      // 0x0C Configuration register 2
+    pub ier: u32,       // 0x10 Interrupt enable register
+    pub sr: u32,        // 0x14 Status register
+    pub ifcr: u32,      // 0x18 Interrupt/status flags clear register
+    _res0: u32,         // 0x1C Reserved
+    pub txdr: u32,      // 0x20 Transmit data register (8-bit access prevents FIFO packing)
+    _res1: [u32; 3],    // 0x24..0x2C Reserved
+    pub rxdr: u32,      // 0x30 Receive data register
+}
+
+impl U5SpiRegs {
+    pub const SPI1_BASE: usize = 0x4001_3000;
+    pub const SPI2_BASE: usize = 0x4000_3800;
+
+    pub const CR1_SPE: u32 = 1 << 0;
+    pub const CR1_CSTART: u32 = 1 << 9;
+    pub const CR1_SSI: u32 = 1 << 12;
+
+    pub const CFG1_DSIZE_8BIT: u32 = 7; // DSIZE = N - 1 = 7 (8 bits)
+
+    pub const CFG2_MASTER: u32 = 1 << 22;
+    pub const CFG2_CPHA: u32 = 1 << 24;
+    pub const CFG2_CPOL: u32 = 1 << 25;
+    pub const CFG2_SSM: u32 = 1 << 26;
+    pub const CFG2_AFCNTR: u32 = 1 << 31;
+
+    pub const SR_RXP: u32 = 1 << 0;
+    pub const SR_TXP: u32 = 1 << 1;
+    pub const SR_OVR: u32 = 1 << 6;
+    pub const SR_MODF: u32 = 1 << 9;
+    pub const SR_TXC: u32 = 1 << 12;
+
+    pub const IFCR_OVRC: u32 = 1 << 6;
+
+    pub const fn compute_mbr_code(ker_clk_hz: u32, target_sck_hz: u32) -> Result<u32, HalError> {
+        if ker_clk_hz == 0 || target_sck_hz == 0 {
+            return Err(HalError::InvalidConfig);
+        }
+        let mut code = 0u32;
+        while code < 8 {
+            let div = 2u32 << code;
+            if ker_clk_hz.div_ceil(div) <= target_sck_hz {
+                return Ok(code);
+            }
+            code += 1;
+        }
+        Err(HalError::InvalidConfig)
+    }
+}
+
+/// ピン所有権を保持する STM32U5 8-bit FIFO 対応 SPI マスタドライバ。
+pub struct U5Spi<
+    const SCK_PORT: char,
+    const SCK_NUM: u8,
+    const MISO_PORT: char,
+    const MISO_NUM: u8,
+    const MOSI_PORT: char,
+    const MOSI_NUM: u8,
+    const AF: u8,
+> {
+    regs: *mut U5SpiRegs,
+    max_spins: u32,
+    _sck: Pin<SCK_PORT, SCK_NUM, Alternate<AF>>,
+    _miso: Pin<MISO_PORT, MISO_NUM, Alternate<AF>>,
+    _mosi: Pin<MOSI_PORT, MOSI_NUM, Alternate<AF>>,
+}
+
+// SAFETY: 単一所有者または `PriorityMutex` 経由で直列化アクセスされる。
+unsafe impl<
+    const SCK_PORT: char,
+    const SCK_NUM: u8,
+    const MISO_PORT: char,
+    const MISO_NUM: u8,
+    const MOSI_PORT: char,
+    const MOSI_NUM: u8,
+    const AF: u8,
+> Send for U5Spi<SCK_PORT, SCK_NUM, MISO_PORT, MISO_NUM, MOSI_PORT, MOSI_NUM, AF>
+{
+}
+
+impl<
+    const SCK_PORT: char,
+    const SCK_NUM: u8,
+    const MISO_PORT: char,
+    const MISO_NUM: u8,
+    const MOSI_PORT: char,
+    const MOSI_NUM: u8,
+    const AF: u8,
+> U5Spi<SCK_PORT, SCK_NUM, MISO_PORT, MISO_NUM, MOSI_PORT, MOSI_NUM, AF>
+{
+    /// 指定レジスタベースで STM32U5 SPI マスタを初期化する。
+    ///
+    /// # Safety
+    /// 各レジスタポインタは有効な `U5SpiRegs` / `U5GpioRegs` を指していること。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new_at(
+        spi_regs: *mut U5SpiRegs,
+        sck_gpio: *mut U5GpioRegs,
+        miso_gpio: *mut U5GpioRegs,
+        mosi_gpio: *mut U5GpioRegs,
+        sck: Pin<SCK_PORT, SCK_NUM, Alternate<AF>>,
+        miso: Pin<MISO_PORT, MISO_NUM, Alternate<AF>>,
+        mosi: Pin<MOSI_PORT, MOSI_NUM, Alternate<AF>>,
+        mode: SpiMode,
+        ker_clk_hz: u32,
+        target_sck_hz: u32,
+        max_spins: u32,
+    ) -> Result<Self, HalError> {
+        let mbr = U5SpiRegs::compute_mbr_code(ker_clk_hz, target_sck_hz)?;
+        let cfg1 = (mbr << 28) | U5SpiRegs::CFG1_DSIZE_8BIT;
+        let mut cfg2 =
+            U5SpiRegs::CFG2_AFCNTR | U5SpiRegs::CFG2_SSM | U5SpiRegs::CFG2_MASTER;
+        if mode.cpol_high() {
+            cfg2 |= U5SpiRegs::CFG2_CPOL;
+        }
+        if mode.cpha_second_edge() {
+            cfg2 |= U5SpiRegs::CFG2_CPHA;
+        }
+
+        // SAFETY: RM0456 規定に従い SPE=0 の状態で CFG1/CFG2 を設定してから SPE=1 & CSTART=1 に遷移する。
+        unsafe {
+            configure_u5_gpio_af(sck_gpio, SCK_NUM, AF)?;
+            configure_u5_gpio_af(miso_gpio, MISO_NUM, AF)?;
+            configure_u5_gpio_af(mosi_gpio, MOSI_NUM, AF)?;
+
+            core::ptr::write_volatile(&raw mut (*spi_regs).cr1, U5SpiRegs::CR1_SSI);
+            core::ptr::write_volatile(&raw mut (*spi_regs).cr2, 0); // TSIZE=0 (endless master stream)
+            core::ptr::write_volatile(&raw mut (*spi_regs).cfg1, cfg1);
+            core::ptr::write_volatile(&raw mut (*spi_regs).cfg2, cfg2);
+            core::ptr::write_volatile(
+                &raw mut (*spi_regs).cr1,
+                U5SpiRegs::CR1_SSI | U5SpiRegs::CR1_SPE,
+            );
+            core::ptr::write_volatile(
+                &raw mut (*spi_regs).cr1,
+                U5SpiRegs::CR1_SSI | U5SpiRegs::CR1_SPE | U5SpiRegs::CR1_CSTART,
+            );
+        }
+
+        Ok(Self {
+            regs: spi_regs,
+            max_spins: if max_spins == 0 { 1 } else { max_spins },
+            _sck: sck,
+            _miso: miso,
+            _mosi: mosi,
+        })
+    }
+
+    fn exchange_byte(&mut self, tx_byte: u8) -> Result<u8, HalError> {
+        let mut spins = 0u32;
+        loop {
+            // SAFETY: SR.TXP (TX Packet space available) 確認。
+            let sr = unsafe { core::ptr::read_volatile(&raw const (*self.regs).sr) };
+            if (sr & U5SpiRegs::SR_MODF) != 0 {
+                return Err(HalError::HardwareFault);
+            }
+            if (sr & U5SpiRegs::SR_TXP) != 0 {
+                break;
+            }
+            spins = spins.saturating_add(1);
+            if spins >= self.max_spins {
+                return Err(HalError::Timeout);
+            }
+        }
+
+        // SAFETY: 32-bit 書込による 4-byte FIFO パッキングを防ぐため、必ず `*mut u8` として 1 バイト書き込む。
+        unsafe {
+            core::ptr::write_volatile((&raw mut (*self.regs).txdr).cast::<u8>(), tx_byte);
+        }
+
+        spins = 0;
+        loop {
+            // SAFETY: SR.RXP (RX Packet available) 確認および `*const u8` による 1 バイト読み出し。
+            let sr = unsafe { core::ptr::read_volatile(&raw const (*self.regs).sr) };
+            if (sr & U5SpiRegs::SR_RXP) != 0 {
+                let rx =
+                    unsafe { core::ptr::read_volatile((&raw const (*self.regs).rxdr).cast::<u8>()) };
+                if (sr & U5SpiRegs::SR_OVR) != 0 {
+                    unsafe {
+                        core::ptr::write_volatile(&raw mut (*self.regs).ifcr, U5SpiRegs::IFCR_OVRC);
+                    }
+                    return Err(HalError::Overrun);
+                }
+                return Ok(rx);
+            }
+            spins = spins.saturating_add(1);
+            if spins >= self.max_spins {
+                return Err(HalError::Timeout);
+            }
+        }
+    }
+}
+
+impl<
+    const SCK_PORT: char,
+    const SCK_NUM: u8,
+    const MISO_PORT: char,
+    const MISO_NUM: u8,
+    const MOSI_PORT: char,
+    const MOSI_NUM: u8,
+    const AF: u8,
+> SpiBus for U5Spi<SCK_PORT, SCK_NUM, MISO_PORT, MISO_NUM, MOSI_PORT, MOSI_NUM, AF>
+{
+    fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), HalError> {
+        let total = if read.len() >= write.len() {
+            read.len()
+        } else {
+            write.len()
+        };
+        for idx in 0..total {
+            let tx = write.get(idx).copied().unwrap_or(0x00);
+            let rx = self.exchange_byte(tx)?;
+            if let Some(dst) = read.get_mut(idx) {
+                *dst = rx;
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), HalError> {
+        let mut spins = 0u32;
+        loop {
+            // SAFETY: SR.TXC (TxFIFO transmission complete) の確認。
+            let sr = unsafe { core::ptr::read_volatile(&raw const (*self.regs).sr) };
+            if (sr & U5SpiRegs::SR_TXC) != 0 {
+                return Ok(());
+            }
+            spins = spins.saturating_add(1);
+            if spins >= self.max_spins {
+                return Err(HalError::Timeout);
+            }
+        }
+    }
+}
+
+/// STM32U5 新世代 I2C v2 レジスタマップ（RM0456 Section 59.7: `I2C1 = 0x4000_5400`, `I2C2 = 0x4000_5800`）。
+#[repr(C)]
+pub struct U5I2cRegs {
+    pub cr1: u32,      // 0x00 Control register 1
+    pub cr2: u32,      // 0x04 Control register 2
+    pub oar1: u32,     // 0x08 Own address 1 register
+    pub oar2: u32,     // 0x0C Own address 2 register
+    pub timingr: u32,  // 0x10 Timing register
+    pub timeoutr: u32, // 0x14 Timeout register
+    pub isr: u32,      // 0x18 Interrupt and status register
+    pub icr: u32,      // 0x1C Interrupt clear register
+    pub pecr: u32,     // 0x20 PEC register
+    pub rxdr: u32,     // 0x24 Receive data register
+    pub txdr: u32,     // 0x28 Transmit data register
+}
+
+impl U5I2cRegs {
+    pub const I2C1_BASE: usize = 0x4000_5400;
+    pub const I2C2_BASE: usize = 0x4000_5800;
+
+    pub const CR1_PE: u32 = 1 << 0;
+
+    pub const CR2_RD_WRN: u32 = 1 << 10;
+    pub const CR2_START: u32 = 1 << 13;
+    pub const CR2_STOP: u32 = 1 << 14;
+    pub const CR2_RELOAD: u32 = 1 << 24;
+    pub const CR2_AUTOEND: u32 = 1 << 25;
+
+    pub const ISR_TXE: u32 = 1 << 0;
+    pub const ISR_TXIS: u32 = 1 << 1;
+    pub const ISR_RXNE: u32 = 1 << 2;
+    pub const ISR_NACKF: u32 = 1 << 4;
+    pub const ISR_STOPF: u32 = 1 << 5;
+    pub const ISR_TC: u32 = 1 << 6;
+    pub const ISR_TCR: u32 = 1 << 7;
+    pub const ISR_BERR: u32 = 1 << 8;
+    pub const ISR_ARLO: u32 = 1 << 9;
+
+    pub const ICR_NACKCF: u32 = 1 << 4;
+    pub const ICR_STOPCF: u32 = 1 << 5;
+    pub const ICR_BERRCF: u32 = 1 << 8;
+    pub const ICR_ARLOCF: u32 = 1 << 9;
+
+    /// カーネルクロック `ker_clk_hz` と目標バス速度 `bus_hz` (`100 kHz` / `400 kHz`) から `I2C_TIMINGR` を算出する。
+    pub const fn compute_timingr(ker_clk_hz: u32, bus_hz: u32) -> Result<u32, HalError> {
+        if ker_clk_hz < 4_000_000 || bus_hz == 0 || bus_hz > 400_000 {
+            return Err(HalError::InvalidConfig);
+        }
+        // PRESC で内部約 4 MHz (250 ns step) に正規化して SCLH / SCLL / SCLDEL / SDADEL を構築
+        let presc = (ker_clk_hz / 4_000_000).saturating_sub(1);
+        if presc > 0xF {
+            return Err(HalError::InvalidConfig);
+        }
+        let t_clk_hz = ker_clk_hz / (presc + 1);
+        let half_cycles = t_clk_hz.div_ceil(2 * bus_hz);
+        if half_cycles < 4 || half_cycles > 256 {
+            return Err(HalError::InvalidConfig);
+        }
+        let scll = (half_cycles - 1) & 0xFF;
+        let sclh = (half_cycles.saturating_sub(2)) & 0xFF;
+        let sdadel = if bus_hz <= 100_000 { 2u32 } else { 1u32 };
+        let scldel = if bus_hz <= 100_000 { 4u32 } else { 2u32 };
+        Ok((presc << 28) | (scldel << 20) | (sdadel << 16) | (sclh << 8) | scll)
+    }
+}
+
+/// オープンドレイン AF ピン所有権を強制する STM32U5 I2C マスタドライバ。
+pub struct U5I2c<
+    const SCL_PORT: char,
+    const SCL_NUM: u8,
+    const SDA_PORT: char,
+    const SDA_NUM: u8,
+    const AF: u8,
+> {
+    regs: *mut U5I2cRegs,
+    max_spins: u32,
+    _scl: Pin<SCL_PORT, SCL_NUM, AlternateOpenDrain<AF>>,
+    _sda: Pin<SDA_PORT, SDA_NUM, AlternateOpenDrain<AF>>,
+}
+
+// SAFETY: 単一所有者または `PriorityMutex` 経由で直列化アクセスされる。
+unsafe impl<
+    const SCL_PORT: char,
+    const SCL_NUM: u8,
+    const SDA_PORT: char,
+    const SDA_NUM: u8,
+    const AF: u8,
+> Send for U5I2c<SCL_PORT, SCL_NUM, SDA_PORT, SDA_NUM, AF>
+{
+}
+
+impl<
+    const SCL_PORT: char,
+    const SCL_NUM: u8,
+    const SDA_PORT: char,
+    const SDA_NUM: u8,
+    const AF: u8,
+> U5I2c<SCL_PORT, SCL_NUM, SDA_PORT, SDA_NUM, AF>
+{
+    /// 指定レジスタベースで STM32U5 I2C マスタを初期化する。
+    ///
+    /// # Safety
+    /// 各レジスタポインタは有効な `U5I2cRegs` / `U5GpioRegs` を指していること。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new_at(
+        i2c_regs: *mut U5I2cRegs,
+        scl_gpio: *mut U5GpioRegs,
+        sda_gpio: *mut U5GpioRegs,
+        scl: Pin<SCL_PORT, SCL_NUM, AlternateOpenDrain<AF>>,
+        sda: Pin<SDA_PORT, SDA_NUM, AlternateOpenDrain<AF>>,
+        ker_clk_hz: u32,
+        bus_hz: u32,
+        max_spins: u32,
+    ) -> Result<Self, HalError> {
+        let timingr = U5I2cRegs::compute_timingr(ker_clk_hz, bus_hz)?;
+        // SAFETY: 呼び出し元が各レジスタポインタを保証している。
+        unsafe {
+            configure_u5_gpio_af_open_drain(scl_gpio, SCL_NUM, AF)?;
+            configure_u5_gpio_af_open_drain(sda_gpio, SDA_NUM, AF)?;
+
+            core::ptr::write_volatile(&raw mut (*i2c_regs).cr1, 0);
+            core::ptr::write_volatile(&raw mut (*i2c_regs).timingr, timingr);
+            core::ptr::write_volatile(
+                &raw mut (*i2c_regs).icr,
+                U5I2cRegs::ICR_NACKCF
+                    | U5I2cRegs::ICR_STOPCF
+                    | U5I2cRegs::ICR_BERRCF
+                    | U5I2cRegs::ICR_ARLOCF,
+            );
+            core::ptr::write_volatile(&raw mut (*i2c_regs).cr1, U5I2cRegs::CR1_PE);
+        }
+
+        Ok(Self {
+            regs: i2c_regs,
+            max_spins: if max_spins == 0 { 1 } else { max_spins },
+            _scl: scl,
+            _sda: sda,
+        })
+    }
+
+    fn wait_isr_mask(&mut self, mask: u32) -> Result<u32, HalError> {
+        let mut spins = 0u32;
+        loop {
+            // SAFETY: ISR 読み取りと NACK / ARLO / BERR 自動クリア。
+            let isr = unsafe { core::ptr::read_volatile(&raw const (*self.regs).isr) };
+            if (isr & (U5I2cRegs::ISR_NACKF | U5I2cRegs::ISR_ARLO | U5I2cRegs::ISR_BERR)) != 0 {
+                unsafe {
+                    core::ptr::write_volatile(
+                        &raw mut (*self.regs).icr,
+                        U5I2cRegs::ICR_NACKCF
+                            | U5I2cRegs::ICR_STOPCF
+                            | U5I2cRegs::ICR_ARLOCF
+                            | U5I2cRegs::ICR_BERRCF,
+                    );
+                }
+                if (isr & U5I2cRegs::ISR_NACKF) != 0 {
+                    return Err(HalError::Nack);
+                }
+                if (isr & U5I2cRegs::ISR_ARLO) != 0 {
+                    return Err(HalError::ArbitrationLoss);
+                }
+                return Err(HalError::HardwareFault);
+            }
+            if (isr & mask) != 0 {
+                return Ok(isr);
+            }
+            spins = spins.saturating_add(1);
+            if spins >= self.max_spins {
+                return Err(HalError::Timeout);
+            }
+        }
+    }
+
+    fn write_segment(&mut self, addr_7bit: u8, bytes: &[u8], autoend: bool) -> Result<(), HalError> {
+        if addr_7bit > 0x7F || bytes.len() > 255 {
+            return Err(HalError::InvalidConfig);
+        }
+        let mut cr2 = ((addr_7bit as u32) << 1)
+            | ((bytes.len() as u32) << 16)
+            | U5I2cRegs::CR2_START;
+        if autoend {
+            cr2 |= U5I2cRegs::CR2_AUTOEND;
+        }
+
+        // SAFETY: CR2 へ転送長と START を発行し TXIS/TXE ごとに TXDR へ送出する。
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*self.regs).cr2, cr2);
+        }
+        for &b in bytes {
+            let _ = self.wait_isr_mask(U5I2cRegs::ISR_TXIS | U5I2cRegs::ISR_TXE)?;
+            unsafe {
+                core::ptr::write_volatile(&raw mut (*self.regs).txdr, b as u32);
+            }
+        }
+
+        if autoend {
+            let _ = self.wait_isr_mask(U5I2cRegs::ISR_STOPF)?;
+            unsafe {
+                core::ptr::write_volatile(&raw mut (*self.regs).icr, U5I2cRegs::ICR_STOPCF);
+            }
+        } else {
+            let _ = self.wait_isr_mask(U5I2cRegs::ISR_TC)?;
+        }
+        Ok(())
+    }
+}
+
+impl<
+    const SCL_PORT: char,
+    const SCL_NUM: u8,
+    const SDA_PORT: char,
+    const SDA_NUM: u8,
+    const AF: u8,
+> I2cBus for U5I2c<SCL_PORT, SCL_NUM, SDA_PORT, SDA_NUM, AF>
+{
+    fn write(&mut self, addr_7bit: u8, bytes: &[u8]) -> Result<(), HalError> {
+        self.write_segment(addr_7bit, bytes, true)
+    }
+
+    fn read(&mut self, addr_7bit: u8, buffer: &mut [u8]) -> Result<(), HalError> {
+        if addr_7bit > 0x7F || buffer.len() > 255 {
+            return Err(HalError::InvalidConfig);
+        }
+        let cr2 = ((addr_7bit as u32) << 1)
+            | U5I2cRegs::CR2_RD_WRN
+            | ((buffer.len() as u32) << 16)
+            | U5I2cRegs::CR2_START
+            | U5I2cRegs::CR2_AUTOEND;
+        // SAFETY: CR2 へ受信要求を発行し RXNE ごとに RXDR を回収して最後に STOPCF をクリアする。
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*self.regs).cr2, cr2);
+        }
+        for slot in buffer.iter_mut() {
+            let _ = self.wait_isr_mask(U5I2cRegs::ISR_RXNE)?;
+            *slot = unsafe { (core::ptr::read_volatile(&raw const (*self.regs).rxdr) & 0xFF) as u8 };
+        }
+        let _ = self.wait_isr_mask(U5I2cRegs::ISR_STOPF)?;
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*self.regs).icr, U5I2cRegs::ICR_STOPCF);
+        }
+        Ok(())
+    }
+
+    fn write_read(
+        &mut self,
+        addr_7bit: u8,
+        bytes: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<(), HalError> {
+        // AUTOEND=0 で TC まで書き込み後、Repeated START で読み取りへ遷移する
+        self.write_segment(addr_7bit, bytes, false)?;
+        self.read(addr_7bit, buffer)
+    }
+}
+
+/// STM32U5 IWDG（独立ハードウェアウォッチドッグ）レジスタマップ（RM0456 Section 49.4, `0x4000_3000`）。
+#[repr(C)]
+pub struct U5IwdgRegs {
+    pub kr: u32,   // 0x00 Key register
+    pub pr: u32,   // 0x04 Prescaler register
+    pub rlr: u32,  // 0x08 Reload register
+    pub sr: u32,   // 0x0C Status register
+    pub winr: u32, // 0x10 Window register
+    pub ewcr: u32, // 0x14 Early wakeup interrupt register
+}
+
+pub struct U5Iwdg {
+    regs: *mut U5IwdgRegs,
+    timeout_ms: u32,
+}
+
+impl U5Iwdg {
+    pub const BASE_ADDR: usize = 0x4000_3000;
+    pub const LSI_APPROX_HZ: u32 = 32_000;
+    const KEY_UNLOCK: u32 = 0x5555;
+    const KEY_RELOAD: u32 = 0xAAAA;
+    const KEY_START: u32 = 0xCCCC;
+
+    /// LSI クロック周波数（標準 `32_000` Hz）と希望タイムアウト `target_ms` から
+    /// 最適な `(prescaler_code [0..=7], reload_12bit [1..=4095], actual_timeout_ms)` を算出する。
+    pub const fn compute_prescaler_and_reload(
+        lsi_hz: u32,
+        target_ms: u32,
+    ) -> Result<(u8, u16, u32), HalError> {
+        if lsi_hz == 0 || target_ms == 0 {
+            return Err(HalError::InvalidConfig);
+        }
+        // STM32U5 RM0456 Section 49.4.2: PR[3:0] は /4 (0) .. /1024 (8) まで対応、ここでは共通範囲 0..=7 (/4../512)
+        let mut code = 0u8;
+        while code <= 7 {
+            let div = 4u64 << code;
+            let ticks = ((target_ms as u64) * (lsi_hz as u64)).div_ceil(1_000 * div);
+            if ticks >= 1 && ticks <= 0x0FFF {
+                let actual_ms = ((ticks * div * 1_000) / (lsi_hz as u64)) as u32;
+                return Ok((code, (ticks - 1) as u16, actual_ms));
+            }
+            code += 1;
+        }
+        Err(HalError::InvalidConfig)
+    }
+
+    /// 目標タイムアウト（ミリ秒）を指定して STM32U5 IWDG を起動する。
+    ///
+    /// # Safety
+    /// `regs` は有効な `U5IwdgRegs` を指していること。
+    pub unsafe fn start_with_timeout_at(
+        regs: *mut U5IwdgRegs,
+        timeout_ms: u32,
+    ) -> Result<Self, HalError> {
+        let (pr, rlr, actual_ms) =
+            Self::compute_prescaler_and_reload(Self::LSI_APPROX_HZ, timeout_ms)?;
+        // SAFETY: 呼び出し元が有効なレジスタポインタを保証している。
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*regs).kr, Self::KEY_UNLOCK);
+            core::ptr::write_volatile(&raw mut (*regs).pr, pr as u32);
+            core::ptr::write_volatile(&raw mut (*regs).rlr, rlr as u32);
+            core::ptr::write_volatile(&raw mut (*regs).kr, Self::KEY_RELOAD);
+            core::ptr::write_volatile(&raw mut (*regs).kr, Self::KEY_START);
+        }
+        Ok(Self {
+            regs,
+            timeout_ms: actual_ms,
+        })
+    }
+
+    #[inline]
+    pub fn feed(&mut self) {
+        // SAFETY: KR への 0xAAAA 書き込みは常に安全。
+        unsafe {
+            core::ptr::write_volatile(&raw mut (*self.regs).kr, Self::KEY_RELOAD);
+        }
+    }
+}
+
+impl HardwareWatchdog for U5Iwdg {
+    #[inline]
+    fn feed(&mut self) {
+        U5Iwdg::feed(self);
+    }
+
+    #[inline]
+    fn timeout_ms(&self) -> u32 {
+        self.timeout_ms
+    }
+}
+
+const fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::offset_of;
+
+    #[test]
+    fn rm0456_stm32u5_register_offsets_are_exact() {
+        assert_eq!(offset_of!(U5RccRegs, cr), 0x00);
+        assert_eq!(offset_of!(U5RccRegs, ahb2enr1), 0x8C);
+        assert_eq!(offset_of!(U5RccRegs, ahb3enr), 0x94);
+        assert_eq!(offset_of!(U5RccRegs, apb1enr1), 0x9C);
+        assert_eq!(offset_of!(U5RccRegs, apb2enr), 0xA4);
+        assert_eq!(offset_of!(U5RccRegs, apb3enr), 0xA8);
+        assert_eq!(offset_of!(U5RccRegs, ccipr1), 0xE0);
+        assert_eq!(offset_of!(U5RccRegs, ccipr3), 0xE8);
+
+        assert_eq!(offset_of!(U5PwrRegs, svmcr), 0x10);
+
+        assert_eq!(offset_of!(U5UsartRegs, cr1), 0x00);
+        assert_eq!(offset_of!(U5UsartRegs, brr), 0x0C);
+        assert_eq!(offset_of!(U5UsartRegs, isr), 0x1C);
+        assert_eq!(offset_of!(U5UsartRegs, icr), 0x20);
+        assert_eq!(offset_of!(U5UsartRegs, rdr), 0x24);
+        assert_eq!(offset_of!(U5UsartRegs, tdr), 0x28);
+
+        assert_eq!(offset_of!(U5SpiRegs, cr1), 0x00);
+        assert_eq!(offset_of!(U5SpiRegs, cfg1), 0x08);
+        assert_eq!(offset_of!(U5SpiRegs, cfg2), 0x0C);
+        assert_eq!(offset_of!(U5SpiRegs, sr), 0x14);
+        assert_eq!(offset_of!(U5SpiRegs, ifcr), 0x18);
+        assert_eq!(offset_of!(U5SpiRegs, txdr), 0x20);
+        assert_eq!(offset_of!(U5SpiRegs, rxdr), 0x30);
+
+        assert_eq!(offset_of!(U5I2cRegs, cr1), 0x00);
+        assert_eq!(offset_of!(U5I2cRegs, timingr), 0x10);
+        assert_eq!(offset_of!(U5I2cRegs, isr), 0x18);
+        assert_eq!(offset_of!(U5I2cRegs, icr), 0x1C);
+        assert_eq!(offset_of!(U5I2cRegs, rxdr), 0x24);
+        assert_eq!(offset_of!(U5I2cRegs, txdr), 0x28);
+
+        assert_eq!(offset_of!(U5IwdgRegs, kr), 0x00);
+        assert_eq!(offset_of!(U5IwdgRegs, winr), 0x10);
+        assert_eq!(offset_of!(U5IwdgRegs, ewcr), 0x14);
+    }
+
+    #[test]
+    fn vddio2_lpuart1_pg7_pg8_af8_and_brr_calculation() {
+        // LPUART1: 256 * 16,000,000 / 115,200 = 35,556 (0x8AE4)
+        assert_eq!(
+            U5UsartRegs::compute_brr(U5UartKind::LpUart, HSI16_CLOCK_HZ, 115_200),
+            Ok(35_556)
+        );
+        // USART2: 16,000,000 / 115,200 = 139 (0x8B)
+        assert_eq!(
+            U5UsartRegs::compute_brr(U5UartKind::StandardUsart, HSI16_CLOCK_HZ, 115_200),
+            Ok(139)
+        );
+
+        let mut rcc: U5RccRegs = unsafe { core::mem::zeroed() };
+        let mut pwr: U5PwrRegs = unsafe { core::mem::zeroed() };
+        let mut gpiog: U5GpioRegs = unsafe { core::mem::zeroed() };
+        let mut lpuart1: U5UsartRegs = unsafe { core::mem::zeroed() };
+
+        unsafe {
+            // HSI16 レディビットを模擬セット
+            core::ptr::write_volatile(&raw mut rcc.cr, U5RccRegs::CR_HSIRDY);
+            U5PwrRegs::enable_vddio2(&raw mut rcc, &raw mut pwr);
+            U5RccRegs::enable_gpio_port(&raw mut rcc, 'G').unwrap();
+            U5RccRegs::enable_uart_with_hsi16(&raw mut rcc, "LPUART1", 10).unwrap();
+        }
+
+        // PWREN, IO2SV (PG7/PG8 用 VDDIO2), GPIOGEN, LPUART1EN, CCIPR3=HSI16 を確認
+        assert_ne!(rcc.ahb3enr & (1 << 2), 0);
+        assert_ne!(pwr.svmcr & U5PwrRegs::SVMCR_IO2SV, 0);
+        assert_ne!(rcc.ahb2enr1 & (1 << 6), 0);
+        assert_ne!(rcc.apb3enr & (1 << 6), 0);
+        assert_eq!(rcc.ccipr3 & 0b111, 0b010);
+
+        let pg7 = unsafe { Pin::<'G', 7>::summon() }.into_alternate::<8>();
+        let pg8 = unsafe { Pin::<'G', 8>::summon() }.into_alternate::<8>();
+        let mut modem_uart = unsafe {
+            U5Uart::new_at(
+                &raw mut lpuart1,
+                &raw mut gpiog,
+                &raw mut gpiog,
+                U5UartKind::LpUart,
+                pg7,
+                pg8,
+                HSI16_CLOCK_HZ,
+                115_200,
+                10,
+            )
+            .unwrap()
+        };
+
+        // PG7 は AFRL[31:28] = 8、PG8 は AFRH[3:0] = 8 に設定されていること！
+        assert_eq!((gpiog.afrl >> 28) & 0xF, 8);
+        assert_eq!(gpiog.afrh & 0xF, 8);
+        assert_eq!(lpuart1.brr, 35_556);
+
+        // ORE エラー発生時は ICR.ORECF を自動書き込んで復帰し HalError::Overrun を返すこと
+        unsafe {
+            core::ptr::write_volatile(&raw mut lpuart1.isr, U5UsartRegs::ISR_ORE);
+        }
+        assert_eq!(modem_uart.read_byte(), Err(HalError::Overrun));
+        assert_eq!(
+            lpuart1.icr,
+            U5UsartRegs::ICR_ORECF | U5UsartRegs::ICR_FECF
+        );
+    }
+
+    #[test]
+    fn u5_spi_v2_8bit_fifo_i2c_v2_autoend_and_iwdg_operations() {
+        let mut rcc: U5RccRegs = unsafe { core::mem::zeroed() };
+        let mut gpioa: U5GpioRegs = unsafe { core::mem::zeroed() };
+        let mut gpiob: U5GpioRegs = unsafe { core::mem::zeroed() };
+        let mut spi1_regs: U5SpiRegs = unsafe { core::mem::zeroed() };
+        let mut i2c1_regs: U5I2cRegs = unsafe { core::mem::zeroed() };
+        let mut iwdg_regs: U5IwdgRegs = unsafe { core::mem::zeroed() };
+
+        unsafe {
+            core::ptr::write_volatile(&raw mut rcc.cr, U5RccRegs::CR_HSIRDY);
+            U5RccRegs::enable_spi(&raw mut rcc, "SPI1").unwrap();
+            U5RccRegs::enable_i2c_with_hsi16(&raw mut rcc, "I2C1", 10).unwrap();
+        }
+        assert_ne!(rcc.apb2enr & (1 << 12), 0);
+        assert_ne!(rcc.apb1enr1 & (1 << 21), 0);
+        assert_eq!((rcc.ccipr1 >> 10) & 0b11, 0b10); // I2C1SEL = HSI16
+
+        // U5 SPI1: 独立 TXDR (0x20) / RXDR (0x30) への 8-bit アクセスを検証
+        let sck = unsafe { Pin::<'A', 5>::summon() }.into_alternate::<5>();
+        let miso = unsafe { Pin::<'A', 6>::summon() }.into_alternate::<5>();
+        let mosi = unsafe { Pin::<'A', 7>::summon() }.into_alternate::<5>();
+        let mut spi = unsafe {
+            U5Spi::new_at(
+                &raw mut spi1_regs,
+                &raw mut gpioa,
+                &raw mut gpioa,
+                &raw mut gpioa,
+                sck,
+                miso,
+                mosi,
+                SpiMode::Mode3,
+                HSI16_CLOCK_HZ,
+                4_000_000,
+                8,
+            )
+            .unwrap()
+        };
+        assert_ne!(spi1_regs.cr1 & U5SpiRegs::CR1_CSTART, 0);
+        assert_ne!(
+            spi1_regs.cfg2 & (U5SpiRegs::CFG2_CPOL | U5SpiRegs::CFG2_CPHA),
+            0
+        );
+
+        spi1_regs.sr = U5SpiRegs::SR_TXP | U5SpiRegs::SR_RXP | U5SpiRegs::SR_TXC;
+        spi1_regs.rxdr = 0x7E;
+        let mut rx = [0u8; 1];
+        spi.transfer(&mut rx, &[0x3C]).unwrap();
+        assert_eq!((spi1_regs.txdr & 0xFF) as u8, 0x3C);
+        assert_eq!(rx[0], 0x7E);
+        spi.flush().unwrap();
+
+        // U5 I2C1: PB8/PB9 Open-Drain AF4, AUTOEND write & NACK handling
+        let scl = unsafe { Pin::<'B', 8>::summon() }.into_alternate_open_drain::<4>();
+        let sda = unsafe { Pin::<'B', 9>::summon() }.into_alternate_open_drain::<4>();
+        let mut i2c = unsafe {
+            U5I2c::new_at(
+                &raw mut i2c1_regs,
+                &raw mut gpiob,
+                &raw mut gpiob,
+                scl,
+                sda,
+                HSI16_CLOCK_HZ,
+                400_000,
+                8,
+            )
+            .unwrap()
+        };
+        assert_eq!((gpiob.otyper >> 8) & 0b11, 0b11);
+        i2c1_regs.isr = U5I2cRegs::ISR_TXIS | U5I2cRegs::ISR_STOPF;
+        i2c.write(0x50, &[0xAB]).unwrap();
+        assert_eq!(i2c1_regs.txdr, 0xAB);
+        assert_ne!(i2c1_regs.cr2 & U5I2cRegs::CR2_AUTOEND, 0);
+
+        i2c1_regs.isr = U5I2cRegs::ISR_NACKF;
+        assert_eq!(i2c.write(0x50, &[0x00]), Err(HalError::Nack));
+        assert_ne!(i2c1_regs.icr & U5I2cRegs::ICR_NACKCF, 0);
+
+        // U5 IWDG: 1000 ms 起動 & フィード確認
+        let mut iwdg = unsafe { U5Iwdg::start_with_timeout_at(&raw mut iwdg_regs, 1_000).unwrap() };
+        assert_eq!(iwdg.timeout_ms(), 1_000);
+        HardwareWatchdog::feed(&mut iwdg);
+        assert_eq!(iwdg_regs.kr, 0xAAAA);
+    }
+}

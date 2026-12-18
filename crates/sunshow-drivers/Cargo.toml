@@ -1,0 +1,13 @@
+[package]
+name = "sunshow-drivers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "MCU-agnostic external peripheral/module drivers built solely on sunshow-hal traits"
+
+[dependencies]
+sunshow-hal = { path = "../sunshow-hal" }
+
+[lints]
+workspace = true

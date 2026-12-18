@@ -1,0 +1,30 @@
+{
+  "name": "sunshow-rtos (Embedded Rust)",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "remoteUser": "vscode",
+  "containerUser": "vscode",
+  "runArgs": [
+    "--privileged",
+    "--group-add=keep-groups",
+    "--mount=type=devpts,destination=/dev/pts"
+  ],
+  "mounts": [
+    "source=/dev,target=/dev,type=bind"
+  ],
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "tamasfe.even-better-toml",
+        "probe-rs.probe-rs-debugger",
+        "marus25.cortex-debug",
+        "google.google-antigravity"
+      ],
+      "settings": {
+        "rust-analyzer.check.command": "clippy"
+      }
+    }
+  }
+}

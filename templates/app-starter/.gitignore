@@ -1,0 +1,8 @@
+/target/
+/logs/*
+.env
+keys/
+*.pem
+*.key
+secrets.toml
+.DS_Store

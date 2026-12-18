@@ -1,0 +1,31 @@
+# NUCLEO-F446RE (STM32F446RET6 / ARM Cortex-M4F) ST純正汎用評価ボード定義
+
+[board]
+name = "nucleo_f446re"
+mcu = "STM32F446RE"
+arch = "armv7em"
+flash_kb = 512
+ram_kb = 128
+
+[kernel]
+tick_hz = 1000
+max_tasks = 8
+mpu_enabled = false
+heap_bytes = 0
+
+[gpio.user_led]
+pin = "PA5"
+mode = "output_push_pull"
+active = "high"
+
+[gpio.user_button]
+pin = "PC13"
+mode = "input_pull_up"
+active = "low"
+
+[uart.console]
+peripheral = "USART2"
+tx = "PA2"
+rx = "PA3"
+af = 7
+baudrate = 115200

@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify, QEMU Cortex-M33 MPU E2E & Footprint Budget
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install ARM binutils and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils binutils-arm-none-eabi qemu-system-arm
+
+      - name: Install Rust toolchain and Cortex-M targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv6m-none-eabi,thumbv7em-none-eabihf,thumbv8m.main-none-eabihf
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify version, board TOMLs, unit tests & ROM/RAM budget
+        run: cargo xtask verify
+
+      - name: Check zero compiler warnings (-D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --workspace --all-targets
+
+      - name: Check API documentation (rustdoc -D warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --workspace
+
+      - name: Cross-check #![no_std] crates (Cortex-M0+ / M4F / M33F)
+        run: cargo xtask check-embedded
+
+      - name: Run QEMU Cortex-M33 hardware MPU / PSPLIM / Watchdog E2E self-test
+        run: cargo xtask test-qemu
+
+      - name: Build NUCLEO-F446RE ARM firmware binary (.bin)
+        run: cargo xtask build-f446re
+
+      - name: Ensure zero working-tree side effects (VERSION, etc.)
+        run: git diff --exit-code -- ':!Cargo.lock'
+
+      - name: Publish ROM / RAM footprint & QEMU E2E report to Job Summary
+        if: always()
+        run: |
+          if [ -f logs/footprint_report.log ]; then
+            {
+              echo "### sunshow-rtos ROM / RAM Footprint Report"
+              echo '```text'
+              cat logs/footprint_report.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f logs/qemu_selftest.log ]; then
+            {
+              echo "### QEMU Cortex-M33 (mps2-an505) Hardware Fault Containment E2E Log"
+              echo '```text'
+              cat logs/qemu_selftest.log
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

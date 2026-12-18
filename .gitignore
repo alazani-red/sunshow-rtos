@@ -1,0 +1,19 @@
+# Rust / Cargo ビルド生成物
+/target/
+
+# テスト・実行・シリアルログ（原則ローカル保持、解説は docs/ に記録）
+/logs/*
+!/logs/.gitkeep
+
+# 機密情報・秘密鍵・ローカル環境変数（テンプレートのみ追跡）
+.env
+keys/
+*.pem
+*.key
+**/secrets.toml
+secrets.toml
+
+# エディタ・OS一時ファイル
+.DS_Store
+*.swp
+*~

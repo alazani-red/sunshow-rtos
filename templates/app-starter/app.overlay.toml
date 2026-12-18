@@ -1,0 +1,12 @@
+# Application-specific board & kernel overlay (merged on top of base board.toml at build time)
+
+[kernel]
+tick_hz = 1000
+max_tasks = 4
+mpu_enabled = true
+heap_bytes = 0
+
+[gpio.status_pin]
+pin = "PA6"
+mode = "output_push_pull"
+active = "high"
