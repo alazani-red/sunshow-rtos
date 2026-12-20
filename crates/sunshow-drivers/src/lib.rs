@@ -5,6 +5,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod bg95;
 pub mod cellular_modem;
 pub mod i2c_temp_sensor;
 pub mod spi_flash;
