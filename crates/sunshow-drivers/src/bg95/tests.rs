@@ -333,6 +333,19 @@ fn lost_or_damaged_at_response_is_not_success() {
 }
 
 #[test]
+fn idle_rx_loss_is_visible_until_next_request_and_requires_sync() {
+    let mut m = Modem::new();
+    m.driver.rx_fault();
+    assert_eq!(m.driver.status().error, Some(Error::Rx));
+    assert_eq!(m.driver.status().failed_at, Stage::Idle);
+    m.reply("");
+    m.driver.start(Request::At).unwrap();
+    assert_eq!(m.driver.status().stage, Stage::Sync);
+    m.finish();
+    assert_eq!(m.driver.status().error, None);
+}
+
+#[test]
 fn csq_99_is_an_observation_but_missing_or_invalid_rssi_is_not() {
     for invalid in ["OK", "+CSQ: 32,99\r\nOK", "+CSQ: 98,99\r\nOK"] {
         let mut m = Modem::new();
@@ -351,6 +364,10 @@ fn csq_99_is_an_observation_but_missing_or_invalid_rssi_is_not() {
         m.reply(invalid);
         m.finish();
         assert_eq!(m.driver.status().csq, None);
+        assert_eq!(
+            m.driver.status().error,
+            (invalid != "OK").then_some(Error::Malformed)
+        );
     }
 }
 

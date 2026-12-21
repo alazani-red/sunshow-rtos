@@ -74,7 +74,7 @@ cargo test --locked -p sunshow-drivers --all-features
 
 ### 追加購読と診断 AT
 
-`bg95-remote` 指定時は受信行 255 B、下り本文 200 B、送信用 AT 行 255 B。下り本文に限って ESC を通す。本文 200 B でもトピックやメッセージ番号などを含む通知全体が行上限を超えると受信異常になる。宛先と本文形式をアプリケーションで検査し、次の行までに `read_message()` で回収する。
+`bg95-remote` 指定時は受信行 255 B、下り本文 200 B、送信用 AT 行 255 B。本文 200 B でもトピックやメッセージ番号などを含む通知全体が行上限を超えると受信異常になる。宛先と本文形式をアプリケーションで検査し、次の行までに `read_message()` で回収する。
 
 - 主購読成立後に `subscribe_extra` と `unsubscribe_extra` で別の固定トピックを操作する。要求番号を照合し、主購読の状態と確認時刻は更新しない。`publish_extra` は QoS 0、retain なし、宛先と本文の合計 229 B まで。
 - `diagnostic_at` はアプリケーションで許可した単一行を受け取る。ドライバは操作の権限を判定しない。接続や UART の設定変更、入力待ち・バイナリ転送など、他の処理を妨げる操作をアプリケーション側で除外する。終端応答の期限は 5 秒。受信異常やタイムアウトでは接続を失効させ、通常要求で再同期する。
@@ -112,12 +112,17 @@ cargo test --locked -p sunshow-drivers --no-default-features --features bg95-xtr
 - `request_fix(Priority::Gnss | Priority::Wwan, fix_deadline, restore_deadline)` と `cancel_fix(id)` を使用する。初版は下記の通知を個別イベントとしてキューに積まず、`status()` の `fix_id`、`fix`、`fix_error`、`restored`、`resume` で公開する。未測位応答回数は `no_fix_count`。位置は度の 10 万倍、時刻は UTC の hhmmss、日付は ddmmyy。復帰できない場合は `Request::Restore` で再確認する。
 - `configure(host, port, id, topic, probe)` の後、`Connect` でクライアント 0 を接続し単一の topic を QoS 0 で購読する。試験用の平文・認証なし構成。プロファイル各文字列の上限は順に 64、48、64、48 バイト。`Publish` は同じトピックへ QoS 0、retain なし、最大 72 バイト。`PublishQos1` は個別のトピックを指定する。AT 引数は表示可能 ASCII で二重引用符とバックスラッシュを除く。
 - `Check` または明示的に有効化した測位後の自動確認時、probe が空でなければそのトピックに `ping` を QoS 1・retain なしで送る。空なら未確認とし、明示的な `Subscribe` で購読再確認もできる。測位後の登録待ちは最大約 30 秒、MQTT 復帰の全体期限は 300 秒。1 回の確認につき再接続は 1 回まで。常時監視の実行周期、失敗後の再要求は利用側で決める。切断は `Disconnect` を使う。
-- 下りはインラインの `+QMTRECV` を受信する。受信行 240 バイト、トピック 64 バイト、本文 96 バイトまで。`read_message()` で未読の 1 件をその場で回収する。上書きやサイズ超過は `dropped`、UART 欠落や行長超過は `rx_errors` に記録する。即時回収が必要な場合、受信行ごとに呼び出す。
+- 下りはインラインの `+QMTRECV` を受信する。`bg95-mqtt` では本文に限り ESC をデータとして渡す。解釈はアプリ側に任せ、並行する AT 応答の成功・失敗と混同しない。受信行 240 バイト、トピック 64 バイト、本文 96 バイトまで。`read_message()` で未読の 1 件をその場で回収する。上書きやサイズ超過は `dropped`、UART 欠落や行長超過は `rx_errors` に記録する。即時回収が必要な場合、受信行ごとに呼び出す。
 - 複数クライアント・複数購読、TLS、任意バイナリ、電源終了要求の調停、永続的な接続管理は今後の拡張範囲。モデムに識別番号がない操作は遅延した同種の最終結果を完全には識別できない。実機でのブローカー試験は §7 に従う。
 
 ```sh
 cargo test --locked -p sunshow-drivers bg95
 ```
+
+### 受信異常と網照会
+
+- 待機中も `rx_fault()` で `failed_at = Idle`、`error = Some(Error::Rx)` を次の要求まで通知する。既に検出した `Reset` は保持する。次要求は再同期を経る。アプリ側は通知欠落時に以前の網観測を破棄する。
+- `Request::Net` の最後の CSQ が値なしの終端 OK だけでも、同じ要求で取得した SIM・無線・登録・アタッチは有効。`csq = None` を数値の 99 と区別する。書式異常、タイムアウト、受信欠落は引き続きエラー。
 
 ## 通信復旧用の単発操作
 

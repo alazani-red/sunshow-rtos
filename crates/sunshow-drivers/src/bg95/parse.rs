@@ -381,7 +381,6 @@ fn message(mut f: Fields<'_>) -> Option<Line<'_>> {
         Some(f.word()?)
     };
     let payload = quoted(f.0?.trim_ascii())?;
-    #[cfg(feature = "bg95-remote")]
     if !topic.iter().all(|&c| matches!(c, 32..=126 | b'\t')) {
         return None;
     }
@@ -401,6 +400,8 @@ macro_rules! response_names {
             Other,
         }
 
+        // AVR では大きな受信解析関数から表検索を分離し、相対呼び出しの範囲超過を避ける。
+        #[cfg_attr(target_arch = "avr", inline(never))]
         fn tag(name: &[u8]) -> Tag {
             const NAMES: &[(&[u8], Tag)] = &[
                 $( $(#[$attr])* ($name, Tag::$tag), )+
@@ -668,11 +669,11 @@ pub fn parse(line: &[u8]) -> Line<'_> {
         b"POWERED DOWN" => Line::PoweredDown,
         [b'+', ..] => {
             let (name, rest) = split(line, b':');
-            // 旧来のデバッグ開始印 ESC は下り本文だけで許す。
+            // MQTT 下り本文の ESC はデータとして渡す。意味の判定はアプリ側。
             let name = tag(name);
-            #[cfg(feature = "bg95-remote")]
+            #[cfg(feature = "bg95-mqtt")]
             let message = matches!(name, Tag::Qmtrecv);
-            #[cfg(not(feature = "bg95-remote"))]
+            #[cfg(not(feature = "bg95-mqtt"))]
             let message = false;
             if !line
                 .iter()
@@ -988,6 +989,13 @@ mod tests {
         );
         assert_eq!(parse(b"+QMTRECV: 0,2,\"a\",\"\""), Message(b"a", b""));
         assert_eq!(parse(b"+QMTRECV: 1,0,\"a\",\"b\""), Other);
+        assert_eq!(
+            parse(b"+QMTRECV: 0,0,\"a\",3,\"x\x1by\""),
+            Message(b"a", b"x\x1by")
+        );
+        assert_eq!(parse(b"+QMTRECV: 0,0,\"a\x1b\",\"b\""), Malformed);
+        assert_eq!(parse(b"+QMTRECV: 0,0,\"a\",\"\x1a\""), Malformed);
+        assert_eq!(parse(b"+QMTPUB: 0,1,\x1b"), Malformed);
     }
 
     #[test]

@@ -794,8 +794,9 @@ impl Engine {
                     Temperature if self.temperature.is_none() => {
                         return self.fail(Error::Malformed);
                     }
-                    Sync | Sim | Rf | Register | Attach | Signal | PriorityRead | Verify
-                    | Locate | Running | Stopped | XtraRead | XtraTime | XtraInfo | XtraVerify
+                    // Net の CSQ は任意。終端 OK のみなら今回の強度は None のまま。
+                    Sync | Sim | Rf | Register | Attach | PriorityRead | Verify | Locate
+                    | Running | Stopped | XtraRead | XtraTime | XtraInfo | XtraVerify
                     | XtraData | XtraCached | XtraAutoRead | Ufs
                         if !self.reply =>
                     {

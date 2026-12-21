@@ -831,6 +831,10 @@ impl Driver {
         e.dirty = true;
         if e.s.stage != Stage::Idle {
             e.interrupt(Error::Rx);
+        } else if e.s.error != Some(Error::Reset) {
+            // 待機中でも通知を失った可能性がある。次の要求まで欠落を明示する。
+            e.s.failed_at = Stage::Idle;
+            e.s.error = Some(Error::Rx);
         }
     }
 
