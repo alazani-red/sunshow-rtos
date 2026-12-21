@@ -58,9 +58,12 @@ ATmega4809（`AVRxt`）には Cortex-M の `PendSV`・特権分離・MPU・ハ�
 ## 3. 実機ビルド＆UPDI 書き込み手順
 
 ### 3.1 ホスト上での単体・統合テスト（`stable` Rust で即実行可）
+[ADC0・VREF と内蔵 EEPROM の API・制約・試験](avr_atmega4809_adc_eeprom.md) は独立した feature で選択します。
+
 ```bash
 cargo test -p sunshow-arch --no-default-features --features avr
 cargo test -p sunshow-avr-mega0
+cargo test -p sunshow-avr-mega0 --features adc,eeprom
 cargo test -p sunshow-atmega4809-app
 cargo xtask verify
 ```

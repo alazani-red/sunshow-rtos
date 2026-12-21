@@ -1,4 +1,8 @@
 #![no_std]
+#![cfg_attr(
+    all(target_arch = "avr", feature = "eeprom"),
+    feature(asm_experimental_arch)
+)]
 //! `sunshow-avr-mega0`: Microchip megaAVR 0-series（ATmega4809 等・DS40002016）向けの
 //! ゼロ外部依存レジスタレベル HAL ドライバ群。
 //!
@@ -8,9 +12,18 @@
 //! - **シリアル (`USART0..3`)**：同期 [`SerialPort`] および割り込み駆動ゼロスピン [`NonBlockingSerialHw`]
 //! - **共有バス (`SPI0` / `TWI0`)**：[`SpiBus`] / [`I2cBus`] マスタ実装
 //! - **ウォッチドッグ (`WDT`)**：[`HardwareWatchdog`]（`CCP` 保護有効化＋`wdr` フィード）
+//! - **アナログ入力**（feature `adc`）：ADC0 の 10 bit 単発変換と内部基準電圧
+//! - **内蔵 EEPROM**（feature `eeprom`）：NVMCTRL の 1 バイト更新、検証、逐次書き込み
 
 #[cfg(test)]
 extern crate std;
+
+#[cfg(feature = "adc")]
+pub mod adc;
+#[cfg(any(feature = "adc", feature = "eeprom"))]
+mod deadline;
+#[cfg(feature = "eeprom")]
+pub mod eeprom;
 
 use core::marker::PhantomData;
 use core::ptr::{read_volatile, write_volatile};

@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 description = "Microchip megaAVR 0-series (ATmega4809 / DS40002016) zero-dependency register-level HAL drivers for sunshow-rtos"
 
+[features]
+adc = []
+eeprom = []
+
 [dependencies]
 sunshow-arch = { path = "../sunshow-arch", default-features = false, features = ["avr"] }
 sunshow-hal = { path = "../sunshow-hal" }
