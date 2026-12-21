@@ -3,6 +3,8 @@
 mod auth;
 #[cfg(any(feature = "bg95-identity", feature = "bg95-temperature"))]
 mod info;
+#[cfg(feature = "bg95-operator")]
+mod operator;
 
 use super::*;
 use std::{format, string::String, vec::Vec};

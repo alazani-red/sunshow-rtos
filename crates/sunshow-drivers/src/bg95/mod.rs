@@ -7,12 +7,20 @@ pub use auth::ApnAuth;
 #[cfg(feature = "bg95-mqtt-auth")]
 pub use auth::MqttLogin;
 mod command;
-#[cfg(any(feature = "bg95-identity", feature = "bg95-temperature"))]
+#[cfg(any(
+    feature = "bg95-identity",
+    feature = "bg95-temperature",
+    feature = "bg95-operator"
+))]
 mod info;
 #[cfg(feature = "bg95-identity")]
 pub use info::Identity;
 #[cfg(feature = "bg95-temperature")]
 pub use info::Temperature;
+#[cfg(feature = "bg95-operator")]
+mod operator;
+#[cfg(feature = "bg95-operator")]
+pub use operator::{Operator, Plmn};
 mod parse;
 #[cfg(feature = "bg95-remote")]
 mod remote;
@@ -181,6 +189,12 @@ pub enum Stage {
     Diagnostic,
     Identity,
     Temperature,
+    #[cfg(feature = "bg95-operator")]
+    OperatorRead,
+    #[cfg(feature = "bg95-operator")]
+    OperatorSelect,
+    #[cfg(feature = "bg95-operator")]
+    OperatorFormat,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,6 +370,8 @@ struct Engine {
     identity_len: u8,
     #[cfg(feature = "bg95-temperature")]
     temperature: Option<Temperature>,
+    #[cfg(feature = "bg95-operator")]
+    operator: Option<Operator>,
 }
 
 #[cfg(feature = "bg95-mqtt")]
@@ -445,6 +461,8 @@ impl Driver {
                 identity_len: 0,
                 #[cfg(feature = "bg95-temperature")]
                 temperature: None,
+                #[cfg(feature = "bg95-operator")]
+                operator: None,
             },
             line: Bytes::new(),
             discard: false,
@@ -534,7 +552,7 @@ impl Driver {
     }
 
     /// ビルド対象外の要求は待機中に Error::Argument を返し、送信を開始しない。
-    /// Request と Stage の番号・列挙子は機能選択によらず共通。
+    /// 既存の Request と Stage の番号は機能選択によらず共通。
     pub fn start(&mut self, request: Request<'_>) -> Result<(), Error> {
         use Request::*;
         if self.busy() {
@@ -800,7 +818,11 @@ impl Driver {
                 let line = parse(raw);
                 #[cfg(feature = "bg95-remote")]
                 let line = self.engine.diagnostic_line(raw, line);
-                #[cfg(any(feature = "bg95-identity", feature = "bg95-temperature"))]
+                #[cfg(any(
+                    feature = "bg95-identity",
+                    feature = "bg95-temperature",
+                    feature = "bg95-operator"
+                ))]
                 if matches!(line, Line::Other) {
                     self.engine.info_line(raw);
                 }
@@ -822,7 +844,11 @@ impl Driver {
         {
             e.response_len = 0;
         }
-        #[cfg(any(feature = "bg95-identity", feature = "bg95-temperature"))]
+        #[cfg(any(
+            feature = "bg95-identity",
+            feature = "bg95-temperature",
+            feature = "bg95-operator"
+        ))]
         e.clear_info();
         e.s.rx_errors = e.s.rx_errors.saturating_add(1);
         e.s.subscribed = false;

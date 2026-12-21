@@ -12,6 +12,7 @@ description = "MCU-agnostic external peripheral/module drivers built solely on s
 default = ["bg95-gnss", "bg95-xtra", "bg95-ufs", "bg95-mqtt", "bg95-mqtt-check", "bg95-ping", "bg95-dns"]
 # 個別照会・認証は診断 AT や MQTT の有無に応じて独立して選択する。
 bg95-identity = []
+bg95-operator = []
 bg95-temperature = []
 bg95-apn-auth = []
 bg95-mqtt-auth = ["bg95-mqtt"]

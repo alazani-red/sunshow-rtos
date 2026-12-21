@@ -1,6 +1,8 @@
 //! 端末情報は要求ごとに取得する。UART の送信済み領域を再利用し、
 //! 識別子を常駐の Status やその Debug 出力に含めない。
-use super::{Driver, Engine, Error, Job, Stage};
+#[cfg(any(feature = "bg95-identity", feature = "bg95-temperature"))]
+use super::{Driver, Error, Job};
+use super::{Engine, Stage};
 
 #[cfg(feature = "bg95-identity")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +24,7 @@ pub struct Temperature {
     pub extra: Option<i16>,
 }
 
+#[cfg(any(feature = "bg95-identity", feature = "bg95-temperature"))]
 impl Driver {
     #[cfg(feature = "bg95-identity")]
     /// 1 項目を非同期で照会する。完了後は status().error と identity を確認する。
@@ -73,6 +76,10 @@ impl Driver {
 
 impl Engine {
     pub(super) fn clear_info(&mut self) {
+        #[cfg(feature = "bg95-operator")]
+        {
+            self.operator = None;
+        }
         #[cfg(feature = "bg95-identity")]
         {
             self.identity_len = 0;
@@ -110,6 +117,17 @@ impl Engine {
                 }
                 self.identity_len = self.tx.store_identity(value).unwrap_or(0);
                 self.reply = true;
+            }
+            #[cfg(feature = "bg95-operator")]
+            Stage::OperatorRead => {
+                if let Some(fields) = raw.strip_prefix(b"+COPS:") {
+                    self.operator = if self.reply {
+                        None
+                    } else {
+                        super::parse::operator(fields)
+                    };
+                    self.reply = true;
+                }
             }
             #[cfg(feature = "bg95-temperature")]
             Stage::Temperature => {

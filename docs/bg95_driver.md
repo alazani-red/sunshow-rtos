@@ -4,10 +4,11 @@
 
 ## ビルド時の機能選択
 
-`sunshow-drivers` の既定は従来の診断・通信機能一式。初期設定、遠隔診断、端末情報、温度と各認証は明示的に選択する。使用する機能を絞る場合は依存側で `default-features = false` を指定し、必要な機能を追加する。AT、SIM、網登録・アタッチ、APN、PDP、無線の停止・再開とモデムの終了は基本構成で使える。複数の依存元から有効化された機能は統合されるので、最終的な機能を `cargo tree -e features -i sunshow-drivers` で確認する。
+`sunshow-drivers` の既定は従来の診断・通信機能一式。初期設定、遠隔診断、端末情報、事業者選択、温度と各認証は明示的に選択する。使用する機能を絞る場合は依存側で `default-features = false` を指定し、必要な機能を追加する。AT、SIM、網登録・アタッチ、APN、PDP、無線の停止・再開とモデムの終了は基本構成で使える。複数の依存元から有効化された機能は統合されるので、最終的な機能を `cargo tree -e features -i sunshow-drivers` で確認する。
 
 | Cargo feature | 追加する機能 |
 | --- | --- |
+| `bg95-operator` | 事業者の照会、数値表示、手動失敗時に自動へ移行する選択と自動選択 |
 | `bg95-identity` | IMEI、モデム詳細版、ICCID、IMSI、MSISDN の個別照会 |
 | `bg95-temperature` | QTEMP によるモデム内温度の照会 |
 | `bg95-apn-auth` | APN のユーザー名・パスワード・認証方式 |
@@ -22,7 +23,7 @@
 | `bg95-ping` | IP PING |
 | `bg95-dns` | 明示的な DNS 照会 |
 
-`Request`、`Stage`、`Line` の列挙子を共有し、機能を外してもステージ番号を維持する。未対応の要求は通常の待機中に `Error::Argument` となり、AT は発行しない。対応する AT 生成と応答解析、不要なバッファをビルド時に除外する。PDP 失効通知は常に処理する。
+既存のステージ番号は機能選択によらず維持する。`bg95-operator` を選ぶと `Stage` の末尾に `OperatorRead`、`OperatorSelect`、`OperatorFormat` が加わる。未対応の要求は通常の待機中に `Error::Argument` となり、AT は発行しない。対応する AT 生成と応答解析、不要なバッファをビルド時に除外する。PDP 失効通知は常に処理する。
 
 - 測位 API は GNSS、`configure` と `read_message` は MQTT、`set_mqtt_auto_resume` は MQTT 確認機能を有効にした場合に利用できる。確認機能なしの `configure` では `probe` に空スライスを指定する。
 - `Status::ufs` と `Status::xtra` はそれぞれの機能を選択したときだけ公開する。`Xtra::file_bytes` は両方が有効なときだけ存在する。
@@ -34,6 +35,24 @@
 cargo test --locked -p sunshow-drivers --no-default-features
 cargo test --locked -p sunshow-drivers --no-default-features --features bg95-xtra,bg95-mqtt,bg95-ping,bg95-dns
 ```
+
+### 事業者の選択と照会
+
+[選択 API](../crates/sunshow-drivers/src/bg95/operator.rs) は `bg95-operator` 単独で利用できる。処理中も既存の UART と `poll` を進める。選択の時期、SIM ごとの優先先、登録状態の判定、長時間の未登録時の対応は利用側で決める。
+
+| 要求 | AT | 動作 |
+| --- | --- | --- |
+| `request_operator()` | `AT+COPS?` | `operator()` でモード 0・1・2・4、任意の表示形式、数値形式で返った場合の PLMN を取り出す。事業者未選択のモードのみの応答も受け付ける |
+| `numeric_operator_format()` | `AT+COPS=3,2` | 表示形式だけを数値にする。登録・解除を要求しない。英数の事業者名から PLMN を推定せず、必要なときに設定してから再照会する |
+| `select_operator(Some(plmn))` | `AT+COPS=4,2,"<PLMN>"` | 指定先への手動選択に失敗した場合にモデムが自動選択へ移る。アクセス技術を指定しない |
+| `select_operator(None)` | `AT+COPS=0` | 自動選択を要求する |
+
+- `Plmn::new` は ASCII 数字 5～6 桁のみ許可し、`as_bytes()` は先頭ゼロも返す。不正入力の `None` と意図した自動選択を呼出し側で区別する。
+- `operator()` は要求に対応する 1 件の正常応答と終端 OK を得てから次の要求まで有効。数値 PLMN は引用符付きで、AcT が付く場合は 0・8・9 を受け付ける。欠落・不正・重複は `Malformed`。UART 欠落・リセットでも結果を破棄する。登録変化通知は `take_registration_urc()` で別に扱う。
+- `select_operator` は MQTT の接続要求中・接続中なら `Busy`。選択要求時は以前の登録・アタッチ・電波強度・PDP の観測を無効化する。終端 OK の後も `Request::Net`、`Request::Pdp` などで確認する。
+- [Quectel AT Commands Manual V2.0 §6.2](https://quectel.com/content/uploads/2021/03/Quectel_BG95BG77BG600L_Series_AT_Commands_Manual_V2.0-2.pdf#page=59) は即時反映・自動保存、最大応答 180 秒と記載。各要求の応答期限を 180 秒にした。タイムアウト後は `Request::At` で再同期し、選択状態と登録を確認する。終端が届かない場合の設定成否、モード 4 の登録成功後に圏外へ入った際の動作、再起動後の実際の保持内容と探索時間は対象機での確認が必要。全事業者検索・履歴消去・設定の自動再発行はしない。
+
+[仮想 UART 試験](../crates/sunshow-drivers/src/bg95/tests/operator.rs) は `cargo test --locked -p sunshow-drivers --no-default-features --features bg95-operator` で実行する。MQTT との併用試験には `--all-features` を使う。
 
 ### 端末・SIM 情報と温度の個別照会
 

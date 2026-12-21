@@ -97,6 +97,41 @@ fn quoted(data: &[u8]) -> Option<&[u8]> {
     }
 }
 
+// 未選択時はモードのみ。英数表示の事業者名に含まれるカンマは区切らない。
+#[cfg(feature = "bg95-operator")]
+pub(super) fn operator(fields: &[u8]) -> Option<super::Operator> {
+    let mut f = Fields(Some(fields));
+    let mode = f.byte()?;
+    if !matches!(mode, 0..=2 | 4) {
+        return None;
+    }
+    let mut result = super::Operator {
+        mode,
+        format: None,
+        plmn: None,
+    };
+    if f.0.is_some() {
+        let format = f.byte()?;
+        if format > 2 {
+            return None;
+        }
+        result.format = Some(format);
+        if let Some(rest) = f.0 {
+            let text = rest.trim_ascii_start().strip_prefix(b"\"")?;
+            let (name, tail) = split(text, b'"');
+            if format == 2 {
+                result.plmn = Some(super::Plmn::new(name)?);
+            }
+            match tail?.trim_ascii() {
+                [] => {}
+                [b',', act @ ..] if matches!(act.trim_ascii(), b"0" | b"8" | b"9") => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(result)
+}
+
 // CNUM の第 1 欄は空または引用符付きラベル。数字やカンマを含む場合もある。
 #[cfg(feature = "bg95-identity")]
 pub(super) fn msisdn(fields: &[u8]) -> Option<&[u8]> {
