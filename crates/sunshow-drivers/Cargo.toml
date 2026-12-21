@@ -6,6 +6,22 @@ rust-version.workspace = true
 license.workspace = true
 description = "MCU-agnostic external peripheral/module drivers built solely on sunshow-hal traits"
 
+[features]
+# The default preserves the complete BG95 API. AT, SIM, registration, PDP and radio
+# control are always available, including with --no-default-features.
+default = ["bg95-gnss", "bg95-xtra", "bg95-ufs", "bg95-mqtt", "bg95-mqtt-check", "bg95-ping", "bg95-dns"]
+bg95-gnss = []
+bg95-xtra = ["bg95-gnss"]
+# Opt-in startup check, independent of manual data management.
+bg95-xtra-init = ["bg95-gnss"]
+bg95-ufs = []
+bg95-mqtt = []
+# Optional extra subscriptions and serialized diagnostic AT queries.
+bg95-remote = ["bg95-mqtt"]
+bg95-mqtt-check = ["bg95-mqtt"]
+bg95-ping = []
+bg95-dns = []
+
 [dependencies]
 sunshow-hal = { path = "../sunshow-hal" }
 

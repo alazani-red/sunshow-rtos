@@ -19,6 +19,12 @@ pub enum Line<'a> {
     Cme(u16),
     Ready,
     AppReady,
+    PoweredDown,
+    PingReply(&'a [u8]),
+    PingResult(bool),
+    DnsCount(u8),
+    DnsAddress(bool),
+    MqttSetting(&'a [u8], &'a [u8]),
     Sim(bool),
     Rf(u8),
     Registration(u8),
@@ -49,6 +55,8 @@ pub enum Line<'a> {
     Connect(u8, u8, u8),
     Connection(u8, u8),
     Sub(u8, u16, u8, u8),
+    #[cfg(feature = "bg95-remote")]
+    Unsub(u8, u16, u8),
     Pub(u8, u16, u8),
     Closed(u8, u8),
     Disconnected(u8, u8),
@@ -67,16 +75,17 @@ fn split(data: &[u8], delimiter: u8) -> (&[u8], Option<&[u8]>) {
     }
 }
 
-fn number(data: &[u8]) -> Option<u32> {
+pub(super) fn number(data: &[u8]) -> Option<u32> {
     if data.is_empty() {
         return None;
     }
     let mut n = 0u32;
     for &c in data {
-        if !c.is_ascii_digit() {
+        let digit = c.wrapping_sub(b'0');
+        if digit > 9 || n > u32::MAX / 10 || (n == u32::MAX / 10 && digit > (u32::MAX % 10) as u8) {
             return None;
         }
-        n = n.checked_mul(10)?.checked_add(u32::from(c - b'0'))?;
+        n = n * 10 + u32::from(digit);
     }
     Some(n)
 }
@@ -98,7 +107,7 @@ impl<'a> Fields<'a> {
     }
 
     fn byte(&mut self) -> Option<u8> {
-        u8::try_from(number(self.take()?)?).ok()
+        u8::try_from(self.word()?).ok()
     }
 
     fn word(&mut self) -> Option<u16> {
@@ -113,6 +122,7 @@ impl<'a> Fields<'a> {
         }
     }
 
+    #[cfg(feature = "bg95-xtra")]
     fn xtra_validity(&mut self) -> Option<u16> {
         let value = self.word()?;
         // 失効・未取得時に日時が空欄または省略される場合がある。
@@ -125,6 +135,7 @@ impl<'a> Fields<'a> {
 }
 
 // 日時の途中にカンマがあるため末尾全体を渡す。注入時刻と有効開始日時の共通書式。
+#[cfg(feature = "bg95-xtra")]
 fn xtra_time(raw: &[u8]) -> Option<bool> {
     let value = match raw.trim_ascii() {
         [b'"', text @ .., b'"'] => text.trim_ascii(),
@@ -152,6 +163,7 @@ fn xtra_time(raw: &[u8]) -> Option<bool> {
     Some(true)
 }
 
+#[cfg(feature = "bg95-xtra")]
 fn pair(tens: u8, units: u8) -> Option<u8> {
     if tens.is_ascii_digit() && units.is_ascii_digit() {
         Some((tens - b'0') * 10 + (units - b'0'))
@@ -161,6 +173,7 @@ fn pair(tens: u8, units: u8) -> Option<u8> {
 }
 
 // 符号と小数点を分ける。浮動小数点演算や文字列バッファを使わない。
+#[cfg(any(feature = "bg95-gnss", feature = "bg95-mqtt"))]
 fn unsigned(data: &[u8]) -> &[u8] {
     match data {
         [b'-', rest @ ..] => rest,
@@ -168,6 +181,7 @@ fn unsigned(data: &[u8]) -> &[u8] {
     }
 }
 
+#[cfg(feature = "bg95-gnss")]
 fn decimal(data: &[u8]) -> Option<(u32, &[u8])> {
     let (whole, frac) = split(data, b'.');
     let whole = number(whole)?;
@@ -181,6 +195,7 @@ fn decimal(data: &[u8]) -> Option<(u32, &[u8])> {
     }
 }
 
+#[cfg(feature = "bg95-gnss")]
 fn coordinate(data: &[u8], limit: u32) -> Option<i32> {
     let (whole, fraction) = decimal(unsigned(data))?;
     // 丸める前の値で範囲を確認する。90.000001 などを 90 度として通さない。
@@ -206,6 +221,7 @@ fn coordinate(data: &[u8], limit: u32) -> Option<i32> {
     })
 }
 
+#[cfg(feature = "bg95-gnss")]
 fn location(f: &mut Fields<'_>) -> Option<Fix> {
     // 時分秒は桁ごとに範囲を確認し、32 ビットの除算を避ける。
     let (time, fraction) = split(f.take()?, b'.');
@@ -258,21 +274,39 @@ fn location(f: &mut Fields<'_>) -> Option<Fix> {
 }
 
 // QICSGP で指定する IPv4 の割当を確認する。アドレス自体は保持しない。
-fn ipv4_assigned(ip: &[u8]) -> Option<bool> {
+pub(super) fn ipv4_assigned(ip: &[u8]) -> Option<bool> {
     if ip.is_empty() || ip == b"0" {
         return Some(false);
     }
-    let mut rest = Some(ip);
+    let mut dots = 0u8;
+    let mut width = 0u8;
+    let mut octet = 0u16;
     let mut assigned = false;
-    for _ in 0..4 {
-        let (octet, tail) = split(rest?, b'.');
-        if octet.len() > 3 {
-            return None;
+    for &c in ip {
+        if c == b'.' {
+            if width == 0 || dots == 3 {
+                return None;
+            }
+            dots += 1;
+            octet = 0;
+            width = 0;
+        } else {
+            if !c.is_ascii_digit() || width == 3 {
+                return None;
+            }
+            octet = octet * 10 + u16::from(c - b'0');
+            if octet > 255 {
+                return None;
+            }
+            assigned |= octet != 0;
+            width += 1;
         }
-        assigned |= u8::try_from(number(octet)?).ok()? != 0;
-        rest = tail;
     }
-    if rest.is_some() { None } else { Some(assigned) }
+    if dots == 3 && width != 0 {
+        Some(assigned)
+    } else {
+        None
+    }
 }
 
 fn registration(mut f: Fields<'_>) -> Option<Line<'_>> {
@@ -307,6 +341,7 @@ fn registration(mut f: Fields<'_>) -> Option<Line<'_>> {
     })
 }
 
+#[cfg(feature = "bg95-mqtt")]
 fn message(mut f: Fields<'_>) -> Option<Line<'_>> {
     if f.byte()? != 0 {
         return Some(Line::Other);
@@ -330,6 +365,10 @@ fn message(mut f: Fields<'_>) -> Option<Line<'_>> {
         Some(f.word()?)
     };
     let payload = quoted(f.0?.trim_ascii())?;
+    #[cfg(feature = "bg95-remote")]
+    if !topic.iter().all(|&c| matches!(c, 32..=126 | b'\t')) {
+        return None;
+    }
     if length.is_some_and(|n| usize::from(n) != payload.len()) {
         return None;
     }
@@ -355,15 +394,22 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             }
             Line::Csq(rssi)
         }
+        #[cfg(feature = "bg95-gnss")]
         b"+QGPSCFG" => match f.take()? {
             b"\"priority\"" => Line::Priority(u8::from(f.flag()?), f.byte()?),
+            #[cfg(any(feature = "bg95-xtra", feature = "bg95-xtra-init"))]
             b"\"xtra_autodownload\"" => Line::XtraAuto(f.flag()?),
+            #[cfg(feature = "bg95-xtra")]
             b"\"xtra_info\"" => Line::XtraInfo(f.xtra_validity()?),
             _ => return Some(Line::Other),
         },
+        #[cfg(any(feature = "bg95-xtra", feature = "bg95-xtra-init"))]
         b"+QGPSXTRA" => Line::Xtra(f.flag()?),
+        #[cfg(feature = "bg95-xtra")]
         b"+QGPSXTRATIME" => Line::XtraTime(xtra_time(f.0.take()?)?),
+        #[cfg(feature = "bg95-xtra")]
         b"+QGPSXTRADATA" => Line::XtraData(f.xtra_validity()?),
+        #[cfg(feature = "bg95-xtra")]
         b"+QGPSURC" => {
             if f.take()? != b"\"XTRA_DL\"" {
                 return Some(Line::Other);
@@ -371,6 +417,7 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             let result = f.take()?;
             Line::XtraDownload(number(unsigned(result))? == 0 && !result.starts_with(b"-"))
         }
+        #[cfg(feature = "bg95-ufs")]
         b"+QFLDS" => {
             let free = number(f.take()?)?;
             let total = number(f.take()?)?;
@@ -379,13 +426,16 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             }
             Line::Ufs(free, total)
         }
+        #[cfg(all(feature = "bg95-ufs", feature = "bg95-xtra"))]
         b"+QFLST" => {
             if !matches!(f.take()?, b"\"UFS:xtra.bin\"" | b"\"xtra.bin\"") {
                 return Some(Line::Other);
             }
             Line::UfsFile(number(f.take()?)?)
         }
+        #[cfg(feature = "bg95-gnss")]
         b"+QGPS" => Line::Gnss(f.flag()?),
+        #[cfg(feature = "bg95-gnss")]
         b"+QGPSLOC" => Line::Location(location(&mut f)?),
         b"+QIACT" => {
             let id = f.byte()?;
@@ -405,12 +455,51 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             }
             Line::Pdp(id, active && assigned)
         }
-        b"+QIURC" => {
-            if f.take()? != b"\"pdpdeact\"" {
-                return Some(Line::Other);
+        #[cfg(feature = "bg95-ping")]
+        b"+QPING" => {
+            if f.word()? != 0 {
+                Line::PingResult(false)
+            } else {
+                let second = f.take()?;
+                if let Some(ip) = quoted(second) {
+                    if !ipv4_assigned(ip)? {
+                        return None;
+                    }
+                    f.word()?; // bytes
+                    number(f.take()?)?; // time
+                    f.byte()?; // TTL
+                    Line::PingReply(ip)
+                } else {
+                    let sent = number(second)?;
+                    let received = f.byte()?;
+                    let lost = f.byte()?;
+                    for _ in 0..3 {
+                        number(f.take()?)?; // min, max, avg
+                    }
+                    Line::PingResult((sent, received, lost) == (1, 1, 0))
+                }
             }
-            Line::PdpLost(f.byte()?)
         }
+        b"+QIURC" => match f.take()? {
+            b"\"pdpdeact\"" => Line::PdpLost(f.byte()?),
+            #[cfg(feature = "bg95-dns")]
+            b"\"dnsgip\"" => {
+                let value = f.take()?;
+                if let Some(ip) = quoted(value) {
+                    Line::DnsAddress(ipv4_assigned(ip)?)
+                } else if number(value)? != 0 {
+                    return Some(Line::DnsCount(0));
+                } else {
+                    let count = f.byte()?;
+                    number(f.take()?)?; // DNS TTL
+                    Line::DnsCount(count)
+                }
+            }
+            _ => return Some(Line::Other),
+        },
+        #[cfg(feature = "bg95-mqtt")]
+        b"+QMTCFG" => return Some(Line::MqttSetting(quoted(f.take()?)?, f.0?.trim_ascii())),
+        #[cfg(feature = "bg95-mqtt")]
         b"+QMTOPEN" => {
             let idx = f.byte()?;
             let value = f.take()?;
@@ -420,7 +509,9 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             }
             Line::Open(idx, i16::try_from(result).ok()?)
         }
+        #[cfg(feature = "bg95-mqtt")]
         b"+QMTCONN" => {
+            // 2 項目の通知はログイン失敗 (+QMTCONN: 0,2) でも届く。照会機能とは独立。
             let idx = f.byte()?;
             let value = f.byte()?;
             if f.0.is_some() {
@@ -429,6 +520,7 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
                 Line::Connection(idx, value)
             }
         }
+        #[cfg(feature = "bg95-mqtt")]
         b"+QMTSUB" => {
             let idx = f.byte()?;
             let id = f.word()?;
@@ -441,6 +533,7 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             };
             Line::Sub(idx, id, result, value)
         }
+        #[cfg(feature = "bg95-mqtt")]
         b"+QMTPUB" | b"+QMTPUBEX" => {
             let line = Line::Pub(f.byte()?, f.word()?, f.byte()?);
             if f.0.is_some() {
@@ -448,9 +541,21 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             }
             line
         }
+        #[cfg(feature = "bg95-remote")]
+        b"+QMTUNS" => {
+            let line = Line::Unsub(f.byte()?, f.word()?, f.byte()?);
+            if f.0.is_some() {
+                f.byte()?; // 再送回数
+            }
+            line
+        }
+        #[cfg(feature = "bg95-mqtt")]
         b"+QMTCLOSE" => Line::Closed(f.byte()?, f.byte()?),
+        #[cfg(feature = "bg95-mqtt")]
         b"+QMTDISC" => Line::Disconnected(f.byte()?, f.byte()?),
+        #[cfg(feature = "bg95-mqtt")]
         b"+QMTSTAT" => Line::Lost(f.byte()?, f.byte()?),
+        #[cfg(feature = "bg95-mqtt")]
         b"+QMTRECV" => return message(f),
         _ => return Some(Line::Other),
     };
@@ -458,6 +563,8 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
 }
 
 /// 未対応の行と、対応しているが書式の壊れた行を分ける。
+/// 未選択の機能の通知は Other とし、進行中の別の要求を失敗させない。
+#[inline(never)]
 pub fn parse(line: &[u8]) -> Line<'_> {
     let line = line.trim_ascii();
     match line {
@@ -465,11 +572,17 @@ pub fn parse(line: &[u8]) -> Line<'_> {
         b"ERROR" => Line::Error,
         b"RDY" => Line::Ready,
         b"APP RDY" => Line::AppReady,
+        b"POWERED DOWN" => Line::PoweredDown,
         [b'+', ..] => {
-            if !line.iter().all(|c| matches!(c, 32..=126 | b'\t')) {
+            let (name, rest) = split(line, b':');
+            // 旧来のデバッグ開始印 ESC は下り本文だけで許す。
+            let message = cfg!(feature = "bg95-remote") && name == b"+QMTRECV";
+            if !line
+                .iter()
+                .all(|c| matches!(c, 32..=126 | b'\t') || (message && *c == 0x1b))
+            {
                 return Line::Malformed;
             }
-            let (name, rest) = split(line, b':');
             match response(name, Fields(rest)) {
                 Some(line) => line,
                 None => Line::Malformed,
@@ -481,7 +594,28 @@ pub fn parse(line: &[u8]) -> Line<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fix, Line::*, parse};
+    #[cfg(feature = "bg95-gnss")]
+    use super::Fix;
+    use super::{Line::*, parse};
+
+    #[test]
+    fn decimal_boundaries_do_not_wrap() {
+        assert_eq!(super::number(b"004294967295"), Some(u32::MAX));
+        for bad in ["", "4294967296", "4294967300", "0/", "9:"] {
+            assert_eq!(super::number(bad.as_bytes()), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn ipv4_requires_four_complete_octets() {
+        for zero in ["", "0", "0.0.0.0", "000.000.000.000"] {
+            assert_eq!(super::ipv4_assigned(zero.as_bytes()), Some(false));
+        }
+        assert_eq!(super::ipv4_assigned(b"001.000.000.255"), Some(true));
+        for bad in ["1..2.3", "1.2.3.", "1.2.3.0000", "1.2.3.256", "1.2.3.4.5"] {
+            assert_eq!(super::ipv4_assigned(bad.as_bytes()), None, "{bad}");
+        }
+    }
 
     #[test]
     fn modem_and_network() {
@@ -501,6 +635,48 @@ mod tests {
         assert_eq!(parse(b"+QIACT: 2,0,1"), Pdp(2, false));
         assert_eq!(parse(b"+QIURC: \"pdpdeact\",1"), PdpLost(1));
         assert_eq!(parse(b"+QIURC: \"recv\",1"), Other);
+    }
+
+    #[test]
+    fn only_selected_notifications_are_recognized() {
+        let cases = [
+            (cfg!(feature = "bg95-gnss"), "+QGPS: 1", Gnss(true)),
+            (
+                cfg!(feature = "bg95-xtra"),
+                "+QGPSCFG: \"xtra_info\",0,",
+                XtraInfo(0),
+            ),
+            (
+                cfg!(feature = "bg95-xtra"),
+                "+QGPSURC: \"XTRA_DL\",0",
+                XtraDownload(true),
+            ),
+            (cfg!(feature = "bg95-ufs"), "+QFLDS: 1,2", Ufs(1, 2)),
+            (
+                cfg!(all(feature = "bg95-ufs", feature = "bg95-xtra")),
+                "+QFLST: \"xtra.bin\",1",
+                UfsFile(1),
+            ),
+            (cfg!(feature = "bg95-mqtt"), "+QMTSTAT: 0,2", Lost(0, 2)),
+            (
+                cfg!(feature = "bg95-mqtt"),
+                "+QMTRECV: 0,0,\"t\",\"x\"",
+                Message(b"t", b"x"),
+            ),
+            (cfg!(feature = "bg95-ping"), "+QPING: 1", PingResult(false)),
+            (
+                cfg!(feature = "bg95-dns"),
+                "+QIURC: \"dnsgip\",0,1,60",
+                DnsCount(1),
+            ),
+        ];
+        for (enabled, text, expected) in cases {
+            assert_eq!(
+                parse(text.as_bytes()),
+                if enabled { expected } else { Other },
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -540,6 +716,7 @@ mod tests {
         assert_eq!(parse(b"+CEREG: 3,,,,0,13"), RegistrationUrc(3));
     }
 
+    #[cfg(feature = "bg95-xtra")]
     #[test]
     fn xtra_time_validity_and_download_notification() {
         assert_eq!(parse(b"+QGPSXTRA: 1"), Xtra(true));
@@ -579,19 +756,31 @@ mod tests {
         assert_eq!(parse(b"+QGPSCFG: \"xtra_download\",1"), Other);
     }
 
+    #[cfg(feature = "bg95-ufs")]
     #[test]
-    fn ufs_space_and_xtra_file() {
+    fn ufs_space() {
         assert_eq!(parse(b"+QFLDS: 1000000,1562624"), Ufs(1_000_000, 1_562_624));
         assert_eq!(parse(b"+QFLDS: 0, 4294967295"), Ufs(0, u32::MAX));
+        for text in ["+QFLDS: 512", "+QFLDS: 512,256", "+QFLDS: 0,4294967296"] {
+            assert_eq!(parse(text.as_bytes()), Malformed, "{text}");
+        }
+    }
+
+    #[cfg(all(feature = "bg95-ufs", feature = "bg95-xtra"))]
+    #[test]
+    fn ufs_xtra_file() {
         assert_eq!(parse(b"+QFLST: \"UFS:xtra.bin\",24376"), UfsFile(24376));
         assert_eq!(parse(b"+QFLST: \"xtra.bin\", 0"), UfsFile(0));
         assert_eq!(parse(b"+QFLST: \"xtra.bin\", 70000"), UfsFile(70000));
         assert_eq!(parse(b"+QFLST: \"RAM:xtra.bin\",24376"), Other);
         assert_eq!(parse(b"+QFLST: \"UFS:xtra.bin.old\",24376"), Other);
+        assert_eq!(parse(b"+QFLST: \"UFS:xtra.bin\",-1"), Malformed);
+        assert_eq!(parse(b"+QFLST: \"xtra.bin\",0,1"), Malformed);
     }
 
+    #[cfg(feature = "bg95-xtra")]
     #[test]
-    fn reject_invalid_xtra_and_ufs() {
+    fn reject_invalid_xtra() {
         for text in [
             "+QGPSXTRA: 2",
             "+QGPSXTRA: 1,0",
@@ -609,16 +798,12 @@ mod tests {
             "+QGPSURC: \"XTRA_DL\"",
             "+QGPSURC: \"XTRA_DL\",-",
             "+QGPSURC: \"XTRA_DL\",0,1",
-            "+QFLDS: 512",
-            "+QFLDS: 512,256",
-            "+QFLDS: 0,4294967296",
-            "+QFLST: \"UFS:xtra.bin\",-1",
-            "+QFLST: \"xtra.bin\",0,1",
         ] {
             assert_eq!(parse(text.as_bytes()), Malformed, "{text}");
         }
     }
 
+    #[cfg(feature = "bg95-gnss")]
     #[test]
     fn gnss_mode_and_fixed_point() {
         assert_eq!(parse(b"+QGPSCFG: \"priority\",1,3"), Priority(1, 3));
@@ -649,6 +834,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "bg95-gnss")]
     #[test]
     fn stationary_fix_and_coordinate_precision() {
         assert_eq!(
@@ -675,10 +861,12 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "bg95-mqtt")]
     #[test]
     fn mqtt_results() {
         assert_eq!(parse(b"+QMTOPEN: 0,-1"), Open(0, -1));
         assert_eq!(parse(b"+QMTCONN: 0,3"), Connection(0, 3));
+        assert_eq!(parse(b"+QMTCONN: 0,2"), Connection(0, 2));
         assert_eq!(parse(b"+QMTCONN: 0,0,5"), Connect(0, 0, 5));
         assert_eq!(parse(b"+QMTSUB: 0,65535,0,0"), Sub(0, 65535, 0, 0));
         assert_eq!(parse(b"+QMTSUB: 0,1,0,128"), Sub(0, 1, 0, 128));
@@ -690,6 +878,7 @@ mod tests {
         assert_eq!(parse(b"+QMTSTAT: 1,1"), Lost(1, 1));
     }
 
+    #[cfg(feature = "bg95-mqtt")]
     #[test]
     fn inline_message() {
         assert_eq!(
@@ -728,6 +917,15 @@ mod tests {
             "+QIACT: 1,1,1,\"192.0.2.1.1\"",
             "+QIACT: 1,1,1,\"192.0.2.1\",\"\"",
             "+QIACT: 1,1,1,\"invalid\"",
+        ] {
+            assert_eq!(parse(text.as_bytes()), Malformed, "{text}");
+        }
+    }
+
+    #[cfg(feature = "bg95-gnss")]
+    #[test]
+    fn reject_invalid_gnss() {
+        for text in [
             "+QGPSCFG: \"priority\",1",
             "+QGPSLOC: 123456.0,35.12345",
             "+QGPSLOC: 123456.0,90.00001,0,1,0,3,0,0,0,201226,08",
@@ -738,6 +936,15 @@ mod tests {
             "+QGPSLOC: 126000.0,0,0,1,0,3,0,0,0,201226,08",
             "+QGPSLOC: 123456.0,0,0,1,0,3,0,0,0,201326,08",
             "+QGPSLOC: 123456.0,0,0,1,0,1,0,0,0,201226,08",
+        ] {
+            assert_eq!(parse(text.as_bytes()), Malformed, "{text}");
+        }
+    }
+
+    #[cfg(feature = "bg95-mqtt")]
+    #[test]
+    fn reject_invalid_mqtt() {
+        for text in [
             "+QMTOPEN: 0,-32769",
             "+QMTOPEN: 0,32768",
             "+QMTCONN: 0,0,",

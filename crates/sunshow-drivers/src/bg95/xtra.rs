@@ -16,6 +16,7 @@ pub struct Xtra {
     pub duration: Option<u16>,
     /// 内蔵ダウンロードの完了通知。注入の成否は別に確認する。
     pub downloaded: Option<bool>,
+    #[cfg(feature = "bg95-ufs")]
     pub file_bytes: Option<u32>,
 }
 
@@ -29,6 +30,7 @@ impl Xtra {
             remaining: None,
             duration: None,
             downloaded: None,
+            #[cfg(feature = "bg95-ufs")]
             file_bytes: None,
         }
     }
@@ -40,6 +42,7 @@ pub(super) enum Operation {
     Enable,
     Auto(bool),
     Refresh,
+    #[cfg(feature = "bg95-ufs")]
     Inject,
     Reboot,
 }
@@ -85,6 +88,7 @@ impl Engine {
             XtraCached => self.finish(None),
             XtraInfo => self.next(Running),
             Running if self.s.running != Some(false) => self.finish(Some(Error::Busy)),
+            #[cfg(feature = "bg95-ufs")]
             Running if op == Inject => {
                 // 手動注入は時刻が必要。内蔵取得ではモデムの時刻同期を利用できる。
                 if self.s.xtra.time != Some(true) {
@@ -97,7 +101,9 @@ impl Engine {
             Register if matches!(self.s.registration, Some(1 | 5)) => self.next(Attach),
             Attach if self.s.attached == Some(true) => self.next(XtraDownload),
             Register | Attach => self.finish(Some(Error::Offline)),
+            #[cfg(feature = "bg95-ufs")]
             XtraFile if self.s.xtra.file_bytes.is_some_and(|n| n > 0) => self.next(XtraInject),
+            #[cfg(feature = "bg95-ufs")]
             XtraFile => self.finish(Some(Error::Unverified)),
             XtraDownload | XtraInject => {
                 self.s.xtra.remaining = None;

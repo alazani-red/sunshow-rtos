@@ -1059,7 +1059,7 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
 
         if let Some(curr_idx) = self.current
             && let Some(Some(tcb)) = self.tasks.get_mut(curr_idx)
-            && tcb.state == TaskState::Running
+            && matches!(tcb.state, TaskState::Running)
         {
             tcb.state = TaskState::Ready;
         }
@@ -1070,7 +1070,7 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         for offset in 0..MAX_TASKS {
             let idx = (self.rr_cursor.wrapping_add(offset)) % MAX_TASKS;
             if let Some(Some(tcb)) = self.tasks.get(idx)
-                && tcb.state == TaskState::Ready
+                && matches!(tcb.state, TaskState::Ready)
                 && (best_idx.is_none() || tcb.priority < best_prio)
             {
                 best_prio = tcb.priority;
@@ -1478,6 +1478,22 @@ mod tests {
     #[cfg(feature = "cortex-m")]
     use core::sync::atomic::AtomicBool;
     use sunshow_arch::HostArch;
+
+    #[test]
+    fn round_robin_skips_blocked_tasks_at_the_same_priority() {
+        let mut sched: Scheduler<4> = Scheduler::new();
+        let a = sched
+            .spawn_task(Priority(2), PrivilegeLevel::Privileged, 0x2000_1000)
+            .unwrap();
+        let b = sched
+            .spawn_task(Priority(2), PrivilegeLevel::Privileged, 0x2000_2000)
+            .unwrap();
+        assert_eq!(sched.select_next(), Some(a));
+        assert_eq!(sched.select_next(), Some(b));
+        assert_eq!(sched.select_next(), Some(a));
+        sched.block_task(b).unwrap();
+        assert_eq!(sched.select_next(), Some(a));
+    }
 
     #[test]
     fn preemptive_priority_sleep_and_fault_containment() {

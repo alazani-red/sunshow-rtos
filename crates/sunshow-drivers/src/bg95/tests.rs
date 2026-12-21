@@ -2,10 +2,73 @@
 use super::*;
 use std::{format, string::String, vec::Vec};
 
+// 無効な機能は送信待ちも副作用も残さず拒否し、基本操作はそのまま使える。
+#[cfg(not(all(
+    feature = "bg95-xtra",
+    feature = "bg95-ufs",
+    feature = "bg95-mqtt-check",
+    feature = "bg95-ping",
+    feature = "bg95-dns"
+)))]
+#[test]
+fn disabled_requests_never_reach_the_uart() {
+    use Request::*;
+    let mut m = Modem::new();
+    let mut reject = |request| {
+        assert_eq!(m.driver.start(request), Err(Error::Argument), "{request:?}");
+        assert!(!m.driver.busy());
+        assert_eq!(m.driver.tx_byte(), None);
+        assert_eq!(m.driver.status().error, None);
+    };
+    #[cfg(not(feature = "bg95-gnss"))]
+    {
+        reject(Mode);
+        reject(Restore);
+    }
+    #[cfg(not(feature = "bg95-ping"))]
+    reject(Ping(b"192.0.2.1"));
+    #[cfg(not(feature = "bg95-dns"))]
+    reject(Dns(b"broker.test"));
+    #[cfg(not(feature = "bg95-mqtt"))]
+    {
+        reject(MqttSetup {
+            keepalive_secs: 180,
+        });
+        reject(Connect);
+        reject(ConnectActive);
+        reject(Subscribe);
+        reject(Publish(b"body"));
+        reject(PublishQos1 {
+            topic: b"lab/data",
+            payload: b"body",
+        });
+        reject(Disconnect);
+    }
+    #[cfg(not(feature = "bg95-mqtt-check"))]
+    reject(Check);
+    #[cfg(not(feature = "bg95-ufs"))]
+    reject(Ufs);
+    #[cfg(not(all(feature = "bg95-xtra", feature = "bg95-ufs")))]
+    reject(XtraInject);
+    #[cfg(not(feature = "bg95-xtra"))]
+    {
+        reject(XtraStatus);
+        reject(XtraEnable);
+        reject(XtraAuto(true));
+        reject(XtraReboot);
+        reject(XtraRefresh);
+    }
+    m.driver.start(Net).unwrap();
+    m.finish();
+    assert_eq!(m.driver.status().attached, Some(true));
+    assert_eq!(m.driver.status().error, None);
+}
+
+#[cfg(feature = "bg95-mqtt")]
 #[test]
 fn discard_overlong_line_once_then_receive_next_message() {
     let mut d = Driver::new();
-    for _ in 0..240 {
+    for _ in 0..LINE_BYTES {
         d.rx_byte(b'x');
     }
     assert_eq!(d.status().rx_errors, 0);
@@ -172,6 +235,7 @@ impl Modem {
             .count()
     }
 
+    #[cfg(feature = "bg95-gnss")]
     fn locate(&mut self, priority: Priority) -> u16 {
         self.driver
             .request_fix(
@@ -182,14 +246,19 @@ impl Modem {
             .unwrap()
     }
 
+    #[cfg(feature = "bg95-mqtt")]
     fn configure(&mut self, probe: &[u8]) {
         self.driver
             .configure(b"broker.test", 1883, b"unit", b"lab/set", probe)
             .unwrap();
     }
 
+    #[cfg(feature = "bg95-mqtt")]
     fn connect(&mut self) {
+        #[cfg(feature = "bg95-mqtt-check")]
         self.configure(b"lab/probe");
+        #[cfg(not(feature = "bg95-mqtt-check"))]
+        self.configure(b"");
         self.driver.start(Request::Connect).unwrap();
         self.finish();
         let s = self.driver.status();
@@ -224,6 +293,7 @@ fn at_is_serial_and_handles_fragmented_echo() {
     assert_eq!(m.driver.status().error, None);
 }
 
+#[cfg(feature = "bg95-mqtt")]
 #[test]
 fn invalid_profile_never_reaches_the_uart() {
     let mut m = Modem::new();
@@ -279,6 +349,7 @@ fn csq_99_is_an_observation_but_missing_or_invalid_rssi_is_not() {
     }
 }
 
+#[cfg(feature = "bg95-gnss")]
 #[test]
 fn retry_516_without_restarting_then_restore_wwan() {
     let mut m = Modem::new();
@@ -311,6 +382,7 @@ fn retry_516_without_restarting_then_restore_wwan() {
     assert_eq!(m.count("AT+QMT"), 0);
 }
 
+#[cfg(feature = "bg95-gnss")]
 #[test]
 fn previous_fix_is_not_reused_after_malformed_location() {
     let mut m = Modem::new();
@@ -325,6 +397,7 @@ fn previous_fix_is_not_reused_after_malformed_location() {
     assert!(s.fix.is_none() && s.error.is_some() && s.restored);
 }
 
+#[cfg(feature = "bg95-gnss")]
 #[test]
 fn deadline_checks_survive_millisecond_rollover() {
     let mut m = Modem::new();
@@ -343,6 +416,7 @@ fn deadline_checks_survive_millisecond_rollover() {
     assert_eq!(m.driver.status().error, None);
 }
 
+#[cfg(feature = "bg95-gnss")]
 #[test]
 fn restore_checks_actual_wwan_load_after_switch() {
     let mut m = Modem::new();
@@ -356,6 +430,7 @@ fn restore_checks_actual_wwan_load_after_switch() {
     assert!(m.count("AT+QGPSCFG=\"priority\"") >= 2);
 }
 
+#[cfg(feature = "bg95-gnss")]
 #[test]
 fn wwan_priority_does_not_escalate_after_no_fix() {
     let mut m = Modem::new();
@@ -372,6 +447,7 @@ fn wwan_priority_does_not_escalate_after_no_fix() {
     assert_eq!(m.count("AT+QGPSLOC=2"), 1);
 }
 
+#[cfg(feature = "bg95-gnss")]
 #[test]
 fn cancellation_discards_late_position_and_old_id_cannot_cancel_new_fix() {
     let mut m = Modem::new();
@@ -392,6 +468,7 @@ fn cancellation_discards_late_position_and_old_id_cannot_cancel_new_fix() {
     assert!(m.driver.status().fix.is_some());
 }
 
+#[cfg(feature = "bg95-gnss")]
 #[test]
 fn fix_survives_independent_restore_timeout() {
     let mut m = Modem::new();
@@ -406,9 +483,11 @@ fn fix_survives_independent_restore_timeout() {
     assert_eq!(m.driver.start(Request::Net), Err(Error::Restore));
 }
 
+#[cfg(all(feature = "bg95-gnss", feature = "bg95-mqtt-check"))]
 #[test]
 fn mqtt_survives_gnss_without_a_second_subscription() {
     let mut m = Modem::new();
+    m.driver.set_mqtt_auto_resume(true);
     m.connect();
     let generation = m.driver.status().generation;
     m.locate(Priority::Gnss);
@@ -435,9 +514,11 @@ fn mqtt_survives_gnss_without_a_second_subscription() {
     }
 }
 
+#[cfg(all(feature = "bg95-gnss", feature = "bg95-mqtt-check"))]
 #[test]
 fn disconnect_during_fix_reconnects_and_restores_subscription() {
     let mut m = Modem::new();
+    m.driver.set_mqtt_auto_resume(true);
     m.connect();
     let generation = m.driver.status().generation;
     m.locate(Priority::Gnss);
@@ -456,6 +537,7 @@ fn disconnect_during_fix_reconnects_and_restores_subscription() {
     assert_eq!(m.count("AT+QMTSUB="), 1);
 }
 
+#[cfg(feature = "bg95-mqtt-check")]
 #[test]
 fn zombie_connection_without_puback_cannot_pass_check() {
     let mut m = Modem::new();
@@ -475,10 +557,11 @@ fn zombie_connection_without_puback_cannot_pass_check() {
     assert!(m.driver.status().error.is_some() || m.count("AT+QMTOPEN=") == 1);
 }
 
+#[cfg(feature = "bg95-mqtt")]
 #[test]
 fn subscription_needs_matching_final_result_not_ok_or_old_notifications() {
     let mut m = Modem::new();
-    m.configure(b"lab/probe");
+    m.configure(b"");
     m.driver.start(Request::Connect).unwrap();
     let id = message_id(&m.until("AT+QMTSUB="));
     m.reply(&format!(
@@ -495,10 +578,11 @@ fn subscription_needs_matching_final_result_not_ok_or_old_notifications() {
     assert!(!m.driver.status().connected && !m.driver.status().subscribed);
 }
 
+#[cfg(feature = "bg95-mqtt")]
 #[test]
 fn refused_subscription_never_sets_subscribed() {
     let mut m = Modem::new();
-    m.configure(b"lab/probe");
+    m.configure(b"");
     m.driver.start(Request::Connect).unwrap();
     let id = message_id(&m.until("AT+QMTSUB="));
     m.reply(&format!("OK\r\n+QMTSUB: 0,{id},0,128"));
@@ -515,6 +599,40 @@ fn refused_subscription_never_sets_subscribed() {
     assert_eq!(m.driver.status().resume, Resume::Reused);
 }
 
+#[cfg(all(feature = "bg95-mqtt", not(feature = "bg95-mqtt-check")))]
+#[test]
+fn mqtt_without_check_keeps_subscriptions_and_qos_one_available() {
+    let mut m = Modem::new();
+    assert_eq!(
+        m.driver
+            .configure(b"broker.test", 1883, b"unit", b"lab/set", b"lab/probe"),
+        Err(Error::Argument)
+    );
+    m.connect();
+    assert_eq!(m.driver.start(Request::Check), Err(Error::Argument));
+    assert!(m.driver.status().connected && m.driver.status().subscribed);
+    assert_eq!(m.next(), None);
+    m.reply(r#"+QMTRECV: 0,0,"lab/set","one""#);
+    assert_eq!(
+        m.driver.read_message(),
+        Some((&b"lab/set"[..], &b"one"[..]))
+    );
+    m.driver.start(SEND).unwrap();
+    let publish = m.next().unwrap();
+    let id = message_id(&publish);
+    assert_eq!(
+        publish,
+        format!(r#"AT+QMTPUBEX=0,{id},1,0,"lab/data","data""#)
+    );
+    let ack = m.now;
+    m.reply(&format!("OK\r\n+QMTPUB: 0,{id},0"));
+    assert_eq!(m.driver.status().last_ack_ms, Some(ack));
+    assert_eq!(m.driver.status().error, None);
+    assert_eq!(m.next(), None);
+    assert_eq!(m.count("AT+QMT"), 1);
+}
+
+#[cfg(feature = "bg95-mqtt-check")]
 #[test]
 fn no_probe_does_not_publish_or_resubscribe_without_permission() {
     let mut m = Modem::new();
@@ -531,6 +649,7 @@ fn no_probe_does_not_publish_or_resubscribe_without_permission() {
     }
 }
 
+#[cfg(all(feature = "bg95-gnss", feature = "bg95-mqtt"))]
 #[test]
 fn explicit_subscription_is_a_round_trip_without_a_probe_publish() {
     let mut m = Modem::new();
@@ -551,6 +670,7 @@ fn explicit_subscription_is_a_round_trip_without_a_probe_publish() {
     assert_eq!(m.count("AT+QMTPUB"), 0);
 }
 
+#[cfg(feature = "bg95-mqtt-check")]
 #[test]
 fn missing_puback_reconnects_once_and_old_ack_is_ignored() {
     let mut m = Modem::new();
@@ -571,9 +691,11 @@ fn missing_puback_reconnects_once_and_old_ack_is_ignored() {
     assert_eq!(m.count("AT+QMTSUB="), 1);
 }
 
+#[cfg(all(feature = "bg95-gnss", feature = "bg95-mqtt-check"))]
 #[test]
 fn context_loss_during_fix_only_restores_the_managed_context() {
     let mut m = Modem::new();
+    m.driver.set_mqtt_auto_resume(true);
     m.connect();
     m.locate(Priority::Gnss);
     m.until("AT+QGPSLOC=2");
@@ -594,6 +716,7 @@ fn context_loss_during_fix_only_restores_the_managed_context() {
     assert_eq!(m.count("AT+QMTSUB="), 1);
 }
 
+#[cfg(feature = "bg95-gnss")]
 #[test]
 fn reset_invalidates_fix_and_in_flight_requests() {
     let mut m = Modem::new();
@@ -613,6 +736,7 @@ fn reset_invalidates_fix_and_in_flight_requests() {
     assert!(m.driver.status().restored);
 }
 
+#[cfg(feature = "bg95-mqtt")]
 #[test]
 fn qos_zero_publish_is_not_a_probe_and_never_injects_a_command() {
     let mut m = Modem::new();
@@ -645,6 +769,22 @@ fn registration_urc_cannot_stand_in_for_a_query() {
 }
 
 #[test]
+fn take_registration_urc_separates_changes_during_a_query() {
+    let mut m = Modem::new();
+    m.reply("+CEREG: 1");
+    assert_eq!(m.driver.take_registration_urc(), Some(1));
+    m.driver.start(Request::Net).unwrap();
+    m.until("AT+CEREG?");
+    assert_eq!(m.driver.take_registration_urc(), None);
+    m.reply("+CEREG: 2,5\r\n+CEREG: 2\r\nOK");
+    m.finish();
+    assert_eq!(m.driver.take_registration_urc(), Some(2));
+    assert_eq!(m.driver.take_registration_urc(), None);
+    assert_eq!(m.driver.status().registration, Some(5));
+}
+
+#[cfg(feature = "bg95-mqtt-check")]
+#[test]
 fn failed_manual_close_after_recovery_never_opens_again() {
     let mut m = Modem::new();
     m.connect();
@@ -663,9 +803,11 @@ fn failed_manual_close_after_recovery_never_opens_again() {
     assert!(m.driver.start(Request::Check).is_err());
 }
 
+#[cfg(all(feature = "bg95-gnss", feature = "bg95-mqtt-check"))]
 #[test]
 fn delayed_registration_after_gnss_does_not_churn_mqtt() {
     let mut m = Modem::new();
+    m.driver.set_mqtt_auto_resume(true);
     m.connect();
     m.locate(Priority::Gnss);
     m.until("AT+CEREG?");
@@ -678,6 +820,7 @@ fn delayed_registration_after_gnss_does_not_churn_mqtt() {
     assert_eq!(m.count("AT+QMTOPEN="), 0);
 }
 
+#[cfg(feature = "bg95-mqtt-check")]
 #[test]
 fn loss_mid_transmission_preserves_the_cr_boundary() {
     let mut m = Modem::new();
@@ -699,6 +842,682 @@ fn loss_mid_transmission_preserves_the_cr_boundary() {
     assert_eq!(m.driver.status().resume, Resume::Reconnected);
 }
 
+#[cfg(feature = "bg95-ping")]
+#[test]
+fn diagnostics_validate_arguments_and_match_ping_packet_and_totals() {
+    let mut m = Modem::new();
+    assert!(valid_host(b"broker.test") && valid_host(b"192.0.2.1"));
+    assert!(!valid_ping_ip(b"broker.test") && !valid_host(b"0.0.0.0"));
+    for request in [
+        Request::Ping(b"broker.test"),
+        Request::Ping(b"0.0.0.0"),
+        Request::Ping(b"192.0.2.256"),
+        Request::Ping(b"192.0.2.1\r"),
+        Request::Dns(b"192.0.2.1"),
+        Request::Dns(b"bad..test"),
+        Request::Dns(b"host-\rAT"),
+        Request::Dns(b"host\",1"),
+    ] {
+        assert_eq!(m.driver.start(request), Err(Error::Argument));
+        assert!(m.driver.tx_byte().is_none());
+    }
+    for (response, error) in [
+        (
+            "+QPING: 0,\"192.0.2.1\",32,20,50\r\n+QPING: 0,1,1,0,20,20,20",
+            None,
+        ),
+        (
+            "+QPING: 0,\"192.0.2.2\",32,20,50\r\n+QPING: 0,1,1,0,20,20,20",
+            Some(Error::Offline),
+        ),
+        ("+QPING: 0,1,0,1,0,0,0", Some(Error::Offline)),
+        ("+QPING: 569", Some(Error::Offline)),
+    ] {
+        m.driver.start(Request::Ping(b"192.0.2.1")).unwrap();
+        assert_eq!(m.next().unwrap(), "AT+QPING=1,\"192.0.2.1\",5,1");
+        m.reply("+QPING: 0,\"192.0.2.1\",32,20,50\r\nOK");
+        assert!(m.driver.busy());
+        m.reply(response);
+        assert!(!m.driver.busy());
+        assert_eq!(m.driver.status().error, error);
+    }
+}
+
+#[cfg(feature = "bg95-dns")]
+#[test]
+fn dns_requires_a_successful_header_and_ipv4_after_ok() {
+    let mut m = Modem::new();
+    let req = Request::Dns(b"broker.test");
+    m.driver.start(req).unwrap();
+    assert_eq!(m.next().unwrap(), "AT+QIDNSGIP=1,\"broker.test\"");
+    m.reply("+QIURC: \"dnsgip\",0,1,60\r\nOK\r\n+QIURC: \"dnsgip\",\"192.0.2.9\"");
+    assert!(m.driver.busy());
+    m.reply("+QIURC: \"dnsgip\",0,2,60\r\n+QIURC: \"dnsgip\",\"192.0.2.1\"");
+    assert!(m.driver.busy());
+    m.reply("+QIURC: \"dnsgip\",\"192.0.2.2\"");
+    assert!(!m.driver.busy());
+    assert_eq!(m.driver.status().error, None);
+    for failure in ["565", "0,0,60", "0,1,60\r\n+QIURC: \"dnsgip\",\"0.0.0.0\""] {
+        m.driver.start(req).unwrap();
+        m.until("AT+QIDNSGIP=");
+        m.reply(&format!("OK\r\n+QIURC: \"dnsgip\",{failure}"));
+        assert_eq!(m.driver.status().error, Some(Error::Offline));
+        assert_eq!(m.driver.status().failed_at, Stage::Dns);
+    }
+}
+
+#[cfg(all(feature = "bg95-ping", feature = "bg95-dns"))]
+#[test]
+fn timed_out_diagnostic_resyncs_without_reusing_an_untagged_reply() {
+    let mut m = Modem::new();
+    let ping = Request::Ping(b"192.0.2.1");
+    let dns = Request::Dns(b"broker.test");
+    m.driver.start(ping).unwrap();
+    m.until("AT+QPING=");
+    m.reply("OK\r\n+QPING: 0,\"192.0.2.1\",32,20,50");
+    m.advance(10_000);
+    assert_eq!(m.driver.status().error, Some(Error::Timeout));
+    assert_eq!(m.driver.start(ping), Err(Error::Unverified));
+    m.driver.start(dns).unwrap();
+    assert_eq!(m.next().unwrap(), "AT+CFUN?");
+    m.reply("+QPING: 0,1,1,0,20,20,20\r\nOK");
+    assert_eq!(m.driver.status().stage, Stage::Sync);
+    m.reply("+CFUN: 1\r\nOK");
+    assert_eq!(m.next().unwrap(), "AT+QIDNSGIP=1,\"broker.test\"");
+    m.reply("OK\r\n+QIURC: \"dnsgip\",0,1,0");
+    m.advance(65_000);
+    assert_eq!(m.driver.status().error, Some(Error::Timeout));
+    assert_eq!(m.driver.start(dns), Err(Error::Unverified));
+    m.driver.start(Request::Deactivate).unwrap();
+    m.until("AT+QIDEACT=1");
+    m.reply("+QIURC: \"dnsgip\",\"192.0.2.5\"\r\nOK");
+    assert_eq!(m.next(), None);
+    assert_eq!(m.driver.status().pdp, Some(false));
+    m.driver.start(ping).unwrap();
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn connect_active_never_activates_a_missing_context() {
+    let mut m = Modem::new();
+    m.configure(b"");
+    m.driver.start(Request::ConnectActive).unwrap();
+    m.until("AT+QIACT?");
+    m.reply("OK");
+    assert_eq!(m.driver.status().error, Some(Error::Offline));
+    assert_eq!(m.driver.status().failed_at, Stage::Pdp);
+    assert_eq!(m.next(), None);
+    m.driver.start(Request::ConnectActive).unwrap();
+    m.finish();
+    assert_eq!(m.driver.status().resume, Resume::Reconnected);
+    assert!(m.driver.status().subscribed);
+    assert_eq!(m.count("AT+QIACT="), 0);
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn pdp_loss_rejects_reuse_until_explicit_reactivation() {
+    let mut m = Modem::new();
+    m.configure(b"");
+    m.reply(r#"+QIURC: "pdpdeact",1"#);
+    assert_eq!(m.driver.status().pdp, Some(false));
+    m.driver.start(Request::ConnectActive).unwrap();
+    m.finish();
+    assert_eq!(m.driver.status().error, Some(Error::Offline));
+    m.driver.start(Request::Activate).unwrap();
+    assert_eq!(m.next().unwrap(), "AT+QIACT=1");
+    m.reply("OK");
+    m.finish();
+    m.driver.start(Request::ConnectActive).unwrap();
+    m.finish();
+    assert_eq!(m.count("AT+QIACT="), 1);
+    assert!(m.driver.status().subscribed);
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn retries_and_transport_failures_are_not_broker_rejections() {
+    for (result, error) in [
+        ("2", Error::Offline),
+        ("2,0", Error::Offline),
+        ("0,2", Error::Mqtt(2)),
+    ] {
+        let mut m = Modem::new();
+        m.configure(b"");
+        m.driver.start(Request::ConnectActive).unwrap();
+        m.until("AT+QMTCONN=");
+        m.reply("OK\r\n+QMTCONN: 0,1\r\n+QMTCONN: 0,1,0");
+        assert_eq!(m.driver.status().stage, Stage::Login);
+        m.reply(&format!("+QMTCONN: 0,{result}"));
+        assert_eq!(m.driver.status().error, Some(error));
+    }
+    let mut m = Modem::new();
+    m.configure(b"");
+    m.driver.start(Request::ConnectActive).unwrap();
+    let id = message_id(&m.until("AT+QMTSUB="));
+    m.reply(&format!("OK\r\n+QMTSUB: 0,{id},1"));
+    assert_eq!(m.driver.status().stage, Stage::Subscribe);
+    m.reply(&format!("+QMTSUB: 0,{id},2"));
+    assert_eq!(m.driver.status().error, Some(Error::Offline));
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn abort_mid_open_completes_only_the_current_line_and_resyncs() {
+    let mut m = Modem::new();
+    m.configure(b"");
+    m.driver.start(Request::ConnectActive).unwrap();
+    let cmd = m.until("AT+QIACT?");
+    m.answer(&cmd);
+    m.driver.tx_sent();
+    m.driver.abort();
+    assert_eq!(m.next().unwrap(), "T+QMTOPEN=0,\"broker.test\",1883");
+    assert_eq!(m.driver.status().error, Some(Error::Cancelled));
+    m.reply("OK\r\n+QMTOPEN: 0,0");
+    assert_eq!(m.next(), None);
+    m.driver.start(Request::Shutdown).unwrap();
+    assert_eq!(m.next().unwrap(), "AT+CFUN?");
+    m.reply("+CFUN: 1\r\nOK");
+    assert_eq!(m.next().unwrap(), "AT+QPOWD=1");
+    m.reply("OK");
+    assert!(m.driver.busy());
+    m.reply("POWERED DOWN");
+    assert!(!m.driver.busy());
+    assert_eq!(m.driver.status().error, None);
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn radio_and_shutdown_invalidate_links_and_reset_preserves_configuration() {
+    let mut m = Modem::new();
+    m.connect();
+    let old = m.driver.status().generation;
+    for (req, cmd, rf) in [
+        (Request::RadioOff, "AT+CFUN=4", 4),
+        (Request::RadioOn, "AT+CFUN=1", 1),
+    ] {
+        m.driver.start(req).unwrap();
+        assert!(!m.driver.status().connected && !m.driver.status().subscribed);
+        assert_eq!(m.next().unwrap(), cmd);
+        m.reply("OK");
+        assert_eq!(m.driver.status().rf, Some(rf));
+        assert_eq!(m.next(), None);
+    }
+    m.driver.start(Request::Shutdown).unwrap();
+    m.until("AT+QPOWD=1");
+    m.reply("OK");
+    m.advance(65_000);
+    assert_eq!(m.driver.status().error, Some(Error::Timeout));
+    m.driver.reset_transport();
+    m.driver.start(Request::ConnectActive).unwrap();
+    m.finish();
+    assert_ne!(m.driver.status().generation, old);
+    m.driver.start(Request::Disconnect).unwrap();
+    m.until("AT+QMTCLOSE=0");
+    m.reply("OK");
+    m.advance(20_000);
+    m.driver.reset_transport();
+    assert_eq!(m.driver.status().error, None);
+    m.driver.start(Request::ConnectActive).unwrap();
+    m.finish();
+    assert!(m.driver.status().subscribed);
+    assert_eq!(m.count("AT+CFUN?"), 0);
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn mqtt_setup_verifies_each_readback_without_opening_a_connection() {
+    let mut m = Modem::new();
+    m.driver
+        .start(Request::MqttSetup {
+            keepalive_secs: 180,
+        })
+        .unwrap();
+    for (key, value) in [
+        ("version", "4"),
+        ("pdpcid", "1"),
+        ("session", "1"),
+        ("keepalive", "180"),
+        ("timeout", "5,3,1"),
+    ] {
+        let query = format!("AT+QMTCFG=\"{key}\",0");
+        assert_eq!(m.next().unwrap(), format!("{query},{value}"));
+        m.reply("OK");
+        assert_eq!(m.next().unwrap(), query);
+        m.reply(&format!("+QMTCFG: \"{key}\",{value}\r\nOK"));
+    }
+    assert_eq!(m.next(), None);
+    assert_eq!(m.driver.status().error, None);
+    for reply in [
+        "OK",
+        "+QMTCFG: \"version\",3\r\nOK",
+        "+QMTCFG: \"pdpcid\",4\r\nOK",
+    ] {
+        m.driver
+            .start(Request::MqttSetup {
+                keepalive_secs: 180,
+            })
+            .unwrap();
+        m.until("AT+QMTCFG=\"version\",0,4");
+        m.reply("OK");
+        m.until("AT+QMTCFG=\"version\",0");
+        m.reply(reply);
+        assert_eq!(m.driver.status().error, Some(Error::Unverified));
+        assert_eq!(m.driver.status().failed_at, Stage::MqttSetup);
+    }
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn keepalive_is_chosen_by_caller_and_checked_on_readback() {
+    let mut m = Modem::new();
+    assert_eq!(
+        m.driver.start(Request::MqttSetup {
+            keepalive_secs: 3601
+        }),
+        Err(Error::Argument)
+    );
+    assert_eq!(m.next(), None);
+    for keepalive_secs in [0, 120, 3600] {
+        m.driver
+            .start(Request::MqttSetup { keepalive_secs })
+            .unwrap();
+        for (key, value) in [("version", "4"), ("pdpcid", "1"), ("session", "1")] {
+            m.until(&format!(r#"AT+QMTCFG="{key}",0,{value}"#));
+            m.reply("OK");
+            m.until(&format!(r#"AT+QMTCFG="{key}",0"#));
+            m.reply(&format!("+QMTCFG: \"{key}\",{value}\r\nOK"));
+        }
+        assert_eq!(
+            m.next().unwrap(),
+            format!(r#"AT+QMTCFG="keepalive",0,{keepalive_secs}"#)
+        );
+        m.reply("OK");
+        assert_eq!(m.next().unwrap(), r#"AT+QMTCFG="keepalive",0"#);
+        m.reply("+QMTCFG: \"keepalive\",180\r\nOK");
+        assert_eq!(m.driver.status().error, Some(Error::Unverified));
+    }
+}
+
+#[cfg(feature = "bg95-mqtt")]
+const SEND: Request<'static> = Request::PublishQos1 {
+    topic: b"lab/data",
+    payload: b"data",
+};
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn peer_close_while_observing_keeps_the_query_and_reopens_each_generation() {
+    let mut m = Modem::new();
+    m.connect();
+    for _ in 0..2 {
+        let generation = m.driver.status().generation;
+        m.driver.start(Request::Net).unwrap();
+        let signal = m.until("AT+CSQ");
+        m.reply("+QMTSTAT: 0,1");
+        assert_eq!(m.driver.start(Request::Disconnect), Err(Error::Busy));
+        m.answer(&signal);
+        assert_eq!(m.driver.status().error, None);
+        assert!(!m.driver.status().connected && !m.driver.status().subscribed);
+        assert_eq!(m.driver.status().last_ack_ms, None);
+        m.driver.start(Request::Disconnect).unwrap();
+        assert!(!m.driver.busy());
+        assert_eq!(m.driver.tx_byte(), None);
+        assert_eq!(m.driver.status().error, None);
+        m.driver.start(Request::ConnectActive).unwrap();
+        m.finish();
+        assert_eq!(m.driver.status().generation, generation + 1);
+        assert_eq!(m.driver.status().lost, Some(1));
+        assert!(m.driver.status().connected && m.driver.status().subscribed);
+    }
+    assert_eq!(m.count("AT+QMTCLOSE="), 0);
+    assert_eq!(m.count("AT+QMTOPEN="), 2);
+    assert_eq!(m.count("AT+QMTSUB="), 2);
+    m.reply("+QMTSTAT: 1,1");
+    assert!(m.driver.status().connected);
+    m.driver.start(Request::Disconnect).unwrap();
+    assert_eq!(m.next().as_deref(), Some("AT+QMTCLOSE=0"));
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn stale_peer_close_cannot_confirm_another_disconnect() {
+    for reason in [1, 2] {
+        let mut m = Modem::new();
+        m.connect();
+        m.reply(&format!("+QMTSTAT: 0,{reason}"));
+        if reason == 1 {
+            m.driver.start(Request::Disconnect).unwrap();
+            assert!(!m.driver.busy());
+        }
+        // 重複、または別の理由で失効した後に届いた旧通知。
+        m.reply("+QMTSTAT: 0,1");
+        assert_eq!(m.driver.status().lost, Some(1));
+        m.driver.start(Request::Disconnect).unwrap();
+        assert_eq!(m.next().as_deref(), Some("AT+QMTCLOSE=0"));
+        m.reply("ERROR");
+        assert_eq!(m.driver.status().error, Some(Error::Response));
+    }
+    let mut m = Modem::new();
+    m.connect();
+    m.reply("+QMTSTAT: 0,1");
+    m.driver.reset_transport();
+    m.driver.start(Request::Disconnect).unwrap();
+    assert_eq!(m.next().as_deref(), Some("AT+QMTCLOSE=0"));
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn peer_close_during_publish_finishes_the_line_and_fences_old_replies() {
+    for (partial, accepted) in [(true, false), (false, false), (false, true)] {
+        let mut m = Modem::new();
+        m.connect();
+        m.driver.start(SEND).unwrap();
+        let id = if partial {
+            assert_eq!(m.driver.tx_byte(), Some(b'A'));
+            m.driver.tx_sent();
+            m.reply("+QMTSTAT: 0,1");
+            assert_eq!(m.driver.start(Request::Disconnect), Err(Error::Busy));
+            let rest = m.next().unwrap();
+            assert!(rest.starts_with("T+QMTPUBEX=") && rest.ends_with("\"lab/data\",\"data\""));
+            message_id(&rest)
+        } else {
+            let id = message_id(&m.next().unwrap());
+            if accepted {
+                m.reply("OK");
+            }
+            m.reply("+QMTSTAT: 0,1");
+            id
+        };
+        assert_eq!(m.driver.status().error, Some(Error::Offline));
+        assert_eq!(m.driver.status().failed_at, Stage::Publish);
+        m.driver.start(Request::Disconnect).unwrap();
+        assert!(!m.driver.busy());
+        assert_eq!(m.driver.status().error, None);
+        m.driver.start(Request::ConnectActive).unwrap();
+        if !accepted {
+            assert_eq!(m.next().as_deref(), Some("AT+CFUN?"));
+            m.reply("OK");
+            assert_eq!(m.driver.status().stage, Stage::Sync);
+            m.answer("AT+CFUN?");
+        }
+        m.reply(&format!("+QMTPUBEX: 0,{id},0"));
+        assert_eq!(m.driver.status().last_ack_ms, None);
+        m.finish();
+        assert!(m.driver.status().subscribed);
+        assert_eq!(m.count("AT+QMTCLOSE="), 0);
+        let ack = m.driver.status().last_ack_ms;
+        m.driver.start(SEND).unwrap();
+        let next = message_id(&m.next().unwrap());
+        assert_ne!(id, next);
+        m.reply(&format!("OK\r\n+QMTPUBEX: 0,{id},0"));
+        assert!(m.driver.busy());
+        assert_eq!(m.driver.status().last_ack_ms, ack);
+        m.reply(&format!("+QMTPUBEX: 0,{next},0"));
+        assert!(!m.driver.busy());
+        assert_eq!(m.driver.status().error, None);
+    }
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn qos_one_requires_matching_puback_not_at_ok_retransmission_or_stale_ack() {
+    let mut m = Modem::new();
+    m.connect();
+    let previous = m.driver.status().last_ack_ms;
+    let topic = "t".repeat(30);
+    let payload = "d".repeat(102);
+    m.driver
+        .start(Request::PublishQos1 {
+            topic: topic.as_bytes(),
+            payload: payload.as_bytes(),
+        })
+        .unwrap();
+    let cmd = m.next().unwrap();
+    let id = message_id(&cmd);
+    assert_eq!(
+        cmd,
+        format!(r#"AT+QMTPUBEX=0,{id},1,0,"{topic}","{payload}""#)
+    );
+    m.reply(&format!("+QMTPUBEX: 0,{id},0\r\nOK\r\n+QMTPUB: 1,{id},0\r\n+QMTPUB: 0,0,0\r\n+QMTPUB: 0,{},0\r\n+QMTPUB: 0,{id},1,1",id-1));
+    assert_eq!(m.driver.status().stage, Stage::Publish);
+    assert_eq!(m.driver.status().last_ack_ms, previous);
+    let ack = m.now;
+    m.reply(&format!("+QMTPUBEX: 0,{id},0"));
+    assert_eq!(m.driver.status().last_ack_ms, Some(ack));
+    assert_eq!(m.driver.status().error, None);
+    assert_eq!(m.next(), None);
+    m.driver.start(SEND).unwrap();
+    let next = message_id(&m.next().unwrap());
+    assert_ne!(id, next);
+    m.reply(&format!("OK\r\n+QMTPUB: 0,{id},0"));
+    assert!(m.driver.busy());
+    m.reply(&format!("+QMTPUB: 0,{next},2"));
+    assert!(!m.driver.status().connected);
+    assert_eq!(m.driver.status().error, Some(Error::Mqtt(2)));
+    assert_eq!(m.next(), None);
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn qos_one_rejects_unsafe_arguments_and_accepts_full_at_buffer() {
+    let mut m = Modem::new();
+    m.connect();
+    for (topic, payload) in [
+        (&b""[..], &b"x"[..]),
+        (b"t", b""),
+        (b"#", b"ok"),
+        (b"t/+", b"data"),
+        (b"x\rAT", b"ok"),
+        (b"t", b"x\"y"),
+        (b"t", b"foo\\bar"),
+        (b"t", b"test\nAT"),
+        (&[b't'; 65], b"ok"),
+        (&[b't'; 60], &[b'x'; 103]),
+    ] {
+        assert_eq!(
+            m.driver.start(Request::PublishQos1 { topic, payload }),
+            Err(Error::Argument)
+        );
+        assert_eq!(m.driver.tx_byte(), None);
+    }
+    m.driver.engine.msg = u16::MAX - 1;
+    m.driver
+        .start(Request::PublishQos1 {
+            topic: &[b't'; 60],
+            payload: &[b'x'; 102],
+        })
+        .unwrap();
+    let cmd = m.next().unwrap();
+    assert_eq!(cmd.len() + 1, 192);
+    assert_eq!(message_id(&cmd), 65535);
+    m.reply("OK\r\n+QMTPUB: 0,65535,0");
+    m.driver.start(SEND).unwrap();
+    assert_eq!(message_id(&m.next().unwrap()), 1);
+    m.reply("OK\r\n+QMTPUB: 0,1,0");
+    assert_eq!(m.driver.status().error, None);
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn qos_one_timeout_never_reconnects_or_accepts_late_ack() {
+    let mut m = Modem::new();
+    m.connect();
+    m.driver.start(SEND).unwrap();
+    let id = message_id(&m.next().unwrap());
+    m.reply(&format!("OK\r\n+QMTPUBEX: 0,{id},1,2"));
+    m.advance(20_000);
+    assert_eq!(m.driver.status().error, Some(Error::Timeout));
+    assert_eq!(m.driver.status().failed_at, Stage::Publish);
+    assert_eq!(m.next(), None);
+    m.driver.reset_transport();
+    m.driver.start(Request::ConnectActive).unwrap();
+    m.finish();
+    let ack = m.driver.status().last_ack_ms;
+    m.driver.start(SEND).unwrap();
+    let new = message_id(&m.next().unwrap());
+    assert_ne!(id, new);
+    m.reply(&format!("OK\r\n+QMTPUBEX: 0,{id},0"));
+    assert_eq!(m.driver.status().last_ack_ms, ack);
+    assert!(m.driver.busy());
+    m.reply(&format!("+QMTSTAT: 0,1\r\n+QMTPUBEX: 0,{new},0"));
+    assert_eq!(m.driver.status().error, Some(Error::Offline));
+    assert_eq!(m.driver.status().last_ack_ms, None);
+    assert_eq!(m.next(), None);
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn puback_does_not_replace_missing_subscription() {
+    let mut m = Modem::new();
+    m.configure(b"");
+    m.driver.start(Request::ConnectActive).unwrap();
+    let sub = message_id(&m.until("AT+QMTSUB="));
+    m.reply(&format!("OK\r\n+QMTSUB: 0,{sub},0,128"));
+    assert!(!m.driver.status().subscribed);
+    m.driver.start(SEND).unwrap();
+    let id = message_id(&m.next().unwrap());
+    m.reply(&format!("OK\r\n+QMTPUB: 0,{id},0"));
+    assert!(m.driver.status().connected);
+    assert!(!m.driver.status().subscribed);
+    assert_eq!(m.driver.status().error, None);
+}
+
+#[cfg(all(feature = "bg95-mqtt", feature = "bg95-dns"))]
+#[test]
+fn mqtt_ping_failure_is_not_ip_context_loss() {
+    let mut m = Modem::new();
+    m.connect();
+    m.driver.start(Request::Dns(b"broker.test")).unwrap();
+    m.until("AT+QIDNSGIP=");
+    m.reply("OK\r\n+QMTSTAT: 0,2");
+    assert_eq!(m.driver.status().lost, Some(2));
+    assert!(!m.driver.status().connected);
+    assert_eq!(m.driver.status().pdp, Some(true));
+    assert_eq!(m.driver.status().stage, Stage::Dns);
+    m.reply("+QIURC: \"dnsgip\",0,1,60\r\n+QIURC: \"dnsgip\",\"192.0.2.10\"");
+    assert_eq!(m.driver.status().error, None);
+    assert_eq!(m.next(), None);
+}
+
+#[test]
+fn apn_and_context_loss_remain_available_without_optional_features() {
+    let mut m = Modem::new();
+    assert_eq!(
+        m.driver.start(Request::Apn(b"bad\rAT")),
+        Err(Error::Argument)
+    );
+    assert_eq!(m.driver.tx_byte(), None);
+    m.driver.start(Request::Apn(b"example.test")).unwrap();
+    assert_eq!(
+        m.next().as_deref(),
+        Some(r#"AT+QICSGP=1,1,"example.test","","",0"#)
+    );
+    m.reply("OK");
+    assert_eq!(m.next(), None);
+    assert_eq!(m.driver.status().error, None);
+    m.driver.start(Request::Pdp).unwrap();
+    m.finish();
+    assert_eq!(m.driver.status().pdp, Some(true));
+    m.reply(r#"+QIURC: "pdpdeact",2"#);
+    assert_eq!(m.driver.status().pdp, Some(true));
+    m.reply(r#"+QIURC: "pdpdeact",1"#);
+    assert_eq!(m.driver.status().pdp, Some(false));
+    assert_eq!(m.next(), None);
+}
+
+#[test]
+fn radio_and_pdp_restore_do_not_need_mqtt() {
+    let mut m = Modem::new();
+    #[cfg(feature = "bg95-gnss")]
+    {
+        m.locate(Priority::Gnss);
+        m.finish();
+        assert!(m.driver.status().restored);
+        m.driver.start(Request::Restore).unwrap();
+        m.finish();
+        assert_eq!(m.driver.status().resume, Resume::None);
+    }
+    m.driver.start(Request::Net).unwrap();
+    m.finish();
+    m.driver.start(Request::Deactivate).unwrap();
+    assert_eq!(m.next().unwrap(), "AT+QIDEACT=1");
+    m.reply("OK");
+    m.driver.start(Request::Activate).unwrap();
+    assert_eq!(m.next().unwrap(), "AT+QIACT=1");
+    m.reply("OK");
+    m.finish();
+    assert_eq!(m.driver.status().pdp, Some(true));
+    assert_eq!(m.driver.status().error, None);
+    assert_eq!(m.count("AT+QMT"), 0);
+}
+
+#[cfg(all(feature = "bg95-gnss", feature = "bg95-mqtt"))]
+#[test]
+fn restoring_wwan_does_not_run_mqtt_unless_caller_opts_in() {
+    let mut m = Modem::new();
+    m.connect();
+    m.locate(Priority::Wwan);
+    m.finish();
+    assert!(m.driver.status().connected && m.driver.status().subscribed);
+    m.locate(Priority::Gnss);
+    m.finish();
+    assert!(m.driver.status().restored);
+    assert_eq!(m.driver.status().error, None);
+    assert_eq!(m.driver.status().resume, Resume::Unverified);
+    assert_eq!(m.count("AT+QMT"), 0);
+    assert_eq!(m.count("AT+QIACT"), 0);
+    m.driver.start(SEND).unwrap();
+    let id = message_id(&m.next().unwrap());
+    m.reply(&format!("OK\r\n+QMTPUB: 0,{id},0"));
+    assert_eq!(m.driver.status().resume, Resume::Reused);
+    assert!(m.driver.status().connected && m.driver.status().subscribed);
+    m.driver.start(Request::Restore).unwrap();
+    m.finish();
+    assert!(m.driver.status().restored);
+    assert_eq!(m.driver.status().resume, Resume::Unverified);
+    assert_eq!(m.driver.status().error, None);
+    assert_eq!(m.count("AT+QMT"), 1);
+    m.driver.start(Request::Subscribe).unwrap();
+    m.finish();
+    assert!(m.driver.status().connected && m.driver.status().subscribed);
+    assert_eq!(m.count("AT+QMTSUB="), 1);
+}
+
+#[cfg(all(feature = "bg95-gnss", feature = "bg95-mqtt"))]
+#[test]
+fn disconnected_during_fix_reports_wwan_restore_without_reconnecting_mqtt() {
+    let mut m = Modem::new();
+    m.connect();
+    m.locate(Priority::Gnss);
+    m.until("AT+QGPSLOC=2");
+    m.reply("+QMTSTAT: 0,1");
+    m.reply(POSITION);
+    m.finish();
+    assert_eq!(m.driver.status().resume, Resume::Failed);
+    assert!(!m.driver.status().connected);
+    assert_eq!(m.driver.status().error, None);
+    assert!(m.driver.status().restored);
+    assert_eq!(m.count("AT+QMT"), 0);
+    assert_eq!(m.driver.start(SEND), Err(Error::Offline));
+}
+
+#[cfg(feature = "bg95-ufs")]
+#[test]
+fn ufs_reports_capacity_and_forgets_stale_values() {
+    let mut m = Modem::new();
+    m.driver.start(Request::Ufs).unwrap();
+    assert_eq!(m.next().as_deref(), Some(r#"AT+QFLDS="UFS""#));
+    m.reply("+QFLDS: 1000000,1562624\r\nOK");
+    assert_eq!(m.driver.status().ufs, Some((1_000_000, 1_562_624)));
+    m.driver.start(Request::Ufs).unwrap();
+    assert_eq!(m.next().as_deref(), Some(r#"AT+QFLDS="UFS""#));
+    m.reply("OK");
+    assert!(m.driver.status().error.is_some());
+    assert_eq!(m.driver.status().ufs, None);
+}
+
+#[cfg(feature = "bg95-xtra")]
 mod xtra {
     use super::*;
 
@@ -819,6 +1638,7 @@ mod xtra {
         assert_eq!(m.driver.start(Request::XtraReboot), Err(Error::Argument));
     }
 
+    #[cfg(feature = "bg95-mqtt")]
     #[test]
     fn reboot_never_tears_down_mqtt_or_retries_after_timeout() {
         let mut m = Modem::new();
@@ -837,22 +1657,14 @@ mod xtra {
         assert_eq!(m.count("AT+CFUN=1,1"), 1);
     }
 
-    #[test]
-    fn ufs_reports_capacity_and_forgets_stale_values() {
-        let mut m = Modem::new();
-        m.driver.start(Request::Ufs).unwrap();
-        exchange(&mut m, "AT+QFLDS=\"UFS\"", "+QFLDS: 1000000,1562624\r\nOK");
-        assert_eq!(m.driver.status().ufs, Some((1_000_000, 1_562_624)));
-        m.driver.start(Request::Ufs).unwrap();
-        exchange(&mut m, "AT+QFLDS=\"UFS\"", "OK");
-        assert!(m.driver.status().error.is_some());
-        assert_eq!(m.driver.status().ufs, None);
-    }
-
+    #[cfg(feature = "bg95-ufs")]
     const LIST_FILE: &str = "AT+QFLST=\"UFS:xtra.bin\"";
+    #[cfg(feature = "bg95-ufs")]
     const INJECT: &str = "AT+QGPSXTRADATA=\"UFS:xtra.bin\"";
+    #[cfg(feature = "bg95-ufs")]
     const UTC: &str = "2026/12/20,08:30:00";
 
+    #[cfg(feature = "bg95-ufs")]
     #[test]
     fn offline_ufs_injection_uses_existing_file_and_preserves_it() {
         let mut m = Modem::new();
@@ -874,6 +1686,7 @@ mod xtra {
         assert_eq!(m.count(DOWNLOAD), 0);
     }
 
+    #[cfg(feature = "bg95-ufs")]
     #[test]
     fn ufs_injection_requires_time_and_nonempty_named_file() {
         for (time, response) in [
@@ -974,6 +1787,24 @@ mod xtra {
         assert_eq!(m.count(DOWNLOAD), 1);
     }
 
+    #[cfg(not(feature = "bg95-ufs"))]
+    #[test]
+    fn internal_download_and_fix_work_without_file_commands() {
+        let mut m = Modem::new();
+        assert_eq!(m.driver.start(Request::XtraInject), Err(Error::Argument));
+        download(&mut m);
+        m.reply(SUCCESS);
+        verify_injection(&mut m, 67);
+        assert_eq!(m.driver.status().xtra.downloaded, Some(true));
+        assert_eq!(m.driver.status().error, None);
+        m.locate(Priority::Gnss);
+        m.finish();
+        assert!(m.driver.status().fix.is_some() && m.driver.status().restored);
+        assert_eq!(m.driver.status().error, None);
+        assert_eq!(m.count("AT+QF"), 0);
+        assert_eq!(m.count("AT+QGPSXTRADATA="), 0);
+    }
+
     #[test]
     fn successful_transfer_alone_does_not_prove_validity() {
         let mut m = Modem::new();
@@ -1049,5 +1880,400 @@ mod xtra {
         m.reply("OK");
         assert!(!m.driver.busy());
         assert_eq!(m.driver.status().error, None);
+    }
+}
+
+#[cfg(feature = "bg95-xtra-init")]
+mod init_xtra {
+    use super::*;
+
+    const READ: &str = "AT+QGPSXTRA?";
+    const READ_AUTO: &str = r#"AT+QGPSCFG="xtra_autodownload""#;
+    const ENABLE: &str = "AT+QGPSXTRA=1";
+    const ENABLE_AUTO: &str = r#"AT+QGPSCFG="xtra_autodownload",1"#;
+    const REBOOT: &str = "AT+CFUN=1,1";
+
+    fn exchange(m: &mut Modem, cmd: &str, response: &str) {
+        assert_eq!(m.next().as_deref(), Some(cmd));
+        m.reply(response);
+    }
+
+    fn settings(m: &mut Modem, enabled: u8, auto: u8) {
+        exchange(m, READ, &format!("+QGPSXTRA: {enabled}\r\nOK"));
+        exchange(
+            m,
+            READ_AUTO,
+            &format!("+QGPSCFG: \"xtra_autodownload\",{auto}\r\nOK"),
+        );
+    }
+
+    fn reboot(m: &mut Modem) {
+        exchange(m, REBOOT, "OK");
+        m.reply("RDY");
+        assert!(m.driver.busy());
+        assert_eq!(m.driver.tx_byte(), None);
+        m.reply("APP RDY");
+        exchange(m, "AT+CFUN?", "+CFUN: 1\r\nOK");
+    }
+
+    fn done(m: &Modem, expected: Option<Error>) {
+        assert!(!m.driver.busy(), "{:?}", m.commands);
+        assert_eq!(m.driver.tx_byte(), None);
+        assert_eq!(m.driver.status().error, expected);
+    }
+
+    #[test]
+    fn writes_only_disabled_settings_then_reboots_once_and_reads_back() {
+        for (enabled, auto) in [(1, 1), (0, 1), (1, 0), (0, 0)] {
+            let mut m = Modem::new();
+            m.driver.init_xtra_auto().unwrap();
+            settings(&mut m, enabled, auto);
+            if enabled == 0 {
+                exchange(&mut m, ENABLE, "OK");
+            }
+            if auto == 0 {
+                exchange(&mut m, ENABLE_AUTO, "OK");
+            }
+            if enabled == 0 || auto == 0 {
+                reboot(&mut m);
+                settings(&mut m, 1, 1);
+            }
+            done(&m, None);
+            assert_eq!(m.count(REBOOT), usize::from(enabled == 0 || auto == 0));
+        }
+    }
+
+    #[test]
+    fn readback_mismatch_never_rewrites_or_reboots_again() {
+        for (enabled, auto) in [(0, 1), (1, 0), (0, 0)] {
+            let mut m = Modem::new();
+            m.driver.init_xtra_auto().unwrap();
+            settings(&mut m, 0, 0);
+            exchange(&mut m, ENABLE, "OK");
+            exchange(&mut m, ENABLE_AUTO, "OK");
+            reboot(&mut m);
+            settings(&mut m, enabled, auto);
+            done(&m, Some(Error::Unverified));
+            assert_eq!(m.count(REBOOT), 1);
+        }
+    }
+
+    #[test]
+    fn missing_app_ready_has_a_deadline_even_across_tick_wrap() {
+        let mut m = Modem::new();
+        m.advance(u32::MAX - 2_000);
+        m.driver.init_xtra_auto().unwrap();
+        settings(&mut m, 1, 0);
+        exchange(&mut m, ENABLE_AUTO, "OK");
+        exchange(&mut m, REBOOT, "OK");
+        m.reply("RDY");
+        m.advance(44_900);
+        assert!(m.driver.busy());
+        m.advance(100);
+        done(&m, Some(Error::Timeout));
+        assert_eq!(m.count(REBOOT), 1);
+        m.driver.start(Request::At).unwrap();
+        exchange(&mut m, "AT+CFUN?", "+CFUN: 1\r\nOK");
+        exchange(&mut m, "AT", "OK");
+        done(&m, None);
+    }
+
+    #[test]
+    fn missing_or_bad_value_never_triggers_a_write() {
+        for response in ["OK", "+QGPSXTRA: 2\r\nOK"] {
+            let mut m = Modem::new();
+            m.driver.init_xtra_auto().unwrap();
+            exchange(&mut m, READ, response);
+            done(&m, Some(Error::Malformed));
+        }
+        let mut m = Modem::new();
+        m.driver.init_xtra_auto().unwrap();
+        exchange(&mut m, READ, "+QGPSXTRA: 0\r\nOK");
+        exchange(&mut m, READ_AUTO, "+QGPSCFG: \"xtra_autodownload\",2\r\nOK");
+        done(&m, Some(Error::Malformed));
+    }
+
+    #[test]
+    fn cme_stops_the_sequence_without_resetting_the_modem() {
+        let mut m = Modem::new();
+        m.driver.init_xtra_auto().unwrap();
+        settings(&mut m, 0, 0);
+        exchange(&mut m, ENABLE, "+CME ERROR: 504");
+        done(&m, Some(Error::Cme(504)));
+        assert_eq!(m.count(REBOOT), 0);
+    }
+
+    #[cfg(feature = "bg95-mqtt")]
+    #[test]
+    fn connected_mqtt_session_is_left_alone() {
+        let mut m = Modem::new();
+        m.connect();
+        assert_eq!(m.driver.init_xtra_auto(), Err(Error::Busy));
+        done(&m, None);
+        assert!(m.driver.status().connected && m.driver.status().subscribed);
+    }
+}
+
+#[cfg(feature = "bg95-remote")]
+mod remote {
+    use super::*;
+
+    #[test]
+    fn extra_topics_require_matching_urcs_without_renewing_main_subscription() {
+        let mut m = Modem::new();
+        assert_eq!(m.driver.subscribe_extra(b"lab/cmd"), Err(Error::Offline));
+        m.connect();
+        let ack = m.driver.status().last_ack_ms;
+        let generation = m.driver.status().generation;
+        m.driver.subscribe_extra(b"lab/cmd").unwrap();
+        assert_eq!(m.driver.diagnostic_at(b"AT"), Err(Error::Busy));
+        assert_eq!(m.next().unwrap(), r#"AT+QMTSUB=0,2,"lab/cmd",0"#);
+        m.reply("+QMTSUB: 0,2,0,0\r\nOK\r\n+QMTSUB: 0,1,0,0\r\n+QMTSUB: 1,2,0,0");
+        assert!(m.driver.busy());
+        m.reply("+QMTSUB: 0,2,0,0");
+        assert_eq!(m.driver.status().error, None);
+        m.driver.publish_extra(b"lab/dbg", b"start").unwrap();
+        assert_eq!(
+            m.next().unwrap(),
+            r#"AT+QMTPUBEX=0,0,0,0,"lab/dbg","start""#
+        );
+        m.reply("+QMTPUB: 0,0,0\r\nOK\r\n+QMTPUB: 0,3,0\r\n+QMTPUB: 1,0,0");
+        assert!(m.driver.busy());
+        m.reply("+QMTPUBEX: 0,0,0");
+        assert_eq!(m.driver.status().error, None);
+        m.driver.unsubscribe_extra(b"lab/cmd").unwrap();
+        assert_eq!(m.next().unwrap(), r#"AT+QMTUNS=0,3,"lab/cmd""#);
+        m.reply("+QMTUNS: 0,3,0\r\nOK\r\n+QMTUNS: 0,2,0\r\n+QMTUNS: 0,3,1,1");
+        assert!(m.driver.busy());
+        m.reply("+QMTUNS: 0,3,0");
+        let s = m.driver.status();
+        assert_eq!(s.error, None);
+        assert!(s.connected && s.subscribed && !m.driver.busy());
+        assert_eq!((s.generation, s.last_ack_ms), (generation, ack));
+        m.driver.start(Request::Subscribe).unwrap();
+        assert_eq!(m.next().unwrap(), r#"AT+QMTSUB=0,4,"lab/set",0"#);
+        m.reply("OK\r\n+QMTSUB: 0,4,0,0");
+        assert_ne!(m.driver.status().last_ack_ms, ack);
+    }
+
+    #[test]
+    fn extra_rejection_preserves_main_subscription_and_timeout_requires_resync() {
+        let mut m = Modem::new();
+        m.connect();
+        let ack = m.driver.status().last_ack_ms;
+        m.driver.subscribe_extra(b"lab/cmd").unwrap();
+        m.next().unwrap();
+        m.reply("OK\r\n+QMTSUB: 0,2,0,128");
+        assert_eq!(m.driver.status().error, Some(Error::Mqtt(128)));
+        assert_eq!(m.driver.status().failed_at, Stage::SubscribeExtra);
+        assert!(m.driver.status().subscribed && m.driver.status().connected);
+        assert_eq!(m.driver.status().last_ack_ms, ack);
+        m.driver.unsubscribe_extra(b"lab/cmd").unwrap();
+        m.next().unwrap();
+        m.reply("OK");
+        m.advance(20_000);
+        assert_eq!(m.driver.status().error, Some(Error::Timeout));
+        assert!(!m.driver.status().subscribed && !m.driver.status().connected);
+        m.driver.start(Request::At).unwrap();
+        assert_eq!(m.next().unwrap(), "AT+CFUN?");
+        m.reply("OK\r\n+QMTUNS: 0,3,0");
+        assert_eq!(m.driver.status().stage, Stage::Sync);
+        m.reply("+CFUN: 1\r\nOK");
+        assert_eq!(m.next().unwrap(), "AT");
+        m.reply("OK");
+        assert_eq!(m.driver.status().error, None);
+    }
+
+    #[test]
+    fn diagnostic_sanitizes_multiline_results_without_capturing_urcs() {
+        let mut m = Modem::new();
+        m.connect();
+        let ack = m.driver.status().last_ack_ms;
+        m.driver.diagnostic_at(b"AT+QTEST?").unwrap();
+        m.reply("OK");
+        assert_eq!(m.next().unwrap(), "AT+QTEST?");
+        m.reply("AT+QTEST?\r\n+QTEST: 0,\"a\\b\"\r\n+CEREG: 5\r\n+QIURC: \"recv\",1");
+        m.reply("+QMTRECV: 0,0,\"lab/set\",3,\"set\"\r\n+QMTSUB: 0,9,0,0");
+        m.reply("+QMTRECV: 1,0,\"foreign\",\"ignored\"\r\n+QTEST: 1\r\n+CSQ: 22,99");
+        assert!(m.driver.diagnostic_response().is_empty());
+        assert_eq!(
+            m.driver.read_message(),
+            Some((&b"lab/set"[..], &b"set"[..]))
+        );
+        assert_eq!(m.driver.take_registration_urc(), Some(5));
+        m.reply("OK");
+        assert_eq!(m.driver.status().error, None);
+        let expected = b"+QTEST: 0,*a*b***+QTEST: 1**OK";
+        assert_eq!(m.driver.diagnostic_response(), expected);
+        m.driver.publish_diagnostic_response(b"lab/cmdres").unwrap();
+        assert_eq!(
+            m.next().unwrap(),
+            r#"AT+QMTPUBEX=0,0,0,0,"lab/cmdres","+QTEST: 0,*a*b***+QTEST: 1**OK""#
+        );
+        m.reply("OK\r\n+QMTPUB: 0,0,0");
+        assert_eq!(m.driver.status().last_ack_ms, ack);
+        assert!(m.driver.diagnostic_response().is_empty());
+        assert_eq!(
+            m.driver.publish_diagnostic_response(b"lab/cmdres"),
+            Err(Error::Argument)
+        );
+    }
+
+    #[test]
+    fn diagnostic_returns_terminal_errors_and_only_the_requested_query() {
+        let mut m = Modem::new();
+        for (at, reply, expected, error) in [
+            (
+                "AT+CEREG?",
+                "+CEREG: 1\r\n+CEREG: 2,5\r\nOK",
+                "+CEREG: 2,5**OK",
+                None,
+            ),
+            ("AT+CSQ", "+CSQ: 18,99\r\nOK", "+CSQ: 18,99**OK", None),
+            ("ATI", "Quectel\r\nBG95\r\nOK", "Quectel**BG95**OK", None),
+            (
+                "at+qgmr",
+                "at+qgmr\r\nBG95_TEST\r\nOK",
+                "BG95_TEST**OK",
+                None,
+            ),
+            ("aT+qCciD", "+QCCID: 0000\r\nOK", "+QCCID: 0000**OK", None),
+            (
+                "At+CIMI",
+                "000000000000000\r\nOK",
+                "000000000000000**OK",
+                None,
+            ),
+            ("AT+CNUM", "+CNUM: \"+00\"\r\nOK", "+CNUM: *+00***OK", None),
+            (
+                r#"at+qcfg="band""#,
+                "+QCFG: \"band\",0\r\nOK",
+                "+QCFG: *band*,0**OK",
+                None,
+            ),
+            (
+                "AT+TEST",
+                "+CME ERROR: 516",
+                "+CME ERROR: 516",
+                Some(Error::Cme(516)),
+            ),
+            ("AT+TEST", "ERROR", "ERROR", Some(Error::Response)),
+        ] {
+            m.driver.diagnostic_at(at.as_bytes()).unwrap();
+            assert_eq!(m.next().unwrap(), at);
+            m.reply(reply);
+            assert_eq!(m.driver.status().error, error);
+            assert_eq!(m.driver.diagnostic_response(), expected.as_bytes());
+            assert_eq!(m.driver.tx_byte(), None);
+        }
+    }
+
+    #[test]
+    fn diagnostic_response_truncates_in_place_and_can_be_published_without_copy() {
+        let mut m = Modem::new();
+        m.connect();
+        m.driver.diagnostic_at(b"ATI").unwrap();
+        m.next().unwrap();
+        m.reply(&"a".repeat(203));
+        m.reply("OK");
+        assert_eq!(m.driver.diagnostic_response(), &[b'a'; 196]);
+        assert_eq!(
+            m.driver.publish_diagnostic_response(&[b't'; 34]),
+            Err(Error::Argument)
+        );
+        assert_eq!(m.driver.tx_byte(), None);
+        let topic = "t".repeat(33);
+        m.driver
+            .publish_diagnostic_response(topic.as_bytes())
+            .unwrap();
+        assert_eq!(
+            m.next().unwrap(),
+            format!("AT+QMTPUBEX=0,0,0,0,\"{topic}\",\"{}\"", "a".repeat(196))
+        );
+        m.reply("OK\r\n+QMTPUB: 0,0,0");
+        assert_eq!(m.driver.status().error, None);
+    }
+
+    #[test]
+    fn diagnostic_transport_errors_discard_partial_output() {
+        for failure in [
+            Error::Offline,
+            Error::Reset,
+            Error::Timeout,
+            Error::Rx,
+            Error::Cancelled,
+        ] {
+            let mut m = Modem::new();
+            m.connect();
+            m.driver.diagnostic_at(b"ATI").unwrap();
+            m.next().unwrap();
+            m.reply("Quectel");
+            match failure {
+                Error::Offline => m.reply("+QMTSTAT: 0,1"),
+                Error::Reset => m.reply("RDY"),
+                Error::Rx => m.driver.rx_fault(),
+                Error::Cancelled => m.driver.abort(),
+                _ => m.advance(5_000),
+            }
+            m.reply("OK");
+            assert_eq!(m.driver.status().error, Some(failure));
+            assert!(!m.driver.status().connected && !m.driver.status().subscribed);
+            assert!(m.driver.diagnostic_response().is_empty());
+        }
+    }
+
+    #[test]
+    fn remote_arguments_reject_control_bytes_and_cannot_modify_main_filter() {
+        let mut m = Modem::new();
+        m.connect();
+        let d = &mut m.driver;
+        for t in [
+            &b"lab/set"[..],
+            b"lab/#",
+            b"lab/+",
+            b"",
+            b"bad\"",
+            &[b'x'; 65],
+        ] {
+            assert_eq!(d.subscribe_extra(t), Err(Error::Argument));
+            assert_eq!(d.unsubscribe_extra(t), Err(Error::Argument));
+            assert_eq!(d.publish_extra(t, b"hello"), Err(Error::Argument));
+        }
+        for p in [&b""[..], b"AT\rAT", b"AT\n", b"AT\x1b", b"AT\x00"] {
+            assert_eq!(d.diagnostic_at(p), Err(Error::Argument));
+            assert_eq!(d.publish_extra(b"lab/dbg", p), Err(Error::Argument));
+        }
+        assert_eq!(
+            d.publish_extra(&[b't'; 64], &[b'x'; 166]),
+            Err(Error::Argument)
+        );
+        assert_eq!(d.tx_byte(), None);
+        assert!(!d.busy());
+    }
+
+    #[test]
+    fn remote_receives_200_bytes_with_or_without_length_and_esc_only_in_payload() {
+        let mut m = Modem::new();
+        let topic = "gps/rf02/cmd/000000000000000";
+        let payload = "a".repeat(200);
+        for length in ["", "200,"] {
+            let text = format!("+QMTRECV: 0,65535,\"{topic}\",{length}\"{payload}\"");
+            m.reply(&text);
+            assert_eq!(
+                m.driver.read_message(),
+                Some((topic.as_bytes(), payload.as_bytes()))
+            );
+        }
+        m.reply(&format!("+QMTRECV: 0,0,\"{topic}\",\"{payload}x\""));
+        assert_eq!(m.driver.status().dropped, 1);
+        assert_eq!(m.driver.status().rx_errors, 0);
+        m.reply("+QMTRECV: 0,0,\"lab/set\",3,\"a\x1bb\"");
+        assert_eq!(
+            m.driver.read_message(),
+            Some((&b"lab/set"[..], &b"a\x1bb"[..]))
+        );
+        assert_eq!(parse(b"+QMTRECV: 0,0,\"bad\x1b\",\"abc\""), Line::Malformed);
+        assert_eq!(parse(b"+CEREG: \x1b"), Line::Malformed);
+        assert_eq!(parse(b"+QMTRECV: 0,0,\"abc\",\"a\x1ab\""), Line::Malformed);
     }
 }

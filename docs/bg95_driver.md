@@ -2,9 +2,66 @@
 
 対象は BG95-M3 の内蔵 GNSS と LTE 通信。共通ドライバに測位 API を統合し、モデムごとに一つの制御経路で無線の切り替えを管理する。以下の実装範囲と、将来の複数接続・電源管理を含む設計目標を区別する。
 
-**測位前に MQTT の購読を解除しない。** GNSS 優先で通信を休止した場合、LTE 復帰後に既存接続の疎通を確認し、必要な場合だけ再接続・再購読する。測位中の接続維持と下りメッセージの到達は実機で検証する。
+## ビルド時の機能選択
 
-## 初版 0.2.0+0 の使い方
+`sunshow-drivers` の既定は従来の診断・通信機能一式。初期設定専用の `bg95-xtra-init` と追加購読・診断用の `bg95-remote` は明示的に選択する。使用する機能を絞る場合は依存側で `default-features = false` を指定し、必要な機能を追加する。AT、SIM、網登録・アタッチ、APN、PDP、無線の停止・再開とモデムの終了は基本構成で使える。複数の依存元から有効化された機能は統合されるので、最終的な機能を `cargo tree -e features -i sunshow-drivers` で確認する。
+
+| Cargo feature | 追加する機能 |
+| --- | --- |
+| `bg95-gnss` | 測位と中止、優先モードの照会・切替、網優先への復帰 |
+| `bg95-xtra` | GNSS と XTRA の状態・設定、モデム内蔵のダウンローダによる補助データ更新 |
+| `bg95-xtra-init` | GNSS と初期設定用の `Driver::init_xtra_auto()`。単独で選ぶと手動取得・有効期限管理・ファイル操作は含まない |
+| `bg95-ufs` | UFS 容量照会。XTRA も有効な場合に限り UFS の補助データファイルを確認・手動注入 |
+| `bg95-mqtt` | 内蔵 MQTT の設定、接続、購読、受信、QoS 0/1 送信、切断 |
+| `bg95-remote` | MQTT の追加購読と解除、別宛先への QoS 0 送信、単一行の診断 AT と応答取得 |
+| `bg95-mqtt-check` | MQTT と、明示的な既存接続確認、任意の試験送信、測位後の自動再開への切替 |
+| `bg95-ping` | IP PING |
+| `bg95-dns` | 明示的な DNS 照会 |
+
+`Request`、`Stage`、`Line` の列挙子を共有し、機能を外してもステージ番号を維持する。未対応の要求は通常の待機中に `Error::Argument` となり、AT は発行しない。対応する AT 生成と応答解析、不要なバッファをビルド時に除外する。PDP 失効通知は常に処理する。
+
+- 測位 API は GNSS、`configure` と `read_message` は MQTT、`set_mqtt_auto_resume` は MQTT 確認機能を有効にした場合に利用できる。確認機能なしの `configure` では `probe` に空スライスを指定する。
+- `Status::ufs` と `Status::xtra` はそれぞれの機能を選択したときだけ公開する。`Xtra::file_bytes` は両方が有効なときだけ存在する。
+- 内蔵 MQTT の Keep Alive と通常の PUBACK、SUBACK、切断通知は `bg95-mqtt` に含む。IP PING や MQTT 確認機能を外してもこれらの監視は可能。
+
+基本構成と GNSS・XTRA・MQTT を組み合わせる例を示す。
+
+```sh
+cargo test --locked -p sunshow-drivers --no-default-features
+cargo test --locked -p sunshow-drivers --no-default-features --features bg95-xtra,bg95-mqtt,bg95-ping,bg95-dns
+```
+
+### 追加購読と診断 AT
+
+`bg95-remote` 指定時は受信行 255 B、下り本文 200 B、送信用 AT 行 255 B。下り本文に限って ESC を通す。本文 200 B でもトピックやメッセージ番号などを含む通知全体が行上限を超えると受信異常になる。宛先と本文形式をアプリケーションで検査し、次の行までに `read_message()` で回収する。
+
+- 主購読成立後に `subscribe_extra` と `unsubscribe_extra` で別の固定トピックを操作する。要求番号を照合し、主購読の状態と確認時刻は更新しない。`publish_extra` は QoS 0、retain なし、宛先と本文の合計 229 B まで。
+- `diagnostic_at` はアプリケーションで許可した単一行を受け取る。ドライバは操作の権限を判定しない。接続や UART の設定変更、入力待ち・バイナリ転送など、他の処理を妨げる操作をアプリケーション側で除外する。終端応答の期限は 5 秒。受信異常やタイムアウトでは接続を失効させ、通常要求で再同期する。
+- 結果は `diagnostic_response()` で次の操作を始める前に読む。応答行の間を `**`、二重引用符・バックスラッシュ・非表示文字を `*` にし、終端の OK / ERROR / CME を含め先頭 196 B まで。入力と同名の応答と一般の本文行を収集し、認識した非同期通知を除く。追加の本文領域を確保せず `publish_diagnostic_response` で 33 B までの宛先に送信できる。
+
+### XTRA の自動取得を初期設定する場合
+
+`bg95-xtra-init` は `bg95-xtra` と独立している。前者だけの場合は `Status::xtra` を保持しない。モデムの起動確認後、GNSS を動かす前かつ通信開始前に `Driver::init_xtra_auto()` を明示的に呼ぶ。通信中や既知の測位中は拒否する。完了まで他の要求と同じく UART と `poll` を進め、`busy()` が解除されたときに `status().error` を確認する。
+
+1. `AT+QGPSXTRA?` と `AT+QGPSCFG="xtra_autodownload"` を照会する。両方が 1 なら書き込みも再起動も行わない。
+2. 0 の項目だけを 1 に設定し、変更時のみ `AT+CFUN=1,1` でモデムを一度再起動する。OK 後、APP RDY を含めて再起動段階の期限は 45 秒。再同期して両方を再照会する。
+3. 読み戻し不一致は `Error::Unverified`。エラー時に書き直しや再起動を繰り返さない。部分的な設定変更や再起動が未反映の可能性があるので、再確認は次のモデム起動後に行う。設定値の一致はファイルの取得成功を意味しない。
+
+[Quectel GNSS Application Note V1.3 §1.4.4.2](https://quectel.com/content/uploads/2024/02/Quectel_BG95BG77BG600L_Series_GNSS_Application_Note_V1.3-2.pdf#page=26) に従い、取得と適用は測位開始時にモデムが判断する。APN、衛星構成、有効期間、テストモードには触れない。モデム側を出荷時に設定済みなら、初期設定と手動取得を両方除外できる。
+
+```sh
+cargo test --locked -p sunshow-drivers --no-default-features --features bg95-xtra-init,bg95-mqtt,bg95-ping,bg95-dns
+```
+
+## 全機能を有効にした場合の動作
+
+**無線の復帰は MQTT の利用を前提にしない。** `Driver::new()` のまま `Restore`、`Net`、`Pdp`、`Deactivate`、`Activate` を使える。アプリは各操作の最終結果と `registration`、`attached`、`pdp` を個別に確認する。登録や再接続のポリシー、上位プロトコル、再試行間隔はアプリが決める。
+
+- 測位後の後処理と `Restore` の標準動作は GNSS 停止と WWAN 優先・ロード完了の確認まで。`restored` だけで PDP やアプリの到達性を判断しない。MQTT 設定済みでも暗黙の PDP 確立、接続確認、送信、再接続、再購読は行わない。
+- MQTT を使う場合も測位開始時に購読解除しない。通信を休止した後に既存セッションが残れば `Resume::Unverified` で返し、接続と最終応答時刻を未確認にする。アプリが必要に応じて網と PDP を確認し、`PublishQos1` か `Subscribe` で再確認できる。PUBACK は購読成功の代用にならない。切断を検出した場合は既存接続を無効にする。
+- 従来の診断用の自動確認・再接続を必要とする利用側は、明示的に `set_mqtt_auto_resume(true)` を指定する。既定は `false`。明示的な `Check` はこの設定にかかわらず実行できる。測位中の接続維持と下りメッセージの到達は実機で検証する。
+
+## 使い方
 
 [公開 API](../crates/sunshow-drivers/src/bg95/mod.rs)・[AT 生成](../crates/sunshow-drivers/src/bg95/command.rs)・[行解析](../crates/sunshow-drivers/src/bg95/parse.rs)・[状態遷移](../crates/sunshow-drivers/src/bg95/state.rs)・[仮想 UART 試験](../crates/sunshow-drivers/src/bg95/tests.rs)
 
@@ -12,14 +69,38 @@
 - 同時実行は 1 件。時刻は折り返す u32 の単調ミリ秒値。絶対期限は現在から 2³¹ ms 未満とする。要求の受理と完了を分け、`busy()` が false になったら `status()` の `error` と `failed_at` を次の要求前に取得する。失敗後の再同期は 500 ms の待機後に CFUN の値と終端を照合する。
 - `start(Request::Net)` は SIM、RF、登録、アタッチ、電波強度を照会する。登録の変化通知と照会結果は別に保持する。圏外判定はしない。`Pdp`、`Apn`、`Activate` はコンテキスト 1 の IPv4 用。APN は認証なし。IP アドレスの値は返さない。
 - `request_fix(Priority::Gnss | Priority::Wwan, fix_deadline, restore_deadline)` と `cancel_fix(id)` を使用する。初版は下記の通知を個別イベントとしてキューに積まず、`status()` の `fix_id`、`fix`、`fix_error`、`restored`、`resume` で公開する。未測位応答回数は `no_fix_count`。位置は度の 10 万倍、時刻は UTC の hhmmss、日付は ddmmyy。復帰できない場合は `Request::Restore` で再確認する。
-- `configure(host, port, id, topic, probe)` の後、`Connect` でクライアント 0 を接続し単一の topic を QoS 0 で購読する。試験用の平文・認証なし構成。プロファイル各文字列の上限は順に 64、48、64、48 バイト。通常の `Publish` は同じトピックへ QoS 0、retain なし、最大 72 バイト。AT 引数は表示可能 ASCII で二重引用符とバックスラッシュを除く。
-- `Check` または測位後の既存接続の確認時、probe が空でなければそのトピックに `ping` を QoS 1・retain なしで送る。空なら未確認とし、明示的な `Subscribe` で購読再確認もできる。測位後の登録待ちは最大約 30 秒、MQTT 復帰の全体期限は 300 秒。1 回の確認につき再接続は 1 回まで。常時監視の実行周期、失敗後の再要求は利用側で決める。切断は `Disconnect` を使う。
+- `configure(host, port, id, topic, probe)` の後、`Connect` でクライアント 0 を接続し単一の topic を QoS 0 で購読する。試験用の平文・認証なし構成。プロファイル各文字列の上限は順に 64、48、64、48 バイト。`Publish` は同じトピックへ QoS 0、retain なし、最大 72 バイト。`PublishQos1` は個別のトピックを指定する。AT 引数は表示可能 ASCII で二重引用符とバックスラッシュを除く。
+- `Check` または明示的に有効化した測位後の自動確認時、probe が空でなければそのトピックに `ping` を QoS 1・retain なしで送る。空なら未確認とし、明示的な `Subscribe` で購読再確認もできる。測位後の登録待ちは最大約 30 秒、MQTT 復帰の全体期限は 300 秒。1 回の確認につき再接続は 1 回まで。常時監視の実行周期、失敗後の再要求は利用側で決める。切断は `Disconnect` を使う。
 - 下りはインラインの `+QMTRECV` を受信する。受信行 240 バイト、トピック 64 バイト、本文 96 バイトまで。`read_message()` で未読の 1 件をその場で回収する。上書きやサイズ超過は `dropped`、UART 欠落や行長超過は `rx_errors` に記録する。即時回収が必要な場合、受信行ごとに呼び出す。
 - 複数クライアント・複数購読、TLS、任意バイナリ、電源終了要求の調停、永続的な接続管理は今後の拡張範囲。モデムに識別番号がない操作は遅延した同種の最終結果を完全には識別できない。実機でのブローカー試験は §7 に従う。
 
 ```sh
 cargo test --locked -p sunshow-drivers bg95
 ```
+
+## 通信復旧用の単発操作
+
+呼び出し側が復旧の順序・再試行間隔・停止の優先度を決める。以下の要求を `Driver::start` に渡す。時間は各 AT の送信開始予定から測り、UART の送信待ちを含む。操作の成功は `busy() == false` かつ `status().error == None` で確認する。
+
+| 要求 | 期限 | 成功条件と制約 |
+| --- | --- | --- |
+| `Ping(ip)` | 10 秒 | CID 1 で数値 IPv4 へ 1 回、応答待ち 5 秒。AT 受理後、指定 IP の応答と送信 1・受信 1・損失 0 の集計を両方確認する |
+| `Dns(host)` | 65 秒 | CID 1 で名前解決。成功通知の件数分を読み、少なくとも 1 件の有効な IPv4 を確認する。接続先を変更しない |
+| `Deactivate` | 45 秒 | CID 1 の解放のみ。自動再確立しない |
+| `RadioOff` / `RadioOn` | 各 20 秒 | CFUN=4 / 1 の正常応答。無線を戻した後は `Net` で改めて登録・アタッチを調べる |
+| `Shutdown` | 65 秒 | QPOWD=1 の受理後に POWERED DOWN を待つ。給電制御と電源状態の確認は基板側で行う |
+| `MqttSetup` | 各 AT 5 秒 | 接続前の client 0 に MQTT 3.1.1、CID 1、Clean Session 1、Keep Alive は呼び出し側指定の `keepalive_secs`（0〜3600 秒）、送信期限 5 秒・再送 3・タイムアウト通知ありを設定。項目ごとに照会し、値の不一致や返答の欠落で失敗する |
+| `PublishQos1 { topic, payload }` | 20 秒 | 宛先 1〜64 B、本文 1 B 以上、合計 162 B 以下。送信先に `+` と `#` は使えない。client 0、retain なし。AT 受理後、`+QMTPUB` または `+QMTPUBEX` の client・非ゼロの送信 ID・最終結果 0 を照合。再送中は待機。期限切れ・失敗時は接続を失効し、再送や再接続の判断を利用側に返す |
+| `ConnectActive` | 接続全体 300 秒 | 登録・アタッチ・PDP を調べ、CID 1 の IPv4 が使える場合だけ接続・購読する。無効なら `Stage::Pdp` で `Error::Offline`。従来の `Connect` は必要に応じて PDP を有効化する |
+
+- `valid_ping_ip` は未割当値を除く数値 IPv4、`valid_host` はこれに加え ASCII ホスト名（最大 64 バイト、各ラベル最大 63 バイト）を受け付ける。`Dns` はホスト名専用。ICMP や DNS の成否だけで MQTT の状態を確定しない。
+- `Ping`、`Dns` の非同期通知には要求番号がない。期限超過・受信欠落・中止で結果が不明になった同種の再要求は `Error::Unverified` で保留する。別の要求は AT 再同期後に進む。PDP 解放、無線停止、モデム再起動の確認で保留を解く。
+- `abort()` は進行中の要求を中止する。UART に渡し始めた行だけは CR まで進め、後続の AT は止める。`busy()` が解除されるまで送受信と時刻更新を続ける。次の要求時に AT を再同期する。測位を中止して網優先に復帰する用途では `cancel_fix` を使う。
+- client 0 の MQTT 接続中に `+QMTSTAT: 0,1`（[相手による切断・リセット](https://quectel.com/content/uploads/2024/02/Quectel_BG95BG77BG600L_Series_MQTT_Application_Note_V1.1-2.pdf#page=25)）を受信すると、現在の接続・購読・ACK を失効する。実行中の要求が終了した後、最初の `start(Request::Disconnect)` は `QMTCLOSE` を送らずに完了する（`Ok(())`、`busy() == false`、`error == None`）。送信途中の行は CR まで送り、未確認の AT 応答が残る場合は次の送信前に再同期する。`Status.lost` は履歴として残り、再接続後の切断判定には使わない。この通知に接続世代の番号は含まれない。
+- `Disconnect` の結果が不明な間は同じ client を再利用しない。再給電や無線停止などで旧接続の消滅と UART の境界を確認した後に `reset_transport()` を呼ぶ。設定プロファイル、時刻、通番を保持したまま、未完了要求・未読受信・接続維持要求・再同期待ちを破棄する。この API は実機の切断や再起動を行わない。
+- MQTT の接続と購読で送信結果 1 は再送中、2 は `Error::Offline`。接続拒否や許可 QoS の不一致は `Error::Mqtt` で区別する。対象 client の `+QMTSTAT` 理由 2 は MQTT PING の失敗。これだけで PDP の状態を変更せず、実行中の DNS・IP PING も打ち切らない。`+QIURC: "pdpdeact",1` は CID 1 の消失として扱う。
+
+書式は Quectel [MQTT Application Note §3.2.1](https://quectel.com/content/uploads/2024/02/Quectel_BG95BG77BG600L_Series_MQTT_Application_Note_V1.1-2.pdf#page=9)、TCP/IP Application Note V1.2 §2.3.11・2.3.14、AT Commands Manual V2.0 §11.1 に基づく。新しい処理は仮想 UART で検証した。実機の応答順序、通信経路、電源制御は別途確認する。
 
 ## 0.3.0+0 の XTRA 対応
 
@@ -49,7 +130,7 @@ BG95-M3 は GNSS と WWAN（携帯網）の無線処理を同時に実行でき�
 
 - 配置は [sunshow-drivers](../crates/sunshow-drivers/src/lib.rs) の `bg95` モジュール。AT 処理、無線の切り替え、GNSS、データ通信、内蔵 MQTT を内部で分割する。単一のドライバが UART とモデム状態を管理する。
 - [開発方針](development_policy.md) に従い、`no_std`、固定長バッファ、外部クレート依存なしとする。入出力は [sunshow-hal](../crates/sunshow-hal/src/lib.rs) と [ModemPowerPort](../crates/sunshow-drivers/src/cellular_modem.rs) を利用する。専用スレッドを要求しない。
-- 呼び出し側は測位の時期、優先モード、期限、維持したい MQTT 接続と購読一覧、許可する疎通確認方法を指定する。ドライバが無線切り替えと接続・購読の復旧を進める。基板配線、通信先、業務電文、監視の閾値はドライバに固定しない。アプリケーションから直接 AT を送って優先モードを変更しない。
+- 呼び出し側は測位の時期、優先モード、期限、維持したい MQTT 接続と購読一覧、許可する疎通確認方法を指定する。ドライバが無線切り替えを進める。上位プロトコルの復旧は必要な場合に利用側が要求する。基板配線、通信先、業務電文、監視の閾値はドライバに固定しない。アプリケーションから直接 AT を送って優先モードを変更しない。
 
 ## 2. 測位 API
 
@@ -88,6 +169,8 @@ BG95-M3 は GNSS と WWAN（携帯網）の無線処理を同時に実行でき�
 - **終了要求を優先する。** モデム終了要求があれば、残り時間内に測位を中止して終了処理へ移る。終了中は自動再接続や電源再投入を開始しない。通常の網復帰を省略した場合は復帰成功を通知しない。
 
 ## 5. 測位前後の MQTT 接続と購読
+
+以下は MQTT を利用するアプリが選べる復旧方針と将来の拡張案。網復帰の必須手順には含めない。
 
 ### 測位前と測位中
 
