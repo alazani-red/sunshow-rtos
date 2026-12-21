@@ -4,10 +4,14 @@
 
 ## ビルド時の機能選択
 
-`sunshow-drivers` の既定は従来の診断・通信機能一式。初期設定専用の `bg95-xtra-init` と追加購読・診断用の `bg95-remote` は明示的に選択する。使用する機能を絞る場合は依存側で `default-features = false` を指定し、必要な機能を追加する。AT、SIM、網登録・アタッチ、APN、PDP、無線の停止・再開とモデムの終了は基本構成で使える。複数の依存元から有効化された機能は統合されるので、最終的な機能を `cargo tree -e features -i sunshow-drivers` で確認する。
+`sunshow-drivers` の既定は従来の診断・通信機能一式。初期設定、遠隔診断、端末情報、温度と各認証は明示的に選択する。使用する機能を絞る場合は依存側で `default-features = false` を指定し、必要な機能を追加する。AT、SIM、網登録・アタッチ、APN、PDP、無線の停止・再開とモデムの終了は基本構成で使える。複数の依存元から有効化された機能は統合されるので、最終的な機能を `cargo tree -e features -i sunshow-drivers` で確認する。
 
 | Cargo feature | 追加する機能 |
 | --- | --- |
+| `bg95-identity` | IMEI、モデム詳細版、ICCID、IMSI、MSISDN の個別照会 |
+| `bg95-temperature` | QTEMP によるモデム内温度の照会 |
+| `bg95-apn-auth` | APN のユーザー名・パスワード・認証方式 |
+| `bg95-mqtt-auth` | MQTT にログイン情報の設定と再接続での再利用を追加 |
 | `bg95-gnss` | 測位と中止、優先モードの照会・切替、網優先への復帰 |
 | `bg95-xtra` | GNSS と XTRA の状態・設定、モデム内蔵のダウンローダによる補助データ更新 |
 | `bg95-xtra-init` | GNSS と初期設定用の `Driver::init_xtra_auto()`。単独で選ぶと手動取得・有効期限管理・ファイル操作は含まない |
@@ -29,6 +33,43 @@
 ```sh
 cargo test --locked -p sunshow-drivers --no-default-features
 cargo test --locked -p sunshow-drivers --no-default-features --features bg95-xtra,bg95-mqtt,bg95-ping,bg95-dns
+```
+
+### 端末・SIM 情報と温度の個別照会
+
+[照会 API](../crates/sunshow-drivers/src/bg95/info.rs) は接続前・接続中ともに 1 項目ずつ要求できる。診断 AT 転送や MQTT への依存はない。要求受理後は通常どおり `poll` と UART の送受信を進める。`busy() == false` かつ `status().error == None` を確認し、次の要求を開始する前に結果を読む。
+
+| 要求 | AT | 成功時の読み出しと検査 |
+| --- | --- | --- |
+| `request_identity(Identity::Imei)` | `AT+GSN` | `identity(Identity::Imei)` で 15 桁。先頭ゼロを保つ。検査は桁数と数字のみ |
+| `request_identity(Identity::Revision)` | `AT+QGMR` | `identity(Identity::Revision)` で BG95 から始まる 5〜64 B の英数字・ピリオド・下線・ハイフン |
+| `request_identity(Identity::Iccid)` | `AT+QCCID` | `identity(Identity::Iccid)` で 18〜20 桁。19 桁直後の充填文字 F は除去 |
+| `request_identity(Identity::Imsi)` | `AT+CIMI` | `identity(Identity::Imsi)` で 6〜15 桁 |
+| `request_identity(Identity::Msisdn)` | `AT+CNUM` | `identity(Identity::Msisdn)` で最初の番号欄から先頭の + を除いた 1〜15 桁。応答行なしで OK は未登録として None |
+| `request_temperature()` | `AT+QTEMP` | `temperature()` で `Temperature { pmic, xo, pa, extra }`。符号付き 0.01 ℃ 単位。整数または小数 2 桁まで。第 4 値がなければ extra は None |
+
+- 各 ID は借用した ASCII 列。送信済み AT の領域を再利用し、Status に識別子を含めない。未完了・別項目・失敗・次要求の開始・UART 欠落・電源断では取得できない。保管、再照会の時期、未登録時の扱いと業務電文は利用側で定める。
+- 照会と APN 設定は送受信中に `Busy`、無線復帰中断後に `Restore`、AT 再同期が必要な状態で `Unverified`。後者は通常の `start(Request::At)` で同期を取り直せる。各操作は 5 秒で打ち切る。終端 OK があっても要求した値の欠落や書式異常は `Malformed`。CNUM 未登録は上表の例外。
+- 既知の非同期通知は通常経路で処理する。応答名は機能選択に応じた表で完全一致を確認し、下り MQTT の名前を最初に調べる。照会中に MQTT が切断されても、正常に取得した端末情報は有効。遠隔診断を併用している場合は照会の終端が不明なままタイムアウトすると接続・購読を失効させる。
+
+[Quectel AT Commands Manual V2.0 §11.6](https://quectel.com/content/uploads/2021/03/Quectel_BG95BG77BG600L_Series_AT_Commands_Manual_V2.0-2.pdf#page=163) の 3 値に加え、[BG95-M3 の 4 値の報告](https://forums.quectel.com/t/bg95-m3-at-qtemp-changes-after-firmware-r02a04-01-200-01-200/40063) を考慮した。第 4 値のセンサーと対象モデム版での QGMR・CNUM・QTEMP の実応答は実機確認が必要。
+
+### APN と MQTT の認証
+
+[認証 API](../crates/sunshow-drivers/src/bg95/auth.rs) は引用符・バックスラッシュを除く印字可能な ASCII を受け付ける。制御文字・長さ超過は `Error::Argument`。長さは固定バッファに収めるためのドライバ上限。送信途中で切り詰めない。
+
+- `set_apn(apn, username, password, auth)` は CID 1 の IPv4 を `QICSGP` で設定する。APN 1〜72 B、ユーザー名・パスワード各 0〜128 B、3 項目の合計は 167 B 以内。`ApnAuth` は `None`（0）、`Pap`（1）、`Chap`（2）、`PapOrChap`（3）。両欄が空でも方式を明示する。MQTT 接続要求中・接続中は設定を変更しない。従来の `Request::Apn` は空欄・方式 0 のまま。モデム側の設定保存に注意し、PDP の有効化は別途要求する。参照は Quectel TCP/IP Application Note V1.2 §2.3.1。
+- `configure_authenticated(host, port, id, topic, probe, MqttLogin { username, password })` は接続先と認証値をまとめて検査して保持する。ユーザー名は必須、パスワードと合わせて 120 B 以内。パスワードは `None` で省略、`Some(b"")` で空文字を送る。従来の ID 上限は 48 B。[QMTCONN](https://quectel.com/content/uploads/2024/02/Quectel_BG95BG77BG600L_Series_MQTT_Application_Note_V1.1-2.pdf#page=15) は `Connect`、`ConnectActive`、再接続で同じ設定を使う。AT の OK と最終結果を区別し、拒否コードは従来どおり `Stage::Login` の `Error::Mqtt` に返す。
+- `reset_transport()` 後も MQTT 認証値を保持する。無認証の `configure` が成功すると旧値を消す。設定失敗時は従前のプロファイルを維持する。MQTT 認証を外すと 126 B の追加保存領域は不要。
+- 認証値の供給、接続先と SIM の選択、永続化、通信路の保護、診断操作の認可は利用側の責務。生の AT 送受信やエコーには認証値が含まれる。ログや診断転送に含めず、APN の設定読み出しなどを遠隔利用者へ開放しない。保持用 RAM やモデム内も含めた完全消去は保証しない。
+
+[照会試験](../crates/sunshow-drivers/src/bg95/tests/info.rs) と [認証試験](../crates/sunshow-drivers/src/bg95/tests/auth.rs) は模擬 UART と仮想時刻で個別に実行できる。
+
+```sh
+for feature in bg95-identity bg95-temperature bg95-apn-auth bg95-mqtt-auth; do
+    cargo test --locked -p sunshow-drivers --no-default-features --features "$feature"
+done
+cargo test --locked -p sunshow-drivers --all-features
 ```
 
 ### 追加購読と診断 AT

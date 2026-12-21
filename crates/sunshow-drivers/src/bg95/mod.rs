@@ -1,6 +1,18 @@
 //! BG95-M3 の非同期 AT、GNSS、LTE、内蔵 MQTT。時刻の単位は ms。
 //! 同じタスクで poll / rx_byte / tx_byte を駆動する。網状態の評価は利用側で行う。
+#[cfg(any(feature = "bg95-apn-auth", feature = "bg95-mqtt-auth"))]
+mod auth;
+#[cfg(feature = "bg95-apn-auth")]
+pub use auth::ApnAuth;
+#[cfg(feature = "bg95-mqtt-auth")]
+pub use auth::MqttLogin;
 mod command;
+#[cfg(any(feature = "bg95-identity", feature = "bg95-temperature"))]
+mod info;
+#[cfg(feature = "bg95-identity")]
+pub use info::Identity;
+#[cfg(feature = "bg95-temperature")]
+pub use info::Temperature;
 mod parse;
 #[cfg(feature = "bg95-remote")]
 mod remote;
@@ -167,6 +179,8 @@ pub enum Stage {
     UnsubscribeExtra,
     PublishExtra,
     Diagnostic,
+    Identity,
+    Temperature,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,6 +350,12 @@ struct Engine {
     payload: Bytes<PAYLOAD_BYTES>,
     #[cfg(feature = "bg95-remote")]
     response_len: u8,
+    #[cfg(feature = "bg95-identity")]
+    identity: Identity,
+    #[cfg(feature = "bg95-identity")]
+    identity_len: u8,
+    #[cfg(feature = "bg95-temperature")]
+    temperature: Option<Temperature>,
 }
 
 #[cfg(feature = "bg95-mqtt")]
@@ -419,6 +439,12 @@ impl Driver {
                 payload: Bytes::new(),
                 #[cfg(feature = "bg95-remote")]
                 response_len: 0,
+                #[cfg(feature = "bg95-identity")]
+                identity: Identity::Imei,
+                #[cfg(feature = "bg95-identity")]
+                identity_len: 0,
+                #[cfg(feature = "bg95-temperature")]
+                temperature: None,
             },
             line: Bytes::new(),
             discard: false,
@@ -445,7 +471,7 @@ impl Driver {
     }
 
     #[cfg(feature = "bg95-mqtt")]
-    /// 内蔵 MQTT の client 0、PDP 1。probe は試験送信先。
+    /// 内蔵 MQTT の client 0、PDP 1。probe は試験送信先。成功時に以前の MQTT 認証値を消す。
     /// bg95-mqtt-check が無効な構成では空の probe だけを受け付ける。
     pub fn configure(
         &mut self,
@@ -473,7 +499,9 @@ impl Driver {
         }
         e.cfg.host.set(host)?;
         e.cfg.port = port;
-        e.cfg.id.set(id)?;
+        #[cfg(feature = "bg95-mqtt-auth")]
+        e.cfg.login.wipe();
+        e.cfg.login.set(id)?;
         e.cfg.topic.set(topic)?;
         #[cfg(feature = "bg95-mqtt-check")]
         e.cfg.probe.set(probe)?;
@@ -772,6 +800,10 @@ impl Driver {
                 let line = parse(raw);
                 #[cfg(feature = "bg95-remote")]
                 let line = self.engine.diagnostic_line(raw, line);
+                #[cfg(any(feature = "bg95-identity", feature = "bg95-temperature"))]
+                if matches!(line, Line::Other) {
+                    self.engine.info_line(raw);
+                }
                 self.engine.receive(line);
             }
             self.line.clear();
@@ -790,6 +822,8 @@ impl Driver {
         {
             e.response_len = 0;
         }
+        #[cfg(any(feature = "bg95-identity", feature = "bg95-temperature"))]
+        e.clear_info();
         e.s.rx_errors = e.s.rx_errors.saturating_add(1);
         e.s.subscribed = false;
         e.s.connected = false;

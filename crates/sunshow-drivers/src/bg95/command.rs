@@ -18,6 +18,12 @@ impl<const N: usize> Bytes<N> {
         self.data.get(..usize::from(self.len)).unwrap_or_default()
     }
 
+    #[cfg(any(feature = "bg95-apn-auth", feature = "bg95-mqtt-auth"))]
+    pub(super) fn wipe(&mut self) {
+        self.data.fill(0);
+        self.clear();
+    }
+
     pub fn clear(&mut self) {
         self.len = 0;
     }
@@ -107,12 +113,20 @@ impl Profile {
     }
 }
 
+// Client ID と、選択時だけユーザー名・パスワードおよび区切りを保持する。
+#[cfg(feature = "bg95-mqtt")]
+const LOGIN_BYTES: usize = if cfg!(feature = "bg95-mqtt-auth") {
+    48 + 120 + 6
+} else {
+    48
+};
+
 #[cfg(feature = "bg95-mqtt")]
 pub(super) struct Profile {
     pub keepalive_secs: u16,
     pub host: Bytes<64>,
     pub port: u16,
-    pub id: Bytes<48>,
+    pub login: Bytes<LOGIN_BYTES>,
     pub topic: Bytes<64>,
     #[cfg(feature = "bg95-mqtt-check")]
     pub probe: Bytes<48>,
@@ -125,7 +139,7 @@ impl Profile {
             keepalive_secs: 0,
             host: Bytes::new(),
             port: 0,
-            id: Bytes::new(),
+            login: Bytes::new(),
             topic: Bytes::new(),
             #[cfg(feature = "bg95-mqtt-check")]
             probe: Bytes::new(),
@@ -157,6 +171,18 @@ pub(super) fn mqtt_setting(step: u8) -> (&'static [u8], Option<&'static [u8]>) {
 }
 
 impl Command {
+    // AT 送信完了後の領域を結果に貸す。送信長を変えず、UART への再送を防ぐ。
+    #[cfg(feature = "bg95-identity")]
+    pub(super) fn store_identity(&mut self, value: &[u8]) -> Option<u8> {
+        self.data.get_mut(..value.len())?.copy_from_slice(value);
+        u8::try_from(value.len()).ok()
+    }
+
+    #[cfg(feature = "bg95-identity")]
+    pub(super) fn identity(&self, len: u8) -> Option<&[u8]> {
+        self.data.get(..usize::from(len))
+    }
+
     #[cfg(feature = "bg95-ping")]
     pub fn ping_matches(&self, ip: &[u8]) -> bool {
         let start = 2 + PING_PREFIX.len();
@@ -332,7 +358,7 @@ impl Command {
             }
             #[cfg(feature = "bg95-mqtt")]
             Login => {
-                self.add(cfg.id.get())?;
+                self.add(cfg.login.get())?;
                 self.add(b"\"")?;
             }
             #[cfg(feature = "bg95-mqtt")]

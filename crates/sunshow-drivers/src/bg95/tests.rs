@@ -1,4 +1,9 @@
 //! 仮想 UART と単調時計だけで AT 要求、応答、割込み通知を再現する。
+#[cfg(any(feature = "bg95-apn-auth", feature = "bg95-mqtt-auth"))]
+mod auth;
+#[cfg(any(feature = "bg95-identity", feature = "bg95-temperature"))]
+mod info;
+
 use super::*;
 use std::{format, string::String, vec::Vec};
 

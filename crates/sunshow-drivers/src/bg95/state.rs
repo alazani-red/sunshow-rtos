@@ -8,7 +8,28 @@ const RESUME_MS: u32 = 300_000;
 const REGISTER_MS: u32 = 30_000;
 
 impl Engine {
+    #[cfg(any(
+        feature = "bg95-identity",
+        feature = "bg95-temperature",
+        feature = "bg95-apn-auth",
+        feature = "bg95-remote"
+    ))]
+    pub(super) fn require_idle(&self) -> Result<(), Error> {
+        if self.s.stage != Stage::Idle {
+            return Err(Error::Busy);
+        }
+        if self.interrupted {
+            return Err(Error::Restore);
+        }
+        if self.dirty {
+            return Err(Error::Unverified);
+        }
+        Ok(())
+    }
+
     pub(super) fn begin(&mut self, job: Job) {
+        #[cfg(any(feature = "bg95-identity", feature = "bg95-temperature"))]
+        self.clear_info();
         #[cfg(feature = "bg95-remote")]
         {
             self.response_len = 0;
@@ -45,6 +66,10 @@ impl Engine {
             error
         };
         self.deferred = None;
+        #[cfg(any(feature = "bg95-apn-auth", feature = "bg95-mqtt-auth"))]
+        if matches!(self.s.stage, Apn | Login) {
+            self.tx.wipe();
+        }
         self.tx.clear();
         self.s.stage = Idle;
         self.job = Job::Single;
@@ -110,6 +135,8 @@ impl Engine {
         }
     }
 
+    // 各種の単発要求に同じ期限設定処理を展開しない。
+    #[cfg_attr(target_arch = "avr", inline(never))]
     pub(super) fn arm(&mut self, stage: Stage, delay: u32) {
         #[cfg(feature = "bg95-mqtt")]
         if matches!(
@@ -291,13 +318,19 @@ impl Engine {
         let stage = self.s.stage;
         // 非同期結果に要求番号がない。AT の再同期だけでは旧結果を区別できない。
         let err = self.deferred.unwrap_or(err);
+        // 情報照会の値だけが壊れていても終端 OK を確認できれば再同期は不要。
+        #[cfg(any(feature = "bg95-identity", feature = "bg95-temperature"))]
+        if matches!(stage, Identity | Temperature) && !self.accepted && err == Error::Malformed {
+            self.dirty = true;
+        }
         #[cfg(feature = "bg95-remote")]
-        if matches!(
+        if (matches!(
             stage,
             SubscribeExtra | UnsubscribeExtra | PublishExtra | Diagnostic
-        ) && matches!(err, Error::Malformed | Error::Timeout | Error::Rx)
+        ) || (matches!(stage, Identity | Temperature) && !self.accepted))
+            && matches!(err, Error::Malformed | Error::Timeout | Error::Rx)
         {
-            // The terminal result is unknown. Force resync before reconnecting.
+            // 終端未確認のため、再接続前に再同期する。
             self.dirty = true;
             self.invalidate();
         }
@@ -584,6 +617,8 @@ impl Engine {
             Open => self.next(Login),
             #[cfg(feature = "bg95-mqtt")]
             Login => {
+                #[cfg(feature = "bg95-mqtt-auth")]
+                self.tx.wipe();
                 self.session = true;
                 self.s.connected = true;
                 self.s.generation = self.s.generation.wrapping_add(1);
@@ -617,6 +652,8 @@ impl Engine {
             #[cfg(any(feature = "bg95-xtra", feature = "bg95-xtra-init"))]
             Line::Ready if stage == XtraReboot && self.accepted => return,
             Line::Ready | Line::AppReady | Line::PoweredDown => {
+                #[cfg(any(feature = "bg95-identity", feature = "bg95-temperature"))]
+                self.clear_info();
                 self.invalidate();
                 #[cfg(feature = "bg95-mqtt")]
                 {
@@ -751,6 +788,12 @@ impl Engine {
                     | XtraReboot | Ping | Dns | Shutdown => return,
                     #[cfg(feature = "bg95-remote")]
                     SubscribeExtra | UnsubscribeExtra | PublishExtra => return,
+                    #[cfg(feature = "bg95-identity")]
+                    Identity if !self.identity_valid() => return self.fail(Error::Malformed),
+                    #[cfg(feature = "bg95-temperature")]
+                    Temperature if self.temperature.is_none() => {
+                        return self.fail(Error::Malformed);
+                    }
                     Sync | Sim | Rf | Register | Attach | Signal | PriorityRead | Verify
                     | Locate | Running | Stopped | XtraRead | XtraTime | XtraInfo | XtraVerify
                     | XtraData | XtraCached | XtraAutoRead | Ufs

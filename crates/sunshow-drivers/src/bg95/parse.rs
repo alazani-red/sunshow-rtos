@@ -97,6 +97,22 @@ fn quoted(data: &[u8]) -> Option<&[u8]> {
     }
 }
 
+// CNUM の第 1 欄は空または引用符付きラベル。数字やカンマを含む場合もある。
+#[cfg(feature = "bg95-identity")]
+pub(super) fn msisdn(fields: &[u8]) -> Option<&[u8]> {
+    let tail = match fields {
+        [b'"', label @ ..] => split(label, b'"').1?,
+        _ => fields,
+    };
+    let mut f = Fields(Some(tail));
+    if !f.take()?.is_empty() {
+        return None;
+    }
+    let number = quoted(f.take()?)?;
+    f.byte()?;
+    Some(number.strip_prefix(b"+").unwrap_or(number))
+}
+
 struct Fields<'a>(Option<&'a [u8]>);
 
 impl<'a> Fields<'a> {
@@ -181,8 +197,8 @@ fn unsigned(data: &[u8]) -> &[u8] {
     }
 }
 
-#[cfg(feature = "bg95-gnss")]
-fn decimal(data: &[u8]) -> Option<(u32, &[u8])> {
+#[cfg(any(feature = "bg95-gnss", feature = "bg95-temperature"))]
+pub(super) fn decimal(data: &[u8]) -> Option<(u32, &[u8])> {
     let (whole, frac) = split(data, b'.');
     let whole = number(whole)?;
     match frac {
@@ -375,19 +391,96 @@ fn message(mut f: Fields<'_>) -> Option<Line<'_>> {
     Some(Line::Message(topic, payload))
 }
 
-fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
+// 応答名を 1 か所で定義する。AVR で名前ごとに比較処理を展開せず、
+// 高頻度の下り通知を先頭で判定する。無効な機能の名前は表にも残さない。
+macro_rules! response_names {
+    ($( $(#[$attr:meta])* $tag:ident => $name:literal, )+) => {
+        #[derive(Clone, Copy)]
+        enum Tag {
+            $( $(#[$attr])* $tag, )+
+            Other,
+        }
+
+        fn tag(name: &[u8]) -> Tag {
+            const NAMES: &[(&[u8], Tag)] = &[
+                $( $(#[$attr])* ($name, Tag::$tag), )+
+            ];
+            for &(key, value) in NAMES {
+                if name == key {
+                    return value;
+                }
+            }
+            Tag::Other
+        }
+    };
+}
+
+response_names! {
+    #[cfg(feature = "bg95-mqtt")]
+    Qmtrecv => b"+QMTRECV",
+    CmeError => b"+CME ERROR",
+    Cpin => b"+CPIN",
+    Cfun => b"+CFUN",
+    Cereg => b"+CEREG",
+    Cgatt => b"+CGATT",
+    Csq => b"+CSQ",
+    #[cfg(feature = "bg95-gnss")]
+    Qgpscfg => b"+QGPSCFG",
+    #[cfg(any(feature = "bg95-xtra", feature = "bg95-xtra-init"))]
+    Qgpsxtra => b"+QGPSXTRA",
+    #[cfg(feature = "bg95-xtra")]
+    Qgpsxtratime => b"+QGPSXTRATIME",
+    #[cfg(feature = "bg95-xtra")]
+    Qgpsxtradata => b"+QGPSXTRADATA",
+    #[cfg(feature = "bg95-xtra")]
+    Qgpsurc => b"+QGPSURC",
+    #[cfg(feature = "bg95-ufs")]
+    Qflds => b"+QFLDS",
+    #[cfg(all(feature = "bg95-ufs", feature = "bg95-xtra"))]
+    Qflst => b"+QFLST",
+    #[cfg(feature = "bg95-gnss")]
+    Qgps => b"+QGPS",
+    #[cfg(feature = "bg95-gnss")]
+    Qgpsloc => b"+QGPSLOC",
+    Qiact => b"+QIACT",
+    #[cfg(feature = "bg95-ping")]
+    Qping => b"+QPING",
+    Qiurc => b"+QIURC",
+    #[cfg(feature = "bg95-mqtt")]
+    Qmtcfg => b"+QMTCFG",
+    #[cfg(feature = "bg95-mqtt")]
+    Qmtopen => b"+QMTOPEN",
+    #[cfg(feature = "bg95-mqtt")]
+    Qmtconn => b"+QMTCONN",
+    #[cfg(feature = "bg95-mqtt")]
+    Qmtsub => b"+QMTSUB",
+    #[cfg(feature = "bg95-mqtt")]
+    Qmtpub => b"+QMTPUB",
+    #[cfg(feature = "bg95-mqtt")]
+    Qmtpubex => b"+QMTPUBEX",
+    #[cfg(feature = "bg95-remote")]
+    Qmtuns => b"+QMTUNS",
+    #[cfg(feature = "bg95-mqtt")]
+    Qmtclose => b"+QMTCLOSE",
+    #[cfg(feature = "bg95-mqtt")]
+    Qmtdisc => b"+QMTDISC",
+    #[cfg(feature = "bg95-mqtt")]
+    Qmtstat => b"+QMTSTAT",
+}
+
+fn response<'a>(name: Tag, mut f: Fields<'a>) -> Option<Line<'a>> {
     let line = match name {
-        b"+CME ERROR" => Line::Cme(f.word()?),
-        b"+CPIN" => match f.take()? {
+        Tag::CmeError => Line::Cme(f.word()?),
+        Tag::Cpin => match f.take()? {
             b"READY" => Line::Sim(true),
             b"SIM PIN" | b"SIM PUK" | b"SIM PIN2" | b"SIM PUK2" | b"PH-SIM PIN" | b"PH-NET PIN"
             | b"PH-NET PUK" | b"NOT READY" | b"NOT INSERTED" => Line::Sim(false),
             _ => return None,
         },
-        b"+CFUN" => Line::Rf(f.byte()?),
-        b"+CEREG" => return registration(f),
-        b"+CGATT" => Line::Attached(f.flag()?),
-        b"+CSQ" => {
+        Tag::Cfun => Line::Rf(f.byte()?),
+        Tag::Cereg => return registration(f),
+        Tag::Cgatt => Line::Attached(f.flag()?),
+        Tag::Csq => {
             let rssi = f.byte()?;
             if !matches!(rssi, 0..=31 | 99) || !matches!(f.byte()?, 0..=7 | 99) {
                 return None;
@@ -395,7 +488,7 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             Line::Csq(rssi)
         }
         #[cfg(feature = "bg95-gnss")]
-        b"+QGPSCFG" => match f.take()? {
+        Tag::Qgpscfg => match f.take()? {
             b"\"priority\"" => Line::Priority(u8::from(f.flag()?), f.byte()?),
             #[cfg(any(feature = "bg95-xtra", feature = "bg95-xtra-init"))]
             b"\"xtra_autodownload\"" => Line::XtraAuto(f.flag()?),
@@ -404,13 +497,13 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             _ => return Some(Line::Other),
         },
         #[cfg(any(feature = "bg95-xtra", feature = "bg95-xtra-init"))]
-        b"+QGPSXTRA" => Line::Xtra(f.flag()?),
+        Tag::Qgpsxtra => Line::Xtra(f.flag()?),
         #[cfg(feature = "bg95-xtra")]
-        b"+QGPSXTRATIME" => Line::XtraTime(xtra_time(f.0.take()?)?),
+        Tag::Qgpsxtratime => Line::XtraTime(xtra_time(f.0.take()?)?),
         #[cfg(feature = "bg95-xtra")]
-        b"+QGPSXTRADATA" => Line::XtraData(f.xtra_validity()?),
+        Tag::Qgpsxtradata => Line::XtraData(f.xtra_validity()?),
         #[cfg(feature = "bg95-xtra")]
-        b"+QGPSURC" => {
+        Tag::Qgpsurc => {
             if f.take()? != b"\"XTRA_DL\"" {
                 return Some(Line::Other);
             }
@@ -418,7 +511,7 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             Line::XtraDownload(number(unsigned(result))? == 0 && !result.starts_with(b"-"))
         }
         #[cfg(feature = "bg95-ufs")]
-        b"+QFLDS" => {
+        Tag::Qflds => {
             let free = number(f.take()?)?;
             let total = number(f.take()?)?;
             if free > total {
@@ -427,17 +520,17 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             Line::Ufs(free, total)
         }
         #[cfg(all(feature = "bg95-ufs", feature = "bg95-xtra"))]
-        b"+QFLST" => {
+        Tag::Qflst => {
             if !matches!(f.take()?, b"\"UFS:xtra.bin\"" | b"\"xtra.bin\"") {
                 return Some(Line::Other);
             }
             Line::UfsFile(number(f.take()?)?)
         }
         #[cfg(feature = "bg95-gnss")]
-        b"+QGPS" => Line::Gnss(f.flag()?),
+        Tag::Qgps => Line::Gnss(f.flag()?),
         #[cfg(feature = "bg95-gnss")]
-        b"+QGPSLOC" => Line::Location(location(&mut f)?),
-        b"+QIACT" => {
+        Tag::Qgpsloc => Line::Location(location(&mut f)?),
+        Tag::Qiact => {
             let id = f.byte()?;
             let active = f.flag()?;
             let kind = f.byte()?;
@@ -456,7 +549,7 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             Line::Pdp(id, active && assigned)
         }
         #[cfg(feature = "bg95-ping")]
-        b"+QPING" => {
+        Tag::Qping => {
             if f.word()? != 0 {
                 Line::PingResult(false)
             } else {
@@ -480,7 +573,7 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
                 }
             }
         }
-        b"+QIURC" => match f.take()? {
+        Tag::Qiurc => match f.take()? {
             b"\"pdpdeact\"" => Line::PdpLost(f.byte()?),
             #[cfg(feature = "bg95-dns")]
             b"\"dnsgip\"" => {
@@ -498,9 +591,9 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             _ => return Some(Line::Other),
         },
         #[cfg(feature = "bg95-mqtt")]
-        b"+QMTCFG" => return Some(Line::MqttSetting(quoted(f.take()?)?, f.0?.trim_ascii())),
+        Tag::Qmtcfg => return Some(Line::MqttSetting(quoted(f.take()?)?, f.0?.trim_ascii())),
         #[cfg(feature = "bg95-mqtt")]
-        b"+QMTOPEN" => {
+        Tag::Qmtopen => {
             let idx = f.byte()?;
             let value = f.take()?;
             let mut result = i32::try_from(number(unsigned(value))?).ok()?;
@@ -510,7 +603,7 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             Line::Open(idx, i16::try_from(result).ok()?)
         }
         #[cfg(feature = "bg95-mqtt")]
-        b"+QMTCONN" => {
+        Tag::Qmtconn => {
             // 2 項目の通知はログイン失敗 (+QMTCONN: 0,2) でも届く。照会機能とは独立。
             let idx = f.byte()?;
             let value = f.byte()?;
@@ -521,7 +614,7 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             }
         }
         #[cfg(feature = "bg95-mqtt")]
-        b"+QMTSUB" => {
+        Tag::Qmtsub => {
             let idx = f.byte()?;
             let id = f.word()?;
             let result = f.byte()?;
@@ -534,7 +627,7 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             Line::Sub(idx, id, result, value)
         }
         #[cfg(feature = "bg95-mqtt")]
-        b"+QMTPUB" | b"+QMTPUBEX" => {
+        Tag::Qmtpub | Tag::Qmtpubex => {
             let line = Line::Pub(f.byte()?, f.word()?, f.byte()?);
             if f.0.is_some() {
                 f.byte()?; // 再送回数
@@ -542,7 +635,7 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             line
         }
         #[cfg(feature = "bg95-remote")]
-        b"+QMTUNS" => {
+        Tag::Qmtuns => {
             let line = Line::Unsub(f.byte()?, f.word()?, f.byte()?);
             if f.0.is_some() {
                 f.byte()?; // 再送回数
@@ -550,14 +643,14 @@ fn response<'a>(name: &[u8], mut f: Fields<'a>) -> Option<Line<'a>> {
             line
         }
         #[cfg(feature = "bg95-mqtt")]
-        b"+QMTCLOSE" => Line::Closed(f.byte()?, f.byte()?),
+        Tag::Qmtclose => Line::Closed(f.byte()?, f.byte()?),
         #[cfg(feature = "bg95-mqtt")]
-        b"+QMTDISC" => Line::Disconnected(f.byte()?, f.byte()?),
+        Tag::Qmtdisc => Line::Disconnected(f.byte()?, f.byte()?),
         #[cfg(feature = "bg95-mqtt")]
-        b"+QMTSTAT" => Line::Lost(f.byte()?, f.byte()?),
+        Tag::Qmtstat => Line::Lost(f.byte()?, f.byte()?),
         #[cfg(feature = "bg95-mqtt")]
-        b"+QMTRECV" => return message(f),
-        _ => return Some(Line::Other),
+        Tag::Qmtrecv => return message(f),
+        Tag::Other => return Some(Line::Other),
     };
     if f.0.is_some() { None } else { Some(line) }
 }
@@ -576,7 +669,11 @@ pub fn parse(line: &[u8]) -> Line<'_> {
         [b'+', ..] => {
             let (name, rest) = split(line, b':');
             // 旧来のデバッグ開始印 ESC は下り本文だけで許す。
-            let message = cfg!(feature = "bg95-remote") && name == b"+QMTRECV";
+            let name = tag(name);
+            #[cfg(feature = "bg95-remote")]
+            let message = matches!(name, Tag::Qmtrecv);
+            #[cfg(not(feature = "bg95-remote"))]
+            let message = false;
             if !line
                 .iter()
                 .all(|c| matches!(c, 32..=126 | b'\t') || (message && *c == 0x1b))

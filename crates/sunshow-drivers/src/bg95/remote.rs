@@ -74,19 +74,6 @@ impl Driver {
 }
 
 impl Engine {
-    fn require_idle(&self) -> Result<(), Error> {
-        if self.s.stage != Stage::Idle {
-            return Err(Error::Busy);
-        }
-        if self.interrupted {
-            return Err(Error::Restore);
-        }
-        if self.dirty {
-            return Err(Error::Unverified);
-        }
-        Ok(())
-    }
-
     fn start_extra(&mut self, stage: Stage) {
         self.begin(Job::Single);
         self.arm(stage, 0);
