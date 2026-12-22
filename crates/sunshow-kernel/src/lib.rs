@@ -31,8 +31,8 @@ pub use ipc::{
 pub use ipc::syscall_wait_until_flag;
 pub use runtime::{
     ContainedFaultNotice, CriticalCell, DispatchedTask, FatalFaultHook, FaultResolution,
-    KernelCell, KernelRuntime, PendSvOutcome, TaskEntryFn, TaskWakeBinding, idle_task_entry,
-    prepare_arch_task_stack,
+    KernelCell, KernelRuntime, PendSvOutcome, PrivilegedKernelCell, TaskEntryFn, TaskWakeBinding,
+    idle_task_entry, prepare_arch_task_stack,
 };
 #[cfg(feature = "cortex-m")]
 pub use runtime::{
@@ -167,20 +167,14 @@ impl CrashRecord {
 
     #[inline]
     const fn crc32_update_u32(mut state: u32, word: u32) -> u32 {
-        let bytes = word.to_le_bytes();
-        let mut i = 0;
-        while i < 4 {
-            state ^= bytes[i] as u32;
-            let mut bit = 0;
-            while bit < 8 {
-                if (state & 1) != 0 {
-                    state = (state >> 1) ^ 0xEDB8_8320;
-                } else {
-                    state >>= 1;
-                }
-                bit += 1;
-            }
-            i += 1;
+        // Little-endian の 4 バイトを下位ビットから処理する。反転形式では
+        // 各バイトを順に XOR する代わりに、シフト前に 1 ワードをまとめて XOR できる。
+        state ^= word;
+        let mut bit = 0;
+        while bit < 32 {
+            let mask = 0u32.wrapping_sub(state & 1);
+            state = (state >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
         }
         state
     }
@@ -280,9 +274,20 @@ pub enum KernelError {
 /// 単一タスクが同時に個別天井優先度を追跡できる [`PriorityMutex`] の最大保持スロット数。
 pub const MAX_HELD_MUTEXES_PER_TASK: usize = 4;
 
+// 空きタスクの Option がゼロ初期値になりやすいよう 0 を使わない。
+// メモリ表現には依存せず、判定には列挙値だけを使用する。
+#[derive(Debug, Clone, Copy)]
+#[repr(u8)]
+enum IpcNotification {
+    Clear = 1,
+    Pending = 2,
+}
+
 /// タスク制御ブロック（TCB）。
 #[derive(Debug, Clone, Copy)]
 pub struct TaskControlBlock {
+    /// IPC / 非同期タイマ起床通知。WaitNotification の確認と待機の間の通知を保持する。
+    ipc_notification: IpcNotification,
     pub id: TaskId,
     /// タスク生成時に割り当てられた本来の基本優先度。
     pub base_priority: Priority,
@@ -307,8 +312,6 @@ pub struct TaskControlBlock {
     /// 現在スタック上に FPU 拡張フレーム（`S16..S31` + 26-word HW フレーム）が退避されているか。
     #[cfg(feature = "fpu")]
     pub fpu_active: bool,
-    /// カーネル管理の IPC または非同期タイマ起床通知が到着済みか（`WaitNotification` TOCTOU 競合防止フラグ）。
-    pub(crate) ipc_notified: bool,
     /// スケジューラによりディスパッチされた累積回数。
     pub dispatch_count: u32,
     /// このタスクが実行中（`current`）の状態で経過した累積ティック数。
@@ -571,6 +574,7 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
             if slot.is_none() {
                 let id = TaskId(idx as u8);
                 *slot = Some(TaskControlBlock {
+                    ipc_notification: IpcNotification::Clear,
                     id,
                     base_priority: priority,
                     priority,
@@ -586,7 +590,6 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
                     stack_painted: false,
                     #[cfg(feature = "fpu")]
                     fpu_active: false,
-                    ipc_notified: false,
                     dispatch_count: 0,
                     run_ticks: 0,
                     #[cfg(feature = "mpu")]
@@ -918,7 +921,7 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         if matches!(tcb.state, TaskState::Faulted(_)) {
             return Err(KernelError::TaskFaulted);
         }
-        tcb.ipc_notified = true;
+        tcb.ipc_notification = IpcNotification::Pending;
         if matches!(tcb.state, TaskState::Blocked | TaskState::Sleeping { .. }) {
             tcb.state = TaskState::Ready;
             let woken_prio = tcb.priority;
@@ -946,8 +949,8 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         if matches!(tcb.state, TaskState::Faulted(_)) {
             return Err(KernelError::TaskFaulted);
         }
-        if tcb.ipc_notified || already_signaled {
-            tcb.ipc_notified = false;
+        if matches!(tcb.ipc_notification, IpcNotification::Pending) || already_signaled {
+            tcb.ipc_notification = IpcNotification::Clear;
             return Ok(PreemptDecision::KeepRunning);
         }
         match timeout_ticks {
@@ -1118,7 +1121,7 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         };
 
         tcb.state = TaskState::Faulted(fault);
-        tcb.ipc_notified = false;
+        tcb.ipc_notification = IpcNotification::Clear;
         tcb.held_mutexes = 0;
         tcb.recompute_effective_priority();
         if self.current == Some(idx) {
@@ -1146,7 +1149,7 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         {
             tcb.fpu_active = false;
         }
-        tcb.ipc_notified = false;
+        tcb.ipc_notification = IpcNotification::Clear;
         tcb.held_mutexes = 0;
         tcb.recompute_effective_priority();
         tcb.state = TaskState::Ready;
@@ -1195,7 +1198,7 @@ impl<const MAX_TASKS: usize> Scheduler<MAX_TASKS> {
         {
             tcb.fpu_active = false;
         }
-        tcb.ipc_notified = false;
+        tcb.ipc_notification = IpcNotification::Clear;
         tcb.held_mutexes = 0;
         tcb.recompute_effective_priority();
         tcb.state = TaskState::Ready;
@@ -1478,6 +1481,40 @@ mod tests {
     #[cfg(feature = "cortex-m")]
     use core::sync::atomic::AtomicBool;
     use sunshow_arch::HostArch;
+
+    #[test]
+    fn ipc_notification_survives_dispatch_is_consumed_once_and_clears_on_restart() {
+        use PreemptDecision::{ContextSwitchNeeded, KeepRunning};
+
+        let mut scheduler = Scheduler::<1>::new();
+        let task = scheduler
+            .spawn_task(Priority(1), PrivilegeLevel::Unprivileged, 0x1000)
+            .unwrap();
+        assert_eq!(scheduler.select_next(), Some(task));
+        for timeout in [None, Some(20)] {
+            assert_eq!(
+                scheduler.consume_or_wait_ipc_notification(task, false, timeout),
+                Ok(ContextSwitchNeeded)
+            );
+            assert_eq!(scheduler.mark_ipc_notified(task), Ok(ContextSwitchNeeded));
+            assert_eq!(scheduler.select_next(), Some(task));
+            assert_eq!(
+                scheduler.consume_or_wait_ipc_notification(task, false, None),
+                Ok(KeepRunning)
+            );
+            assert_eq!(scheduler.task(task).unwrap().state, TaskState::Running);
+        }
+        scheduler.mark_ipc_notified(task).unwrap();
+        scheduler.report_fault(task, FaultKind::TaskPanic, 0).unwrap();
+        assert_eq!(scheduler.mark_ipc_notified(task), Err(KernelError::TaskFaulted));
+        scheduler.restart_faulted_task(task, 0x1000).unwrap();
+        assert_eq!(scheduler.select_next(), Some(task));
+        assert_eq!(
+            scheduler.consume_or_wait_ipc_notification(task, false, None),
+            Ok(ContextSwitchNeeded)
+        );
+        assert_eq!(scheduler.task(task).unwrap().state, TaskState::Blocked);
+    }
 
     #[test]
     fn round_robin_skips_blocked_tasks_at_the_same_priority() {
@@ -2743,6 +2780,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn crash_crc_words_match_the_previous_byte_order() {
+        for state in [0, u32::MAX, 0x3456_89ab] {
+            for word in [0, 1, 0x8000_0000, 0x1234_5678, u32::MAX] {
+                let mut expected = state;
+                for byte in word.to_le_bytes() {
+                    expected ^= u32::from(byte);
+                    for _ in 0..8 {
+                        expected =
+                            (expected >> 1) ^ if expected & 1 == 0 { 0 } else { 0xedb8_8320 };
+                    }
+                }
+                assert_eq!(CrashRecord::crc32_update_u32(state, word), expected);
+            }
+        }
+    }
+
     #[cfg(all(feature = "cortex-m", feature = "mpu"))]
     #[test]
     fn crash_record_crc32_uninit_clear_multi_fault_queue_and_psp_frame_bounds() {
@@ -2961,7 +3015,7 @@ mod tests {
             UNPRIV_KERNEL.with(|rt| rt.on_pendsv(0)).unwrap().id,
             sandbox_id
         );
-        // 既に ipc_notified == true のため今度はブロックせず Running を維持！
+        // 既に通知を受けているため今度はブロックせず Running を維持！
         syscall_wait_notification(None).unwrap();
         assert_eq!(
             UNPRIV_KERNEL

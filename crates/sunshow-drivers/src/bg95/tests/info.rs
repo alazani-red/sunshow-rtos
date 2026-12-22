@@ -168,6 +168,15 @@ fn qtemp_signed_fixed_point_and_optional_fourth_channel() {
     let mut m = Modem::new();
     for (line, expected) in [
         (
+            " -327.68, +327.67, -0.01, +0.00 ",
+            Temperature {
+                pmic: i16::MIN,
+                xo: i16::MAX,
+                pa: -1,
+                extra: Some(0),
+            },
+        ),
+        (
             "-5.25,0, +31.5",
             Temperature {
                 pmic: -525,

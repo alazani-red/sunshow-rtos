@@ -1451,6 +1451,31 @@ fn apn_and_context_loss_remain_available_without_optional_features() {
 }
 
 #[test]
+fn pdp_conflict_requires_both_the_matching_loss_and_a_visible_ip() {
+    let mut m = Modem::new();
+    m.driver.start(Request::Pdp).unwrap();
+    m.finish();
+    m.reply(r#"+QIURC: "pdpdeact",2"#);
+    assert!(!m.driver.pdp_conflict());
+    m.reply(r#"+QIURC: "pdpdeact",1"#);
+    assert!(!m.driver.pdp_conflict());
+    m.driver.start(Request::Pdp).unwrap();
+    m.finish();
+    assert_eq!(m.driver.status().pdp, Some(true));
+    assert!(m.driver.pdp_conflict());
+    m.driver.start(Request::Pdp).unwrap();
+    m.finish();
+    assert!(m.driver.pdp_conflict());
+    m.driver.start(Request::Deactivate).unwrap();
+    assert_eq!(m.next().as_deref(), Some("AT+QIDEACT=1"));
+    m.reply("OK");
+    m.driver.start(Request::Pdp).unwrap();
+    m.finish();
+    assert_eq!(m.driver.status().pdp, Some(true));
+    assert!(!m.driver.pdp_conflict());
+}
+
+#[test]
 fn radio_and_pdp_restore_do_not_need_mqtt() {
     let mut m = Modem::new();
     #[cfg(feature = "bg95-gnss")]
@@ -2038,7 +2063,7 @@ mod init_xtra {
     }
 }
 
-#[cfg(feature = "bg95-remote")]
+#[cfg(feature = "bg95-mqtt-extra")]
 mod remote {
     use super::*;
 
@@ -2050,6 +2075,8 @@ mod remote {
         let ack = m.driver.status().last_ack_ms;
         let generation = m.driver.status().generation;
         m.driver.subscribe_extra(b"lab/cmd").unwrap();
+        assert_eq!(m.driver.unsubscribe_extra(b"lab/cmd"), Err(Error::Busy));
+        #[cfg(feature = "bg95-remote")]
         assert_eq!(m.driver.diagnostic_at(b"AT"), Err(Error::Busy));
         assert_eq!(m.next().unwrap(), r#"AT+QMTSUB=0,2,"lab/cmd",0"#);
         m.reply("+QMTSUB: 0,2,0,0\r\nOK\r\n+QMTSUB: 0,1,0,0\r\n+QMTSUB: 1,2,0,0");
@@ -2109,6 +2136,103 @@ mod remote {
     }
 
     #[test]
+    fn extra_publish_uses_the_entire_tx_line_and_rejects_one_byte_more() {
+        let mut m = Modem::new();
+        m.connect();
+        let topic = "t".repeat(64);
+        const MAX: usize = if cfg!(feature = "bg95-remote") {
+            165
+        } else {
+            102
+        };
+        let body = "x".repeat(MAX);
+        assert_eq!(
+            m.driver.publish_extra(topic.as_bytes(), &[b'x'; MAX + 1]),
+            Err(Error::Argument)
+        );
+        assert!(!m.driver.busy());
+        assert_eq!(m.driver.tx_byte(), None);
+        m.driver
+            .publish_extra(topic.as_bytes(), body.as_bytes())
+            .unwrap();
+        assert_eq!(
+            m.next().unwrap(),
+            format!(r#"AT+QMTPUBEX=0,0,0,0,"{topic}","{body}""#)
+        );
+        m.reply("OK\r\n+QMTPUBEX: 0,0,0");
+        assert!(!m.driver.busy());
+        assert_eq!(m.driver.status().error, None);
+    }
+
+    #[test]
+    fn extra_operations_stop_on_connection_loss() {
+        for stage in [
+            Stage::SubscribeExtra,
+            Stage::UnsubscribeExtra,
+            Stage::PublishExtra,
+        ] {
+            let mut m = Modem::new();
+            m.connect();
+            let late = match stage {
+                Stage::SubscribeExtra => {
+                    m.driver.subscribe_extra(b"lab/cmd").unwrap();
+                    "+QMTSUB: 0,2,0,0"
+                }
+                Stage::UnsubscribeExtra => {
+                    m.driver.unsubscribe_extra(b"lab/cmd").unwrap();
+                    "+QMTUNS: 0,2,0"
+                }
+                _ => {
+                    m.driver.publish_extra(b"lab/dbg", b"test").unwrap();
+                    "+QMTPUBEX: 0,0,0"
+                }
+            };
+            m.next().unwrap();
+            m.reply("OK\r\n+QMTSTAT: 0,1");
+            m.reply(late);
+            let s = m.driver.status();
+            assert!(!m.driver.busy() && !s.connected && !s.subscribed);
+            assert_eq!((s.failed_at, s.error), (stage, Some(Error::Offline)));
+            assert_eq!(s.last_ack_ms, None);
+        }
+    }
+
+    #[cfg(not(feature = "bg95-remote"))]
+    #[test]
+    fn extra_keeps_normal_mqtt_buffers() {
+        assert_eq!(
+            (command::TX_BYTES, LINE_BYTES, PAYLOAD_BYTES),
+            (192, 240, 96)
+        );
+        let mut m = Modem::new();
+        let payload = "a".repeat(96);
+        m.reply(&format!(r#"+QMTRECV: 0,0,"lab/cmd",96,"{payload}""#));
+        assert_eq!(
+            m.driver.read_message(),
+            Some((&b"lab/cmd"[..], payload.as_bytes()))
+        );
+        m.reply(&format!(r#"+QMTRECV: 0,0,"lab/cmd","{payload}x""#));
+        assert_eq!(m.driver.read_message(), None);
+        assert_eq!(m.driver.status().dropped, 1);
+        assert_eq!(m.driver.status().rx_errors, 0);
+    }
+
+    #[cfg(feature = "bg95-identity")]
+    #[test]
+    fn only_remote_drops_subscription_on_identity_timeout() {
+        let mut m = Modem::new();
+        m.connect();
+        m.driver.request_identity(Identity::Imei).unwrap();
+        m.next().unwrap();
+        m.advance(5_000);
+        let s = m.driver.status();
+        assert_eq!(s.error, Some(Error::Timeout));
+        assert_eq!(s.connected, !cfg!(feature = "bg95-remote"));
+        assert_eq!(s.subscribed, !cfg!(feature = "bg95-remote"));
+    }
+
+    #[cfg(feature = "bg95-remote")]
+    #[test]
     fn diagnostic_sanitizes_multiline_results_without_capturing_urcs() {
         let mut m = Modem::new();
         m.connect();
@@ -2143,6 +2267,198 @@ mod remote {
         );
     }
 
+    #[cfg(all(feature = "bg95-remote", any(feature = "bg95-ping", feature = "bg95-dns")))]
+    #[test]
+    fn diagnostic_probe_only_accepts_enabled_ip_queries() {
+        let mut m = Modem::new();
+        m.connect();
+        assert!(valid_dns_host(b"broker.test"));
+        assert!(!valid_dns_host(b"192.0.2.1"));
+        for bad in [
+            Request::At,
+            Request::Shutdown,
+            Request::Deactivate,
+            Request::Ping(b"broker.test"),
+            Request::Ping(b"0.0.0.0"),
+            Request::Dns(b"192.0.2.1"),
+            Request::Dns(b"bad..test"),
+            Request::Dns(b"host\",1"),
+            #[cfg(not(feature = "bg95-ping"))]
+            Request::Ping(b"192.0.2.1"),
+            #[cfg(not(feature = "bg95-dns"))]
+            Request::Dns(b"broker.test"),
+        ] {
+            assert_eq!(m.driver.diagnostic_probe(bad), Err(Error::Argument));
+            assert_eq!(m.driver.tx_byte(), None);
+            assert!(!m.driver.busy());
+        }
+    }
+
+    #[cfg(all(feature = "bg95-remote", feature = "bg95-ping"))]
+    #[test]
+    fn remote_ping_collects_the_matching_packet_and_totals_only() {
+        let mut m = Modem::new();
+        m.connect();
+        let ack = m.driver.status().last_ack_ms;
+        let ping = Request::Ping(b"192.0.2.1");
+        m.driver.diagnostic_probe(ping).unwrap();
+        assert_eq!(m.driver.diagnostic_probe(ping), Err(Error::Busy));
+        m.reply("OK\r\n+QPING: 569");
+        assert_eq!(m.next().unwrap(), r#"AT+QPING=1,"192.0.2.1",5,1"#);
+        m.reply("+QPING: 569\r\nOK\r\n+CEREG: 5\r\n+QPING: 0,\"192.0.2.2\",32,18,42");
+        m.advance(5_000);
+        m.reply("+QPING: 0,\"192.0.2.1\",32,20,50\r\n+QMTRECV: 0,0,\"lab/set\",\"set\"");
+        assert!(m.driver.busy());
+        assert!(m.driver.diagnostic_response().is_empty());
+        assert_eq!(m.driver.take_registration_urc(), Some(5));
+        assert_eq!(m.driver.read_message(), Some((&b"lab/set"[..], &b"set"[..])));
+        m.reply("+QPING: 0,1,1,0,20,20,20");
+        assert_eq!(m.driver.status().error, None);
+        assert_eq!(
+            m.driver.diagnostic_response(),
+            b"+QPING: 0,*192.0.2.1*,32,20,50**+QPING: 0,1,1,0,20,20,20"
+        );
+        m.driver.publish_diagnostic_response(b"lab/cmdres").unwrap();
+        assert_eq!(
+            m.next().unwrap(),
+            r#"AT+QMTPUBEX=0,0,0,0,"lab/cmdres","+QPING: 0,*192.0.2.1*,32,20,50**+QPING: 0,1,1,0,20,20,20""#
+        );
+        m.reply("OK\r\n+QMTPUB: 0,0,0");
+        assert_eq!(m.driver.status().last_ack_ms, ack);
+        m.driver.diagnostic_probe(ping).unwrap();
+        m.next().unwrap();
+        m.reply("OK\r\n+QPING: 0,\"192.0.2.2\",32,20,50\r\n+QPING: 0,1,1,0,20,20,20");
+        assert_eq!(m.driver.status().error, Some(Error::Offline));
+        assert!(m.driver.diagnostic_response().is_empty());
+        m.driver.diagnostic_probe(ping).unwrap();
+        m.next().unwrap();
+        m.reply("OK\r\n+QPING: 569");
+        assert_eq!(m.driver.diagnostic_response(), b"+QPING: 569");
+        m.driver.start(ping).unwrap();
+        m.next().unwrap();
+        m.reply("OK\r\n+QPING: 569");
+        assert!(m.driver.diagnostic_response().is_empty());
+    }
+
+    #[cfg(all(feature = "bg95-remote", feature = "bg95-dns"))]
+    #[test]
+    fn remote_dns_collects_the_header_and_all_its_addresses() {
+        let mut m = Modem::new();
+        m.connect();
+        let dns = Request::Dns(b"broker.test");
+        m.driver.diagnostic_probe(dns).unwrap();
+        assert_eq!(m.next().unwrap(), r#"AT+QIDNSGIP=1,"broker.test""#);
+        m.reply("+QIURC: \"dnsgip\",568\r\nOK\r\n+QIURC: \"dnsgip\",\"192.0.2.9\"");
+        m.advance(60_000);
+        m.reply("+QIURC: \"dnsgip\",0,2,60\r\n+QIURC: \"dnsgip\",\"192.0.2.1\"");
+        assert!(m.driver.busy());
+        assert!(m.driver.diagnostic_response().is_empty());
+        m.reply("+QPING: 569\r\n+QIURC: \"recv\",1\r\n+QIURC: \"dnsgip\",\"192.0.2.2\"");
+        assert_eq!(m.driver.status().error, None);
+        assert_eq!(
+            m.driver.diagnostic_response(),
+            b"+QIURC: *dnsgip*,0,2,60**+QIURC: *dnsgip*,*192.0.2.1***+QIURC: *dnsgip*,*192.0.2.2*"
+        );
+        for (response, expected, error) in [
+            (
+                "OK\r\n+QIURC: \"dnsgip\",568",
+                "+QIURC: *dnsgip*,568",
+                Error::Offline,
+            ),
+            ("ERROR", "ERROR", Error::Response),
+            ("+CME ERROR: 30", "+CME ERROR: 30", Error::Cme(30)),
+        ] {
+            m.driver.diagnostic_probe(dns).unwrap();
+            m.next().unwrap();
+            m.reply(response);
+            assert_eq!(m.driver.status().error, Some(error));
+            assert_eq!(m.driver.diagnostic_response(), expected.as_bytes());
+            assert!(m.driver.status().connected && m.driver.status().subscribed);
+        }
+        m.driver.start(dns).unwrap();
+        m.next().unwrap();
+        m.reply("OK\r\n+QIURC: \"dnsgip\",568");
+        assert!(m.driver.diagnostic_response().is_empty());
+    }
+
+    #[cfg(all(feature = "bg95-remote", feature = "bg95-dns"))]
+    #[test]
+    fn remote_dns_waits_for_the_last_address_even_when_the_output_is_full() {
+        let mut m = Modem::new();
+        m.connect();
+        m.driver
+            .diagnostic_probe(Request::Dns(b"broker.test"))
+            .unwrap();
+        m.next().unwrap();
+        m.reply("OK\r\n+QIURC: \"dnsgip\",0,9,60");
+        for n in 1..=9 {
+            assert!(m.driver.busy());
+            assert!(m.driver.diagnostic_response().is_empty());
+            m.reply(&format!("+QIURC: \"dnsgip\",\"192.0.2.{n}\""));
+        }
+        assert_eq!(m.driver.status().error, None);
+        assert_eq!(m.driver.diagnostic_response().len(), 196);
+        m.driver.publish_diagnostic_response(b"lab/cmdres").unwrap();
+        assert!(m.next().unwrap().ends_with('"'));
+    }
+
+    #[cfg(all(feature = "bg95-remote", any(feature = "bg95-ping", feature = "bg95-dns")))]
+    #[test]
+    fn incomplete_remote_probe_revokes_commands_and_discards_late_replies() {
+        for (request, deadline, partial, late) in [
+            #[cfg(feature = "bg95-ping")]
+            (
+                Request::Ping(b"192.0.2.1"),
+                10_000,
+                "+QPING: 0,\"192.0.2.1\",32,20,50",
+                "+QPING: 0,1,1,0,20,20,20",
+            ),
+            #[cfg(feature = "bg95-dns")]
+            (
+                Request::Dns(b"broker.test"),
+                65_000,
+                "+QIURC: \"dnsgip\",0,1,60",
+                "+QIURC: \"dnsgip\",\"192.0.2.1\"",
+            ),
+        ] {
+            for fault in ["timeout", "mqtt", "pdp", "abort", "rx", "reset", "malformed"] {
+                let mut m = Modem::new();
+                m.connect();
+                m.advance(u32::MAX - 2_000 - m.now);
+                m.driver.diagnostic_probe(request).unwrap();
+                let start = m.now;
+                m.next().unwrap();
+                m.reply(&format!("OK\r\n{partial}"));
+                m.advance(deadline - m.now.wrapping_sub(start) - 1);
+                assert!(m.driver.busy());
+                match fault {
+                    "mqtt" => m.reply("+QMTSTAT: 0,1"),
+                    "pdp" => m.reply("+QIURC: \"pdpdeact\",1"),
+                    "abort" => m.driver.abort(),
+                    "rx" => m.driver.rx_fault(),
+                    "reset" => m.reply("RDY"),
+                    "malformed" => m.reply("+QIURC: \"pdpdeact\",bad"),
+                    _ => m.advance(1),
+                }
+                assert!(!m.driver.busy(), "{fault}");
+                assert!(!m.driver.status().connected && !m.driver.status().subscribed);
+                if fault == "timeout" {
+                    assert_eq!(m.driver.status().error, Some(Error::Timeout));
+                }
+                m.reply(late);
+                assert!(m.driver.diagnostic_response().is_empty());
+                assert_eq!(
+                    m.driver.publish_diagnostic_response(b"lab/cmdres"),
+                    Err(Error::Unverified)
+                );
+                if fault != "reset" {
+                    assert_eq!(m.driver.start(request), Err(Error::Unverified));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "bg95-remote")]
     #[test]
     fn diagnostic_returns_terminal_errors_and_only_the_requested_query() {
         let mut m = Modem::new();
@@ -2192,6 +2508,7 @@ mod remote {
         }
     }
 
+    #[cfg(feature = "bg95-remote")]
     #[test]
     fn diagnostic_response_truncates_in_place_and_can_be_published_without_copy() {
         let mut m = Modem::new();
@@ -2218,6 +2535,7 @@ mod remote {
         assert_eq!(m.driver.status().error, None);
     }
 
+    #[cfg(feature = "bg95-remote")]
     #[test]
     fn diagnostic_transport_errors_discard_partial_output() {
         for failure in [
@@ -2264,6 +2582,7 @@ mod remote {
             assert_eq!(d.publish_extra(t, b"hello"), Err(Error::Argument));
         }
         for p in [&b""[..], b"AT\rAT", b"AT\n", b"AT\x1b", b"AT\x00"] {
+            #[cfg(feature = "bg95-remote")]
             assert_eq!(d.diagnostic_at(p), Err(Error::Argument));
             assert_eq!(d.publish_extra(b"lab/dbg", p), Err(Error::Argument));
         }
@@ -2275,6 +2594,7 @@ mod remote {
         assert!(!d.busy());
     }
 
+    #[cfg(feature = "bg95-remote")]
     #[test]
     fn remote_receives_200_bytes_with_or_without_length_and_esc_only_in_payload() {
         let mut m = Modem::new();

@@ -25,7 +25,7 @@ struct TimerEntry {
 /// 固定長・`no-alloc` のカーネル非同期タイマテーブル。
 pub struct TimerTable<const MAX_TIMERS: usize = DEFAULT_MAX_TIMERS> {
     entries: [Option<TimerEntry>; MAX_TIMERS],
-    next_token: u32,
+    last_token: u32,
 }
 
 impl<const MAX_TIMERS: usize> Default for TimerTable<MAX_TIMERS> {
@@ -38,16 +38,15 @@ impl<const MAX_TIMERS: usize> TimerTable<MAX_TIMERS> {
     pub const fn new() -> Self {
         Self {
             entries: [const { None }; MAX_TIMERS],
-            next_token: 1,
+            last_token: 0,
         }
     }
 
     #[inline]
     fn alloc_token(&mut self) -> u32 {
-        let tok = self.next_token;
-        let next = tok.wrapping_add(1);
-        self.next_token = if next == 0 { 1 } else { next };
-        tok
+        // 未発行は 0。初回と周回直後はいずれも 1 から開始する。
+        self.last_token = self.last_token.wrapping_add(1).max(1);
+        self.last_token
     }
 
     /// 現在登録されているアクティブなタイマ数を返す。
@@ -171,6 +170,20 @@ impl<const MAX_TIMERS: usize> TimerTable<MAX_TIMERS> {
         false
     }
 
+    #[inline]
+    fn take_if_due(slot: &mut Option<TimerEntry>, now_tick: u64) -> Option<Waker> {
+        if slot.as_ref()?.wake_tick > now_tick {
+            return None;
+        }
+        slot.take().map(|entry| entry.waker)
+    }
+
+    // 割り込みからの回収は各スロットの位置を保つ。詰め直しや個数の管理が不要。
+    pub(super) fn take_due(&mut self, now_tick: u64) -> [Option<Waker>; MAX_TIMERS] {
+        let mut slots = self.entries.iter_mut();
+        core::array::from_fn(|_| Self::take_if_due(slots.next()?, now_tick))
+    }
+
     /// 現在時刻 `now_tick` に到達した全タイマエントリを回収し、`out` の先頭から詰めて件数を返す。
     ///
     /// 返却された [`Waker`] はクリティカルセクション外で `wake()` を呼び出すこと。
@@ -181,12 +194,10 @@ impl<const MAX_TIMERS: usize> TimerTable<MAX_TIMERS> {
     ) -> usize {
         let mut count = 0usize;
         for slot in &mut self.entries {
-            let expired = matches!(slot, Some(entry) if now_tick >= entry.wake_tick);
-            if expired
-                && let Some(entry) = slot.take()
+            if let Some(waker) = Self::take_if_due(slot, now_tick)
                 && let Some(dst) = out.get_mut(count)
             {
-                *dst = Some(entry.waker);
+                *dst = Some(waker);
                 count += 1;
             }
         }
@@ -362,5 +373,71 @@ pub const fn with_timeout<
     TimeoutFuture {
         future,
         delay: DelayFuture::new_relative(kernel, timeout_ticks),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::task::Wake;
+    use sunshow_arch::HostArch;
+
+    #[test]
+    fn token_sequence_starts_at_one_and_skips_zero_after_wrap() {
+        let mut timers = TimerTable::<1>::new();
+        assert_eq!(timers.alloc_token(), 1);
+        assert_eq!(timers.alloc_token(), 2);
+        timers.last_token = u32::MAX - 1;
+        assert_eq!(timers.alloc_token(), u32::MAX);
+        assert_eq!(timers.alloc_token(), 1);
+        assert_eq!(timers.alloc_token(), 2);
+    }
+
+    #[test]
+    fn sparse_expirations_wake_once_in_slot_order_outside_critical_section() {
+        // ホスト試験専用。コールバックの実行順を十進の各桁に記録する。
+        struct Probe {
+            id: u32,
+            order: Arc<AtomicU32>,
+        }
+        impl Wake for Probe {
+            fn wake(self: Arc<Self>) {
+                assert!(!HostArch::is_in_critical());
+                let order = self.order.load(Ordering::Relaxed);
+                self.order.store(order * 10 + self.id, Ordering::Relaxed);
+            }
+        }
+
+        let kernel = KernelCell::<HostArch, 1, 4>::new();
+        let order = Arc::new(AtomicU32::new(0));
+        let mut tokens = [None; 4];
+        kernel.with(|rt| {
+            assert!(HostArch::is_in_critical());
+            // 2 番を取り消し、3 番を未来に残す。1 番と 4 番は期限の逆順に配置する。
+            for (i, deadline) in [5, 2, 6, 3].into_iter().enumerate() {
+                let waker = Waker::from(Arc::new(Probe {
+                    id: i as u32 + 1,
+                    order: Arc::clone(&order),
+                }));
+                let evicted = rt
+                    .timers_mut()
+                    .register_or_update(0, &mut tokens[i], deadline, &waker);
+                assert!(evicted.is_none());
+            }
+        });
+        assert!(kernel.cancel_timer(tokens[1].unwrap()));
+        kernel.advance_ticks(5);
+        assert_eq!(order.load(Ordering::Relaxed), 14);
+        assert_eq!(kernel.with(|rt| rt.timers().len()), 1);
+        assert_eq!(kernel.with(|rt| rt.timers().next_due_tick()), Some(6));
+        assert!(!kernel.cancel_timer(tokens[0].unwrap()));
+        assert!(!kernel.cancel_timer(tokens[3].unwrap()));
+        kernel.on_tick();
+        assert_eq!(order.load(Ordering::Relaxed), 143);
+        assert!(kernel.with(|rt| rt.timers().is_empty()));
+        kernel.on_tick();
+        assert_eq!(order.load(Ordering::Relaxed), 143);
     }
 }

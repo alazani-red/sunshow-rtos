@@ -193,10 +193,10 @@ impl Identity {
 impl Temperature {
     fn parse(fields: &[u8]) -> Option<Self> {
         fn centi(raw: &[u8]) -> Option<i16> {
-            let (sign, magnitude) = match raw.trim_ascii() {
-                [b'-', n @ ..] => (-1, n),
-                [b'+', n @ ..] => (1, n),
-                n => (1, n),
+            let (negative, magnitude) = match raw {
+                [b'-', n @ ..] => (true, n),
+                [b'+', n @ ..] => (false, n),
+                n => (false, n),
             };
             let (whole, fraction) = super::parse::decimal(magnitude)?;
             if whole > 327 || fraction.len() > 2 {
@@ -208,19 +208,25 @@ impl Temperature {
                 [a, b] => (a - b'0') * 10 + (b - b'0'),
                 _ => return None,
             };
-            i16::try_from(sign * (whole as i32 * 100 + i32::from(sub))).ok()
+            // 32700 までは i16 に収まる。負の側は -327.68 も受理する。
+            let base = whole as i16 * 100;
+            if negative {
+                (-base).checked_sub(i16::from(sub))
+            } else {
+                base.checked_add(i16::from(sub))
+            }
         }
 
-        let mut values = fields.split(|&c| c == b',');
+        let mut values = super::parse::Fields(Some(fields));
         let result = Self {
-            pmic: centi(values.next()?)?,
-            xo: centi(values.next()?)?,
-            pa: centi(values.next()?)?,
-            extra: match values.next() {
+            pmic: centi(values.take()?)?,
+            xo: centi(values.take()?)?,
+            pa: centi(values.take()?)?,
+            extra: match values.take() {
                 Some(n) => Some(centi(n)?),
                 None => None,
             },
         };
-        values.next().is_none().then_some(result)
+        values.take().is_none().then_some(result)
     }
 }

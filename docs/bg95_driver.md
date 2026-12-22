@@ -18,7 +18,8 @@
 | `bg95-xtra-init` | GNSS と初期設定用の `Driver::init_xtra_auto()`。単独で選ぶと手動取得・有効期限管理・ファイル操作は含まない |
 | `bg95-ufs` | UFS 容量照会。XTRA も有効な場合に限り UFS の補助データファイルを確認・手動注入 |
 | `bg95-mqtt` | 内蔵 MQTT の設定、接続、購読、受信、QoS 0/1 送信、切断 |
-| `bg95-remote` | MQTT の追加購読と解除、別宛先への QoS 0 送信、単一行の診断 AT と応答取得 |
+| `bg95-mqtt-extra` | `bg95-mqtt` に追加購読・解除と別宛先への QoS 0 送信を追加。バッファは通常サイズ |
+| `bg95-remote` | `bg95-mqtt-extra` に単一行の診断 AT と応答取得を追加し、送受信バッファを拡張 |
 | `bg95-mqtt-check` | MQTT と、明示的な既存接続確認、任意の試験送信、測位後の自動再開への切替 |
 | `bg95-ping` | IP PING |
 | `bg95-dns` | 明示的な DNS 照会 |
@@ -93,11 +94,32 @@ cargo test --locked -p sunshow-drivers --all-features
 
 ### 追加購読と診断 AT
 
-`bg95-remote` 指定時は受信行 255 B、下り本文 200 B、送信用 AT 行 255 B。本文 200 B でもトピックやメッセージ番号などを含む通知全体が行上限を超えると受信異常になる。宛先と本文形式をアプリケーションで検査し、次の行までに `read_message()` で回収する。
+[追加操作 API](../crates/sunshow-drivers/src/bg95/remote.rs) はクライアント 0 の主購読成立後に利用する。追加購読だけが必要な場合は `bg95-mqtt-extra` を選ぶ。通常の MQTT と同じ固定領域を使い、診断 AT の送受信処理は含まない。
 
-- 主購読成立後に `subscribe_extra` と `unsubscribe_extra` で別の固定トピックを操作する。要求番号を照合し、主購読の状態と確認時刻は更新しない。`publish_extra` は QoS 0、retain なし、宛先と本文の合計 229 B まで。
+| 機能 | 送信用 AT 行 | `publish_extra` 宛先＋本文 | 受信行 | 下り本文 |
+| --- | ---: | ---: | ---: | ---: |
+| `bg95-mqtt-extra` のみ | 192 B | 166 B | 240 B | 96 B |
+| `bg95-remote` 有効 | 255 B | 229 B | 255 B | 200 B |
+
+- `subscribe_extra` と `unsubscribe_extra` は別の固定トピックを 1 件ずつ購読・解除する。購読 QoS は 0。`publish_extra` は QoS 0、retain なしで送信する。いずれもトピックは 1〜64 B、主購読と同一の名前・ワイルドカードは不可。送信本文は 1 B 以上で、宛先との合計上限を超えると AT 発行前に `Error::Argument` を返す。
+- 各操作の期限は 20 秒。OK 受理後にクライアントと要求番号に対応する最終結果を待つ。QoS 0 送信の番号は 0。成功や追加購読の拒否では主購読の状態や最終確認時刻を更新しない。切断・受信異常・タイムアウト時は接続と購読を失効させる。再接続前に必要な AT 再同期を行う。
+- 追加購読の成否と再接続時の再購読はアプリケーションで管理する。受信は主購読と共通の `read_message()` で次の行までに回収する。本文長が上限内でもトピックやメッセージ番号などを含む通知全体が行上限を超えると受信異常になる。
+
+以下の診断 API は `bg95-remote` の指定時だけ使える。
+
 - `diagnostic_at` はアプリケーションで許可した単一行を受け取る。ドライバは操作の権限を判定しない。接続や UART の設定変更、入力待ち・バイナリ転送など、他の処理を妨げる操作をアプリケーション側で除外する。終端応答の期限は 5 秒。受信異常やタイムアウトでは接続を失効させ、通常要求で再同期する。
 - 結果は `diagnostic_response()` で次の操作を始める前に読む。応答行の間を `**`、二重引用符・バックスラッシュ・非表示文字を `*` にし、終端の OK / ERROR / CME を含め先頭 196 B まで。入力と同名の応答と一般の本文行を収集し、認識した非同期通知を除く。追加の本文領域を確保せず `publish_diagnostic_response` で 33 B までの宛先に送信できる。
+
+- `diagnostic_probe` は `bg95-ping` または `bg95-dns` を併用するとき、対応する `Request::Ping` または `Request::Dns` だけを受け取る。アプリケーションは `valid_ping_ip` と `valid_dns_host` を使って引数を検査できる。既存の単発操作と同じ CID 1、期限（PING 10 秒、DNS 65 秒）、未確定応答の再使用防止を使う。
+- 受付 OK を受信しても完了しない。PING は送信先に一致する応答と集計、DNS は件数と最後の IPv4 までを待ち、対応する結果行または明示エラーを `diagnostic_response` に残す。受付 OK と無関係な通知は含めない。196 B 上限を超えても完了まで待つ。中断や期限切れの途中結果は破棄する。通常の `start(Request::Ping(...))` と `start(Request::Dns(...))` は遠隔返信を生成しない。
+
+追加操作と診断をそれぞれ仮想 UART で試験する。実機での通知順序、追加購読中の通信途絶、最大長の送受信は別途確認する。
+
+```sh
+cargo test --locked -p sunshow-drivers --no-default-features --features bg95-mqtt-extra
+cargo test --locked -p sunshow-drivers --no-default-features --features bg95-remote
+cargo test --locked -p sunshow-drivers --no-default-features --features bg95-remote,bg95-ping,bg95-dns
+```
 
 ### XTRA の自動取得を初期設定する場合
 
@@ -127,12 +149,13 @@ cargo test --locked -p sunshow-drivers --no-default-features --features bg95-xtr
 
 - `Driver::new()` をモデムごとに一度生成する。電源投入と起動時 AT 試験は利用側に任せる。単一の処理経路から、要求の直前を含めて `poll(now_ms)` を呼び、RX を順に `rx_byte` に渡す。欠落時は `rx_fault()` を先に呼ぶ。送信は `tx_byte()` で取り出し、UART に受理されたバイトだけ `tx_sent()` で進める。電源喪失は `power_lost()` で通知する。
 - 同時実行は 1 件。時刻は折り返す u32 の単調ミリ秒値。絶対期限は現在から 2³¹ ms 未満とする。要求の受理と完了を分け、`busy()` が false になったら `status()` の `error` と `failed_at` を次の要求前に取得する。失敗後の再同期は 500 ms の待機後に CFUN の値と終端を照合する。
+- `Driver::pdp_conflict()` は CID 1 の失効通知の記録と、同じ CID に有効な IPv4 があるという観測の両方が残るときだけ真。照会の完了と `status().error` は別途確認する。単なる照会や読み出しでは失効記録を消さない。解放・確立・無線切替の成功またはモデムのリセット等で解除する。再構築の判断・待機はアプリが担当する。
 - `start(Request::Net)` は SIM、RF、登録、アタッチ、電波強度を照会する。登録の変化通知と照会結果は別に保持する。圏外判定はしない。`Pdp`、`Apn`、`Activate` はコンテキスト 1 の IPv4 用。APN は認証なし。IP アドレスの値は返さない。
 - `request_fix(Priority::Gnss | Priority::Wwan, fix_deadline, restore_deadline)` と `cancel_fix(id)` を使用する。初版は下記の通知を個別イベントとしてキューに積まず、`status()` の `fix_id`、`fix`、`fix_error`、`restored`、`resume` で公開する。未測位応答回数は `no_fix_count`。位置は度の 10 万倍、時刻は UTC の hhmmss、日付は ddmmyy。復帰できない場合は `Request::Restore` で再確認する。
 - `configure(host, port, id, topic, probe)` の後、`Connect` でクライアント 0 を接続し単一の topic を QoS 0 で購読する。試験用の平文・認証なし構成。プロファイル各文字列の上限は順に 64、48、64、48 バイト。`Publish` は同じトピックへ QoS 0、retain なし、最大 72 バイト。`PublishQos1` は個別のトピックを指定する。AT 引数は表示可能 ASCII で二重引用符とバックスラッシュを除く。
 - `Check` または明示的に有効化した測位後の自動確認時、probe が空でなければそのトピックに `ping` を QoS 1・retain なしで送る。空なら未確認とし、明示的な `Subscribe` で購読再確認もできる。測位後の登録待ちは最大約 30 秒、MQTT 復帰の全体期限は 300 秒。1 回の確認につき再接続は 1 回まで。常時監視の実行周期、失敗後の再要求は利用側で決める。切断は `Disconnect` を使う。
 - 下りはインラインの `+QMTRECV` を受信する。`bg95-mqtt` では本文に限り ESC をデータとして渡す。解釈はアプリ側に任せ、並行する AT 応答の成功・失敗と混同しない。受信行 240 バイト、トピック 64 バイト、本文 96 バイトまで。`read_message()` で未読の 1 件をその場で回収する。上書きやサイズ超過は `dropped`、UART 欠落や行長超過は `rx_errors` に記録する。即時回収が必要な場合、受信行ごとに呼び出す。
-- 複数クライアント・複数購読、TLS、任意バイナリ、電源終了要求の調停、永続的な接続管理は今後の拡張範囲。モデムに識別番号がない操作は遅延した同種の最終結果を完全には識別できない。実機でのブローカー試験は §7 に従う。
+- 複数クライアント・複数購読の自動管理、TLS、任意バイナリ、電源終了要求の調停、永続的な接続管理は今後の拡張範囲。モデムに識別番号がない操作は遅延した同種の最終結果を完全には識別できない。実機でのブローカー試験は §7 に従う。
 
 ```sh
 cargo test --locked -p sunshow-drivers bg95

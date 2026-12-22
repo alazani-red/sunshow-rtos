@@ -55,7 +55,7 @@ pub enum Line<'a> {
     Connect(u8, u8, u8),
     Connection(u8, u8),
     Sub(u8, u16, u8, u8),
-    #[cfg(feature = "bg95-remote")]
+    #[cfg(feature = "bg95-mqtt-extra")]
     Unsub(u8, u16, u8),
     Pub(u8, u16, u8),
     Closed(u8, u8),
@@ -148,10 +148,10 @@ pub(super) fn msisdn(fields: &[u8]) -> Option<&[u8]> {
     Some(number.strip_prefix(b"+").unwrap_or(number))
 }
 
-struct Fields<'a>(Option<&'a [u8]>);
+pub(super) struct Fields<'a>(pub(super) Option<&'a [u8]>);
 
 impl<'a> Fields<'a> {
-    fn take(&mut self) -> Option<&'a [u8]> {
+    pub(super) fn take(&mut self) -> Option<&'a [u8]> {
         let (value, rest) = split(self.0?, b',');
         self.0 = rest;
         Some(value.trim_ascii())
@@ -494,7 +494,7 @@ response_names! {
     Qmtpub => b"+QMTPUB",
     #[cfg(feature = "bg95-mqtt")]
     Qmtpubex => b"+QMTPUBEX",
-    #[cfg(feature = "bg95-remote")]
+    #[cfg(feature = "bg95-mqtt-extra")]
     Qmtuns => b"+QMTUNS",
     #[cfg(feature = "bg95-mqtt")]
     Qmtclose => b"+QMTCLOSE",
@@ -507,12 +507,27 @@ response_names! {
 fn response<'a>(name: Tag, mut f: Fields<'a>) -> Option<Line<'a>> {
     let line = match name {
         Tag::CmeError => Line::Cme(f.word()?),
-        Tag::Cpin => match f.take()? {
-            b"READY" => Line::Sim(true),
-            b"SIM PIN" | b"SIM PUK" | b"SIM PIN2" | b"SIM PUK2" | b"PH-SIM PIN" | b"PH-NET PIN"
-            | b"PH-NET PUK" | b"NOT READY" | b"NOT INSERTED" => Line::Sim(false),
-            _ => return None,
-        },
+        Tag::Cpin => {
+            const UNAVAILABLE: &[&[u8]] = &[
+                b"SIM PIN",
+                b"SIM PUK",
+                b"SIM PIN2",
+                b"SIM PUK2",
+                b"PH-SIM PIN",
+                b"PH-NET PIN",
+                b"PH-NET PUK",
+                b"NOT READY",
+                b"NOT INSERTED",
+            ];
+            let value = f.take()?;
+            if value == b"READY" {
+                Line::Sim(true)
+            } else if UNAVAILABLE.contains(&value) {
+                Line::Sim(false)
+            } else {
+                return None;
+            }
+        }
         Tag::Cfun => Line::Rf(f.byte()?),
         Tag::Cereg => return registration(f),
         Tag::Cgatt => Line::Attached(f.flag()?),
@@ -670,7 +685,7 @@ fn response<'a>(name: Tag, mut f: Fields<'a>) -> Option<Line<'a>> {
             }
             line
         }
-        #[cfg(feature = "bg95-remote")]
+        #[cfg(feature = "bg95-mqtt-extra")]
         Tag::Qmtuns => {
             let line = Line::Unsub(f.byte()?, f.word()?, f.byte()?);
             if f.0.is_some() {
@@ -730,6 +745,27 @@ mod tests {
     #[cfg(feature = "bg95-gnss")]
     use super::Fix;
     use super::{Line::*, parse};
+
+    #[test]
+    fn sim_states_require_a_complete_known_name() {
+        assert_eq!(parse(b"+CPIN: READY"), Sim(true));
+        for lock in [
+            "SIM PIN",
+            "SIM PUK",
+            "SIM PIN2",
+            "SIM PUK2",
+            "PH-SIM PIN",
+            "PH-NET PIN",
+            "PH-NET PUK",
+            "NOT READY",
+            "NOT INSERTED",
+        ] {
+            assert_eq!(parse(std::format!("+CPIN: {lock}").as_bytes()), Sim(false));
+        }
+        for bad in ["SIM P", "SIM PIN3", "NOT", "READY?", ""] {
+            assert_eq!(parse(std::format!("+CPIN: {bad}").as_bytes()), Malformed);
+        }
+    }
 
     #[test]
     fn decimal_boundaries_do_not_wrap() {

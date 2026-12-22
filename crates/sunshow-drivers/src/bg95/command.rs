@@ -147,10 +147,12 @@ impl Profile {
     }
 }
 
-#[cfg(not(feature = "bg95-remote"))]
-pub(super) type Command = Bytes<192>;
-#[cfg(feature = "bg95-remote")]
-pub(super) type Command = Bytes<255>;
+pub(super) const TX_BYTES: usize = if cfg!(feature = "bg95-remote") {
+    255
+} else {
+    192
+};
+pub(super) type Command = Bytes<TX_BYTES>;
 #[cfg(feature = "bg95-ping")]
 const PING_PREFIX: &[u8] = b"+QPING=1,\"";
 #[cfg(feature = "bg95-ping")]
@@ -160,14 +162,16 @@ pub(super) const SETUP_STEPS: u8 = 10;
 
 // 偶数で設定、奇数で読み返す。読返しには client 番号が含まれない。
 #[cfg(feature = "bg95-mqtt")]
-pub(super) fn mqtt_setting(step: u8) -> (&'static [u8], Option<&'static [u8]>) {
-    match step / 2 {
-        0 => (b"version", Some(b"4")),
-        1 => (b"pdpcid", Some(b"1")),
-        2 => (b"session", Some(b"1")),
-        3 => (b"keepalive", None),
-        _ => (b"timeout", Some(b"5,3,1")),
-    }
+pub(super) fn mqtt_setting(step: u8) -> &'static (&'static [u8], Option<&'static [u8]>) {
+    type Setting = (&'static [u8], Option<&'static [u8]>);
+    const TIMEOUT: Setting = (b"timeout", Some(b"5,3,1"));
+    const SETTINGS: &[Setting] = &[
+        (b"version", Some(b"4")),
+        (b"pdpcid", Some(b"1")),
+        (b"session", Some(b"1")),
+        (b"keepalive", None),
+    ];
+    SETTINGS.get(usize::from(step / 2)).unwrap_or(&TIMEOUT)
 }
 
 impl Command {
@@ -324,7 +328,7 @@ impl Command {
         match stage {
             #[cfg(feature = "bg95-mqtt")]
             MqttSetup => {
-                let (key, value) = mqtt_setting(setup_step);
+                let &(key, value) = mqtt_setting(setup_step);
                 self.add(key)?;
                 self.add(b"\",0")?;
                 if setup_step % 2 == 0 {

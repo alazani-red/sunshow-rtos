@@ -22,7 +22,7 @@ mod operator;
 #[cfg(feature = "bg95-operator")]
 pub use operator::{Operator, Plmn};
 mod parse;
-#[cfg(feature = "bg95-remote")]
+#[cfg(feature = "bg95-mqtt-extra")]
 mod remote;
 mod state;
 #[cfg(feature = "bg95-xtra")]
@@ -47,9 +47,15 @@ pub fn valid_ping_ip(ip: &[u8]) -> bool {
     parse::ipv4_assigned(ip) == Some(true)
 }
 
+/// DNS 照会に使える ASCII ホスト名。数値 IPv4 は含めない。
+#[inline]
+pub fn valid_dns_host(host: &[u8]) -> bool {
+    command::hostname(host)
+}
+
 /// 接続先として使える ASCII ホスト名または数値 IPv4。
 pub fn valid_host(host: &[u8]) -> bool {
-    command::hostname(host) || valid_ping_ip(host)
+    valid_dns_host(host) || valid_ping_ip(host)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,19 +297,24 @@ impl Status {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Job {
+    // 共通の完了・失敗判定でも照合する。機能を外すと対応する要求の生成元がなくなる。
     Single,
     Net,
     #[cfg(feature = "bg95-gnss")]
     Mode,
+    #[cfg_attr(not(feature = "bg95-gnss"), expect(dead_code))]
     Fix,
     #[cfg(feature = "bg95-gnss")]
     Restore,
     #[cfg(feature = "bg95-mqtt")]
     Connect,
+    #[cfg_attr(not(feature = "bg95-mqtt"), expect(dead_code))]
     ConnectActive,
     #[cfg(feature = "bg95-mqtt-check")]
     Check,
+    #[cfg_attr(not(feature = "bg95-mqtt"), expect(dead_code))]
     PublishQos1,
+    #[cfg_attr(not(feature = "bg95-mqtt"), expect(dead_code))]
     Disconnect,
     #[cfg(feature = "bg95-xtra")]
     Xtra(Operation),
@@ -313,6 +324,8 @@ enum Job {
         enabled: bool,
         auto: bool,
     },
+    #[cfg(all(feature = "bg95-remote", any(feature = "bg95-ping", feature = "bg95-dns")))]
+    DiagnosticProbe,
 }
 
 struct Engine {
@@ -472,8 +485,15 @@ impl Driver {
     pub fn busy(&self) -> bool {
         self.engine.s.stage != Stage::Idle
     }
+    #[cfg_attr(target_arch = "avr", inline(never))]
     pub fn status(&self) -> &Status {
         &self.engine.s
+    }
+
+    /// CID 1 の失効通知が未解消のまま、同じ CID に有効な IPv4 が表示されている。
+    /// 照会の完了・成否は別に確認する。読み出しても失効記録は消えない。
+    pub fn pdp_conflict(&self) -> bool {
+        self.engine.deactivated && self.engine.s.pdp == Some(true)
     }
 
     /// 最新の登録変化通知だけを取り出す。同期照会の結果は保持する。
@@ -605,7 +625,7 @@ impl Driver {
                 (Job::Single, Stage::Ping)
             }
             #[cfg(feature = "bg95-dns")]
-            Dns(host) if command::hostname(host) => {
+            Dns(host) if valid_dns_host(host) => {
                 if e.dns_unknown {
                     return Err(Error::Unverified);
                 }
@@ -681,7 +701,7 @@ impl Driver {
         };
         e.begin(job);
         #[cfg(feature = "bg95-mqtt")]
-        if job == Job::Disconnect && core::mem::take(&mut e.peer_closed) {
+        if matches!(job, Job::Disconnect) && core::mem::take(&mut e.peer_closed) {
             // 旧セッションは失効済み。AT 再同期の要否は次の送信まで保持する。
             e.finish(None);
             return Ok(());
@@ -741,7 +761,7 @@ impl Driver {
     #[cfg(feature = "bg95-gnss")]
     pub fn cancel_fix(&mut self, id: u16) -> Result<(), Error> {
         let e = &mut self.engine;
-        if e.job != Job::Fix || e.s.fix_id != id {
+        if !matches!(e.job, Job::Fix) || e.s.fix_id != id {
             return Err(Error::Argument);
         }
         if !e.cleaning {
