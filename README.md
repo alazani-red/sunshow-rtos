@@ -126,6 +126,7 @@ sunshow-rtos/
 │   ├── sunshow-arch/          # CPU abstraction (Arch, Lazy FPU PendSV, per-task PMSAv8 MPU, SysTickTickless)
 │   ├── sunshow-kernel/        # Preemptive scheduler, WaitQueue/PriorityMutex/AsyncChannel, TimerTable & diag
 │   ├── sunshow-hal/           # Typestate pin ownership & sync/async UART, SPI, I2C, NorFlash, Watchdog traits
+│   ├── sunshow-journal/       # Rotating EEPROM records, CRC and verified byte writes
 │   ├── sunshow-config/        # TOML board + overlay parser, pin/partition validator & Rust/linker codegen
 │   ├── sunshow-subsys/        # DI Shell (history & cursor edit), ps diag, AsyncUart/SharedBus, NVS/RingLog & OTA
 │   ├── sunshow-drivers/       # MCU-agnostic device drivers (modem sequencer, LM75 I2C temp, JEDEC SPI Flash)

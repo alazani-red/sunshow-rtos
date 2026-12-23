@@ -1,0 +1,10 @@
+[package]
+name = "sunshow-journal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Allocation-free rotating EEPROM records with byte-at-a-time updates"
+
+[lints]
+workspace = true

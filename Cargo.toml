@@ -4,6 +4,7 @@ members = [
     "crates/sunshow-arch",
     "crates/sunshow-kernel",
     "crates/sunshow-hal",
+    "crates/sunshow-journal",
     "crates/sunshow-config",
     "crates/sunshow-subsys",
     "crates/sunshow-drivers",

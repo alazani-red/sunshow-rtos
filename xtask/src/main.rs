@@ -693,6 +693,7 @@ fn cmd_check_embedded() -> Result<(), String> {
     let no_std_packages = [
         "sunshow-arch",
         "sunshow-hal",
+        "sunshow-journal",
         "sunshow-kernel",
         "sunshow-subsys",
         "sunshow-drivers",
@@ -731,6 +732,7 @@ fn cmd_check_embedded() -> Result<(), String> {
         let arch_agnostic_packages = [
             "sunshow-arch",
             "sunshow-hal",
+            "sunshow-journal",
             "sunshow-kernel",
             "sunshow-subsys",
             "sunshow-drivers",

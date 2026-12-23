@@ -89,6 +89,7 @@ sunshow-rtos/
 │   ├── sunshow-arch/          # CPU 抽象化 (Arch / Lazy FPU PendSV / タスク別動的 PMSAv8 MPU / SysTickTickless)
 │   ├── sunshow-kernel/        # スケジューラ・WaitQueue/PriorityMutex/AsyncChannel・TimerTable・Fault/診断
 │   ├── sunshow-hal/           # 型状態ピン所有権・同期/非同期 UART, SPI, I2C, NorFlash, Watchdog 抽象トレイト
+│   ├── sunshow-journal/       # EEPROM の循環記録・CRC・検証付きバイト書込み
 │   ├── sunshow-config/        # TOML ボード定義＋Overlay 合成・ピン/パーティション検証・Rust/リンカコード生成
 │   ├── sunshow-subsys/        # DI Shell（履歴・カーソル編集対応）・ps 診断・ゼロスピン AsyncUart/共有バス・電源断安全 NVS/RingLog・CRC32/OTA
 │   ├── sunshow-drivers/       # MCU 非依存の外部デバイスドライバ（モデム電源シーケンサ・LM75 温度センサ・JEDEC SPI Flash）
