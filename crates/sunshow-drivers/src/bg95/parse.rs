@@ -48,6 +48,7 @@ pub enum Line<'a> {
     Ufs(u32, u32),
     /// UFS の xtra.bin の大きさ、単位はバイト。
     UfsFile(u32),
+    #[cfg(bg95_pdp_query)]
     /// コンテキスト番号と、PDP が有効かつ IPv4 の割当を確認できたか。
     Pdp(u8, bool),
     PdpLost(u8),
@@ -478,6 +479,7 @@ response_names! {
     Qgps => b"+QGPS",
     #[cfg(feature = "bg95-gnss")]
     Qgpsloc => b"+QGPSLOC",
+    #[cfg(bg95_pdp_query)]
     Qiact => b"+QIACT",
     #[cfg(feature = "bg95-ping")]
     Qping => b"+QPING",
@@ -581,6 +583,7 @@ fn response<'a>(name: Tag, mut f: Fields<'a>) -> Option<Line<'a>> {
         Tag::Qgps => Line::Gnss(f.flag()?),
         #[cfg(feature = "bg95-gnss")]
         Tag::Qgpsloc => Line::Location(location(&mut f)?),
+        #[cfg(bg95_pdp_query)]
         Tag::Qiact => {
             let id = f.byte()?;
             let active = f.flag()?;
@@ -708,7 +711,6 @@ fn response<'a>(name: Tag, mut f: Fields<'a>) -> Option<Line<'a>> {
 
 /// 未対応の行と、対応しているが書式の壊れた行を分ける。
 /// 未選択の機能の通知は Other とし、進行中の別の要求を失敗させない。
-#[inline(never)]
 pub fn parse(line: &[u8]) -> Line<'_> {
     let line = line.trim_ascii();
     match line {

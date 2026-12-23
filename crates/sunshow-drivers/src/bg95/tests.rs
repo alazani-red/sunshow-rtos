@@ -347,6 +347,32 @@ fn idle_rx_loss_is_visible_until_next_request_and_requires_sync() {
     assert_eq!(m.driver.status().error, None);
 }
 
+#[cfg(feature = "bg95-rssi")]
+#[test]
+fn standalone_signal_is_one_fresh_sample_without_registration_queries() {
+    let mut m = Modem::new();
+    m.driver.start_session(Request::Net).unwrap();
+    m.finish();
+    assert_eq!(m.driver.status().csq, Some(18));
+    for (lines, expected, error) in [
+        ("+CSQ: 99,99\r\nOK", Some(99), None),
+        ("OK", None, None),
+        ("+CSQ: 0,0\r\nOK", Some(0), None),
+        ("ERROR", None, Some(Error::Response)),
+        ("+CSQ: 32,99\r\nOK", None, Some(Error::Malformed)),
+    ] {
+        m.driver.start_session(Request::Rssi).unwrap();
+        assert_eq!(m.driver.status().csq, None);
+        assert_eq!(m.driver.start_session(Request::Net), Err(Error::Busy));
+        assert_eq!(m.next().as_deref(), Some("AT+CSQ"));
+        m.reply(lines);
+        assert!(!m.driver.busy());
+        let s = m.driver.status();
+        assert_eq!((s.csq, s.error), (expected, error));
+        assert_eq!((s.registration, s.attached), (Some(5), Some(true)));
+    }
+}
+
 #[test]
 fn csq_99_is_an_observation_but_missing_or_invalid_rssi_is_not() {
     for invalid in ["OK", "+CSQ: 32,99\r\nOK", "+CSQ: 98,99\r\nOK"] {
@@ -932,6 +958,28 @@ fn dns_requires_a_successful_header_and_ipv4_after_ok() {
 
 #[cfg(all(feature = "bg95-ping", feature = "bg95-dns"))]
 #[test]
+fn pdp_loss_after_probe_acceptance_requires_resync() {
+    for (req, command) in [
+        (Request::Ping(b"192.0.2.1"), "AT+QPING="),
+        (Request::Dns(b"broker.test"), "AT+QIDNSGIP="),
+    ] {
+        let mut m = Modem::new();
+        m.driver.start(req).unwrap();
+        m.until(command);
+        m.reply("OK");
+        m.reply(r#"+QIURC: "pdpdeact",1"#);
+        assert_eq!(m.driver.status().error, Some(Error::Offline));
+        m.driver.start(Request::Deactivate).unwrap();
+        assert_eq!(m.next().as_deref(), Some("AT+CFUN?"));
+        m.reply("OK");
+        assert_eq!(m.driver.status().stage, Stage::Sync);
+        m.reply("+CFUN: 1\r\nOK");
+        assert_eq!(m.next().as_deref(), Some("AT+QIDEACT=1"));
+    }
+}
+
+#[cfg(all(feature = "bg95-ping", feature = "bg95-dns"))]
+#[test]
 fn timed_out_diagnostic_resyncs_without_reusing_an_untagged_reply() {
     let mut m = Modem::new();
     let ping = Request::Ping(b"192.0.2.1");
@@ -1232,6 +1280,54 @@ fn stale_peer_close_cannot_confirm_another_disconnect() {
 
 #[cfg(feature = "bg95-mqtt")]
 #[test]
+fn mqtt_loss_before_terminal_fences_late_ok_before_close() {
+    for loss in [r#"+QIURC: "pdpdeact",1"#, "+QMTSTAT: 0,2", "+QMTDISC: 0,0"] {
+        for accepted in [false, true] {
+            let mut m = Modem::new();
+            m.connect();
+            m.driver.start_session(SEND).unwrap();
+            assert!(m.next().unwrap().starts_with("AT+QMTPUBEX=0,"));
+            if accepted {
+                m.reply("OK");
+            }
+            m.reply(loss);
+            assert_eq!(m.driver.status().error, Some(Error::Offline));
+            m.driver.start_session(Request::Disconnect).unwrap();
+            if !accepted {
+                assert_eq!(m.next().as_deref(), Some("AT+CFUN?"));
+                m.reply("OK");
+                assert_eq!(m.driver.status().stage, Stage::Sync);
+                m.answer("AT+CFUN?");
+            }
+            assert_eq!(m.next().as_deref(), Some("AT+QMTCLOSE=0"));
+            m.answer("AT+QMTCLOSE=0");
+            assert_eq!(m.driver.status().error, None);
+        }
+    }
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn malformed_close_before_terminal_fences_late_ok_before_pdp_release() {
+    let mut m = Modem::new();
+    m.connect();
+    m.driver.start_session(Request::Disconnect).unwrap();
+    assert_eq!(m.next().as_deref(), Some("AT+QMTCLOSE=0"));
+    m.reply(r#"+QIURC: "pdpdeact",bad"#);
+    assert_eq!(m.driver.status().error, Some(Error::Malformed));
+    m.driver.start_session(Request::Deactivate).unwrap();
+    assert_eq!(m.next().as_deref(), Some("AT+CFUN?"));
+    m.reply("OK");
+    assert_eq!(m.driver.status().stage, Stage::Sync);
+    m.answer("AT+CFUN?");
+    assert_eq!(m.next().as_deref(), Some("AT+QIDEACT=1"));
+    m.reply("OK");
+    assert_eq!(m.driver.status().error, None);
+    assert_eq!(m.driver.status().pdp, Some(false));
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
 fn peer_close_during_publish_finishes_the_line_and_fences_old_replies() {
     for (partial, accepted) in [(true, false), (false, false), (false, true)] {
         let mut m = Modem::new();
@@ -1450,6 +1546,102 @@ fn apn_and_context_loss_remain_available_without_optional_features() {
     assert_eq!(m.next(), None);
 }
 
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn a_matching_loss_still_blocks_connect_active_after_fresh_queries() {
+    let mut m = Modem::new();
+    m.configure(b"");
+    m.reply(r#"+QIURC: "pdpdeact",1"#);
+    for _ in 0..2 {
+        m.driver.start(Request::Pdp).unwrap();
+        m.finish();
+        assert_eq!(m.driver.status().pdp, Some(true));
+        m.driver.start(Request::ConnectActive).unwrap();
+        m.finish();
+        assert_eq!(m.driver.status().error, Some(Error::Offline));
+        assert_eq!(m.count("AT+QMTOPEN"), 0);
+    }
+    m.driver.start_session(Request::Deactivate).unwrap();
+    assert_eq!(m.next().as_deref(), Some("AT+QIDEACT=1"));
+    m.reply("OK");
+    assert_eq!(m.next(), None);
+    m.driver.start_session(Request::Activate).unwrap();
+    assert_eq!(m.next().as_deref(), Some("AT+QIACT=1"));
+    m.reply("OK");
+    m.finish();
+    m.driver.start(Request::ConnectActive).unwrap();
+    m.finish();
+    assert!(m.driver.status().subscribed);
+}
+
+#[test]
+fn session_release_needs_a_terminal_but_no_address_query() {
+    for terminal in ["OK", "ERROR", "+CME ERROR: 563"] {
+        let mut m = Modem::new();
+        m.driver.start_session(Request::Deactivate).unwrap();
+        assert_eq!(m.next().as_deref(), Some("AT+QIDEACT=1"));
+        m.reply(terminal);
+        assert_eq!(m.next(), None);
+        assert_eq!(m.driver.status().error, None);
+    }
+    // 手動の要求には従来どおりモデムの失敗を返す。
+    let mut m = Modem::new();
+    m.driver.start(Request::Deactivate).unwrap();
+    assert_eq!(m.next().as_deref(), Some("AT+QIDEACT=1"));
+    m.reply("ERROR");
+    assert_eq!(m.driver.status().error, Some(Error::Response));
+}
+
+#[test]
+fn release_timeout_requires_sync_and_never_starts_activation() {
+    let mut m = Modem::new();
+    m.driver.start_session(Request::Deactivate).unwrap();
+    assert_eq!(m.next().as_deref(), Some("AT+QIDEACT=1"));
+    m.advance(45_000);
+    assert_eq!(m.driver.status().error, Some(Error::Timeout));
+    assert_eq!(m.next(), None);
+    m.driver.start_session(Request::Deactivate).unwrap();
+    m.reply("OK");
+    assert_eq!(m.next().as_deref(), Some("AT+CFUN?"));
+    m.reply("OK");
+    assert_eq!(m.driver.status().stage, Stage::Sync);
+    m.reply("+CFUN: 1\r\nOK");
+    assert_eq!(m.next().as_deref(), Some("AT+QIDEACT=1"));
+    m.reply("+CME ERROR: 563");
+    assert_eq!(m.driver.status().error, None);
+    assert_eq!(m.next(), None);
+}
+
+#[test]
+fn session_activation_requires_a_corresponding_ok_and_never_reads_an_ip() {
+    for (terminal, result) in [
+        ("OK", None),
+        ("ERROR", Some(Error::Response)),
+        ("+CME ERROR: 563", Some(Error::Cme(563))),
+    ] {
+        let mut m = Modem::new();
+        m.driver.start_session(Request::Activate).unwrap();
+        m.reply("OK");
+        assert_eq!(m.next().as_deref(), Some("AT+QIACT=1"));
+        m.reply(terminal);
+        assert_eq!(m.driver.status().error, result);
+        assert_eq!(m.next(), None);
+    }
+}
+
+#[test]
+fn loss_during_session_activation_invalidates_old_results() {
+    let mut m = Modem::new();
+    m.driver.start_session(Request::Activate).unwrap();
+    assert_eq!(m.next().as_deref(), Some("AT+QIACT=1"));
+    m.reply("+QIURC: \"pdpdeact\",1\r\nOK");
+    assert_eq!(m.driver.status().error, Some(Error::Offline));
+    assert_eq!(m.next(), None);
+    m.driver.start_session(Request::Deactivate).unwrap();
+    assert_eq!(m.next().as_deref(), Some("AT+CFUN?"));
+}
+
+#[cfg(bg95_pdp_query)]
 #[test]
 fn pdp_conflict_requires_both_the_matching_loss_and_a_visible_ip() {
     let mut m = Modem::new();
@@ -2620,4 +2812,124 @@ mod remote {
         assert_eq!(parse(b"+CEREG: \x1b"), Line::Malformed);
         assert_eq!(parse(b"+QMTRECV: 0,0,\"abc\",\"a\x1ab\""), Line::Malformed);
     }
+}
+
+#[test]
+fn shutdown_observation_requires_the_final_byte_and_follows_notification_order() {
+    let mut m = Modem::new();
+    m.driver.start(Request::Shutdown).unwrap();
+    for &byte in b"AT+QPOWD=1\r" {
+        assert_eq!(m.driver.status().power_event, PowerEvent::Unknown);
+        assert_eq!(m.driver.tx_byte(), Some(byte));
+        m.driver.tx_sent();
+    }
+    assert_eq!(m.driver.status().power_event, PowerEvent::ShutdownSent(0));
+    m.reply("OK\r\nPOWERED DOWN");
+    assert_eq!(m.driver.status().power_event, PowerEvent::PoweredDown);
+    m.reply("RDY");
+    assert_eq!(m.driver.status().power_event, PowerEvent::Ready);
+    m.reply("POWERED DOWN");
+    m.driver.rx_fault();
+    assert_eq!(m.driver.status().power_event, PowerEvent::RxLost);
+    m.driver.reset_transport();
+    assert_eq!(m.driver.status().power_event, PowerEvent::Unknown);
+}
+
+#[test]
+fn limited_entry_refuses_radio_off_but_can_restore_an_existing_radio_stop() {
+    let mut m = Modem::new();
+    assert_eq!(
+        m.driver.start_session(Request::RadioOff),
+        Err(Error::Argument)
+    );
+    assert!(!m.driver.busy());
+    assert_eq!(m.driver.tx_byte(), None);
+    m.driver.start_session(Request::RadioOn).unwrap();
+    assert_eq!(m.next().as_deref(), Some("AT+CFUN=1"));
+    m.reply("OK");
+    assert_eq!(m.driver.status().rf, Some(1));
+    assert!(!m.driver.busy());
+}
+
+#[test]
+fn full_entry_still_resynchronizes_before_radio_off() {
+    let mut m = Modem::new();
+    m.driver.rx_fault();
+    m.reply("");
+    m.driver.start(Request::RadioOff).unwrap();
+    assert_eq!(m.driver.status().stage, Stage::Sync);
+    assert_eq!(m.next().as_deref(), Some("AT+CFUN?"));
+    m.reply("+CFUN: 1\r\nOK");
+    assert_eq!(m.next().as_deref(), Some("AT+CFUN=4"));
+    m.reply("OK");
+    assert_eq!(m.driver.status().rf, Some(4));
+    assert!(!m.driver.busy());
+}
+
+#[test]
+fn session_entry_rejects_manual_requests_without_queueing_any_bytes() {
+    let mut m = Modem::new();
+    #[cfg(feature = "bg95-mqtt")]
+    m.configure(b"");
+    for request in [
+        Request::Mode,
+        Request::Apn(b"lab.invalid"),
+        Request::Connect,
+        Request::Publish(b"sample"),
+    ] {
+        assert_eq!(m.driver.start_session(request), Err(Error::Argument));
+        assert!(!m.driver.busy());
+        assert_eq!(m.driver.tx_byte(), None);
+    }
+    m.driver.start_session(Request::At).unwrap();
+    assert_eq!(m.driver.start_session(Request::Mode), Err(Error::Busy));
+    assert_eq!(m.next().as_deref(), Some("AT"));
+    m.reply("OK");
+    assert_eq!(m.driver.status().error, None);
+}
+
+#[test]
+fn manual_apn_keeps_its_exact_length_limit_and_wire_format() {
+    let mut m = Modem::new();
+    for size in [0, 73] {
+        let apn = &[b'a'; 73][..size];
+        assert_eq!(m.driver.start(Request::Apn(apn)), Err(Error::Argument));
+        assert_eq!(m.driver.tx_byte(), None);
+    }
+    m.driver.start(Request::Apn(&[b'a'; 72])).unwrap();
+    assert_eq!(
+        m.next().unwrap(),
+        format!(r#"AT+QICSGP=1,1,"{}","","",0"#, "a".repeat(72))
+    );
+    m.reply("OK");
+    assert_eq!(m.driver.status().error, None);
+}
+
+#[cfg(feature = "bg95-mqtt")]
+#[test]
+fn session_connect_cannot_activate_and_diagnostic_qos_zero_still_works() {
+    let mut m = Modem::new();
+    m.configure(b"");
+    m.driver.start_session(Request::ConnectActive).unwrap();
+    m.finish();
+    assert!(m.driver.status().subscribed);
+    assert_eq!(m.count("AT+QIACT"), 0);
+    assert_eq!(
+        m.driver.start_session(Request::Publish(b"x")),
+        Err(Error::Argument)
+    );
+    assert_eq!(
+        m.driver.start(Request::Publish(&[b'x'; 73])),
+        Err(Error::Argument)
+    );
+    assert_eq!(m.driver.tx_byte(), None);
+    m.driver.start(Request::Publish(&[b'x'; 72])).unwrap();
+    assert_eq!(
+        m.next().unwrap(),
+        format!(r#"AT+QMTPUBEX=0,0,0,0,"lab/set","{}""#, "x".repeat(72))
+    );
+    m.reply("OK\r\n+QMTPUB: 0,0,0");
+    assert!(!m.driver.busy());
+    assert!(m.driver.status().subscribed);
+    assert_eq!(m.driver.status().error, None);
 }

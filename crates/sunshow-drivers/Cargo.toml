@@ -14,6 +14,7 @@ default = ["bg95-gnss", "bg95-xtra", "bg95-ufs", "bg95-mqtt", "bg95-mqtt-check",
 bg95-identity = []
 bg95-operator = []
 bg95-temperature = []
+bg95-rssi = []
 bg95-apn-auth = []
 bg95-mqtt-auth = ["bg95-mqtt"]
 bg95-gnss = []
@@ -22,6 +23,8 @@ bg95-xtra = ["bg95-gnss"]
 bg95-xtra-init = ["bg95-gnss"]
 bg95-ufs = []
 bg95-mqtt = []
+# 製品 AVR のみ。手動 PDP 照会が必要な構成では bg95-mqtt-check が優先する。
+bg95-session-only = ["bg95-mqtt"]
 # 追加購読と別宛先への送信は、診断 AT やバッファ拡張を含めずに利用できる。
 bg95-mqtt-extra = ["bg95-mqtt"]
 bg95-remote = ["bg95-mqtt-extra"]

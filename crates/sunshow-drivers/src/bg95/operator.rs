@@ -78,7 +78,10 @@ impl Driver {
         s.registration_urc = None;
         s.attached = None;
         s.csq = None;
-        s.pdp = None;
+        #[cfg(bg95_pdp_query)]
+        {
+            s.pdp = None;
+        }
         Ok(())
     }
 

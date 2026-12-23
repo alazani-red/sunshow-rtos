@@ -10,6 +10,7 @@
 | --- | --- |
 | `bg95-operator` | 事業者の照会、数値表示、手動失敗時に自動へ移行する選択と自動選択 |
 | `bg95-identity` | IMEI、モデム詳細版、ICCID、IMSI、MSISDN の個別照会 |
+| `bg95-rssi` | `Request::Rssi` による CSQ 単独照会。通常の網照会には不要 |
 | `bg95-temperature` | QTEMP によるモデム内温度の照会 |
 | `bg95-apn-auth` | APN のユーザー名・パスワード・認証方式 |
 | `bg95-mqtt-auth` | MQTT にログイン情報の設定と再接続での再利用を追加 |
@@ -149,7 +150,8 @@ cargo test --locked -p sunshow-drivers --no-default-features --features bg95-xtr
 
 - `Driver::new()` をモデムごとに一度生成する。電源投入と起動時 AT 試験は利用側に任せる。単一の処理経路から、要求の直前を含めて `poll(now_ms)` を呼び、RX を順に `rx_byte` に渡す。欠落時は `rx_fault()` を先に呼ぶ。送信は `tx_byte()` で取り出し、UART に受理されたバイトだけ `tx_sent()` で進める。電源喪失は `power_lost()` で通知する。
 - 同時実行は 1 件。時刻は折り返す u32 の単調ミリ秒値。絶対期限は現在から 2³¹ ms 未満とする。要求の受理と完了を分け、`busy()` が false になったら `status()` の `error` と `failed_at` を次の要求前に取得する。失敗後の再同期は 500 ms の待機後に CFUN の値と終端を照合する。
-- `Driver::pdp_conflict()` は CID 1 の失効通知の記録と、同じ CID に有効な IPv4 があるという観測の両方が残るときだけ真。照会の完了と `status().error` は別途確認する。単なる照会や読み出しでは失効記録を消さない。解放・確立・無線切替の成功またはモデムのリセット等で解除する。再構築の判断・待機はアプリが担当する。
+- `Driver::pdp_conflict()` は CID 1 の失効通知の記録と、同じ CID に有効な IPv4 があるという観測の両方が残るときだけ真。照会の完了と `status().error` は別途確認する。単なる照会や読み出しでは失効記録を消さない。解放・確立・無線切替の成功またはモデムのリセット等で解除する。再構築の判断・待機はアプリが担当する。 製品 AVR の照会省略構成ではこの API も省く。
+- V04 の製品セッションでは `start_session(Request::Deactivate)`、`start_session(Request::Activate)` で CID 1 を張り直す。再試行と給電は呼び出し側が管理する。CID 1 の失効通知は接続・購読を直ちに無効化する。
 - `start(Request::Net)` は SIM、RF、登録、アタッチ、電波強度を照会する。登録の変化通知と照会結果は別に保持する。圏外判定はしない。`Pdp`、`Apn`、`Activate` はコンテキスト 1 の IPv4 用。APN は認証なし。IP アドレスの値は返さない。
 - `request_fix(Priority::Gnss | Priority::Wwan, fix_deadline, restore_deadline)` と `cancel_fix(id)` を使用する。初版は下記の通知を個別イベントとしてキューに積まず、`status()` の `fix_id`、`fix`、`fix_error`、`restored`、`resume` で公開する。未測位応答回数は `no_fix_count`。位置は度の 10 万倍、時刻は UTC の hhmmss、日付は ddmmyy。復帰できない場合は `Request::Restore` で再確認する。
 - `configure(host, port, id, topic, probe)` の後、`Connect` でクライアント 0 を接続し単一の topic を QoS 0 で購読する。試験用の平文・認証なし構成。プロファイル各文字列の上限は順に 64、48、64、48 バイト。`Publish` は同じトピックへ QoS 0、retain なし、最大 72 バイト。`PublishQos1` は個別のトピックを指定する。AT 引数は表示可能 ASCII で二重引用符とバックスラッシュを除く。
@@ -164,7 +166,17 @@ cargo test --locked -p sunshow-drivers bg95
 ### 受信異常と網照会
 
 - 待機中も `rx_fault()` で `failed_at = Idle`、`error = Some(Error::Rx)` を次の要求まで通知する。既に検出した `Reset` は保持する。次要求は再同期を経る。アプリ側は通知欠落時に以前の網観測を破棄する。
+- `bg95-rssi` の `Request::Rssi` は `AT+CSQ` を単独で発行し、直前の CSQ だけを破棄する。SIM・登録・アタッチの照会は行わない。完了後に `error` がなく `csq` がある場合にだけ今回の値として使う。閾値、測定周期、99 の扱いは利用側が決める。
 - `Request::Net` の最後の CSQ が値なしの終端 OK だけでも、同じ要求で取得した SIM・無線・登録・アタッチは有効。`csq = None` を数値の 99 と区別する。書式異常、タイムアウト、受信欠落は引き続きエラー。
+
+## PDP の再構築と電源通知
+
+製品 AVR の `bg95-session-only` は手動 PDP 照会、IP の応答解析、`Status.pdp`、暗黙の再活性化を除外する。`bg95-mqtt-check` を併用すると汎用機能を優先する。通常・手動診断とホストの汎用試験では従来の照会を利用可能。セッション用 API の AT 列はホストでも同じ。
+
+- `start_session(Request::Deactivate)` は `AT+QIDEACT=1` の OK・ERROR・CME ERROR を受け取れば完了。45 秒の無応答や UART 異常は失敗。後続の IP 照会はない。手動の `start` は明示エラーを従来どおり返す。
+- `start_session(Request::Activate)` は `AT+QIACT=1` の終端 OK だけで次へ進む。明示エラー、150 秒の無応答、処理中の CID 1 失効は失敗。アドレスを照会・推定しない。
+- `start_session` は接続管理向けの入口。旧式の手動 APN・QoS 0 送信・Mode・Connect は通常の `start` でのみ扱う。`Request::RadioOff` を送信前に拒否し、起動時に必要な `RadioOn` は許可する。従来の `start` は無線停止にも対応する。
+- `Status.power_event` は新しい要求開始時に `PowerEvent::Unknown` へ戻る。終了要求の終端を UART が受理した時刻を `ShutdownSent(ms)` として記録する。受信欠落は `RxLost`、POWERED DOWN は `PoweredDown`、起動通知は `Ready` となる。受信欠落後に送信を完了しても欠落記録を消さない。終了要求の送出時刻だけでは正常終了を確認できない。
 
 ## 通信復旧用の単発操作
 
@@ -179,12 +191,13 @@ cargo test --locked -p sunshow-drivers bg95
 | `Shutdown` | 65 秒 | QPOWD=1 の受理後に POWERED DOWN を待つ。給電制御と電源状態の確認は基板側で行う |
 | `MqttSetup` | 各 AT 5 秒 | 接続前の client 0 に MQTT 3.1.1、CID 1、Clean Session 1、Keep Alive は呼び出し側指定の `keepalive_secs`（0〜3600 秒）、送信期限 5 秒・再送 3・タイムアウト通知ありを設定。項目ごとに照会し、値の不一致や返答の欠落で失敗する |
 | `PublishQos1 { topic, payload }` | 20 秒 | 宛先 1〜64 B、本文 1 B 以上、合計 162 B 以下。送信先に `+` と `#` は使えない。client 0、retain なし。AT 受理後、`+QMTPUB` または `+QMTPUBEX` の client・非ゼロの送信 ID・最終結果 0 を照合。再送中は待機。期限切れ・失敗時は接続を失効し、再送や再接続の判断を利用側に返す |
-| `ConnectActive` | 接続全体 300 秒 | 登録・アタッチ・PDP を調べ、CID 1 の IPv4 が使える場合だけ接続・購読する。無効なら `Stage::Pdp` で `Error::Offline`。従来の `Connect` は必要に応じて PDP を有効化する |
+| `ConnectActive` | 接続全体 300 秒 | `start_session` は登録とアタッチの確認後に OPEN。通常の `start` は従来どおり PDP を照会し、無効なら Offline。明示的な `Connect` は手動構成でのみ再確立可能 |
 
 - `valid_ping_ip` は未割当値を除く数値 IPv4、`valid_host` はこれに加え ASCII ホスト名（最大 64 バイト、各ラベル最大 63 バイト）を受け付ける。`Dns` はホスト名専用。ICMP や DNS の成否だけで MQTT の状態を確定しない。
 - `Ping`、`Dns` の非同期通知には要求番号がない。期限超過・受信欠落・中止で結果が不明になった同種の再要求は `Error::Unverified` で保留する。別の要求は AT 再同期後に進む。PDP 解放、無線停止、モデム再起動の確認で保留を解く。
 - `abort()` は進行中の要求を中止する。UART に渡し始めた行だけは CR まで進め、後続の AT は止める。`busy()` が解除されるまで送受信と時刻更新を続ける。次の要求時に AT を再同期する。測位を中止して網優先に復帰する用途では `cancel_fix` を使う。
 - client 0 の MQTT 接続中に `+QMTSTAT: 0,1`（[相手による切断・リセット](https://quectel.com/content/uploads/2024/02/Quectel_BG95BG77BG600L_Series_MQTT_Application_Note_V1.1-2.pdf#page=25)）を受信すると、現在の接続・購読・ACK を失効する。実行中の要求が終了した後、最初の `start(Request::Disconnect)` は `QMTCLOSE` を送らずに完了する（`Ok(())`、`busy() == false`、`error == None`）。送信途中の行は CR まで送り、未確認の AT 応答が残る場合は次の送信前に再同期する。`Status.lost` は履歴として残り、再接続後の切断判定には使わない。この通知に接続世代の番号は含まれない。
+- MQTT の送信開始後、終端 `OK` より先に client 0 の切断や CID 1 の失効通知で要求が中断した場合、次の AT コマンドの前に `AT+CFUN?` で再同期する。MQTT 接続・切断や PDP 操作で終端前に応答形式の異常を検出した場合も同様。遅れて届く単独の `OK` は無視し、`+CFUN` の応答と終端を確認してから次へ進む。
 - `Disconnect` の結果が不明な間は同じ client を再利用しない。再給電や無線停止などで旧接続の消滅と UART の境界を確認した後に `reset_transport()` を呼ぶ。設定プロファイル、時刻、通番を保持したまま、未完了要求・未読受信・接続維持要求・再同期待ちを破棄する。この API は実機の切断や再起動を行わない。
 - MQTT の接続と購読で送信結果 1 は再送中、2 は `Error::Offline`。接続拒否や許可 QoS の不一致は `Error::Mqtt` で区別する。対象 client の `+QMTSTAT` 理由 2 は MQTT PING の失敗。これだけで PDP の状態を変更せず、実行中の DNS・IP PING も打ち切らない。`+QIURC: "pdpdeact",1` は CID 1 の消失として扱う。
 
@@ -267,6 +280,8 @@ BG95-M3 は GNSS と WWAN（携帯網）の無線処理を同時に実行でき�
 3. 測位成功、未測位、中止のいずれでも、通信を休止した場合は同じ復帰手順を通る。測位前に未接続だったクライアントを測位だけを理由に接続しない。終了要求と明示的な接続・購読の取り消しを優先する。
 
 ### LTE 復帰後の確認順序
+
+以下は汎用の自動確認を使う構成。V04 製品は自動確認を使わず、WWAN 復帰後に Net と主購読の SUBACK で再開を確認する。
 
 1. **無線とデータ接続を確認する。** 網優先への復帰後、新しい網登録・アタッチ状態と `AT+QIACT?` による対象 PDP コンテキストの有効状態・IP 割当を確認する。網未登録の間は MQTT 再接続を繰り返さない。対象の `+QIURC: "pdpdeact"` を受けた場合は旧接続を無効にし、対象コンテキストの解放・再確立後に MQTT を復旧する。ほかのコンテキストの接続は巻き込まない。
 2. **既存接続を調べる。** 休止中の切断通知を反映した上で `AT+QMTCONN?` を照会する。明示的な切断・接続消失があれば再接続へ進む。接続中の表示だけでは通常通信に戻さない。照会失敗や UART 欠落時はまず AT を再同期する。

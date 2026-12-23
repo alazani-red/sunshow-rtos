@@ -238,6 +238,8 @@ impl Command {
         use Stage::*;
         #[cfg(not(feature = "bg95-gnss"))]
         let _ = mode;
+        #[cfg(not(any(feature = "bg95-ping", feature = "bg95-dns")))]
+        let _ = arg;
         #[cfg(not(feature = "bg95-mqtt"))]
         let _ = (cfg, msg, setup_step);
 
@@ -270,7 +272,6 @@ impl Command {
             #[cfg(feature = "bg95-ufs")]
             Ufs => b"+QFLDS=\"UFS\"",
             Rf => b"+CFUN?",
-            RadioOff => b"+CFUN=4",
             RadioOn => b"+CFUN=1",
             Shutdown => b"+QPOWD=1",
             #[cfg(feature = "bg95-mqtt")]
@@ -283,10 +284,10 @@ impl Command {
             Register => b"+CEREG?",
             Attach => b"+CGATT?",
             Signal => b"+CSQ",
+            #[cfg(bg95_pdp_query)]
             Pdp => b"+QIACT?",
             Activate => b"+QIACT=1",
             Deactivate => b"+QIDEACT=1",
-            Apn => b"+QICSGP=1,1,\"",
             #[cfg(feature = "bg95-gnss")]
             Numeric => b"+CMEE=1",
             #[cfg(feature = "bg95-gnss")]
@@ -315,8 +316,6 @@ impl Command {
             Subscribe => b"+QMTSUB=0,",
             #[cfg(feature = "bg95-mqtt-check")]
             Probe => return self.publish(msg, cfg.probe.get(), b"ping"),
-            #[cfg(feature = "bg95-mqtt")]
-            Publish => return self.publish(0, cfg.topic.get(), arg),
             // Idle、Sync とビルド対象外の段階では直前のコマンドも残さない。
             _ => {
                 self.clear();
@@ -349,10 +348,6 @@ impl Command {
             Dns => {
                 self.add(arg)?;
                 self.add(b"\"")?;
-            }
-            Apn => {
-                self.add(arg)?;
-                self.add(b"\",\"\",\"\",0")?;
             }
             #[cfg(feature = "bg95-mqtt")]
             Open => {

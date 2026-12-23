@@ -1,5 +1,5 @@
 //! 送信、終端応答、非同期通知を直列化する。受信を止めず時刻で再照会を駆動する。
-use super::{Engine, Error, Job, Line, Resume, Stage, reached};
+use super::{Engine, Error, Job, Line, PowerEvent, Resume, Stage, reached};
 use Stage::*;
 
 #[cfg(feature = "bg95-mqtt")]
@@ -18,7 +18,9 @@ fn timeout_secs(stage: Stage) -> u8 {
         XtraReboot => 45,
         #[cfg(all(feature = "bg95-ufs", feature = "bg95-xtra"))]
         XtraInject => 15,
-        Dns | Shutdown => 65,
+        Shutdown => 65,
+        #[cfg(feature = "bg95-dns")]
+        Dns => 65,
         #[cfg(feature = "bg95-operator")]
         OperatorRead | OperatorSelect | OperatorFormat => 180,
         Activate => 150,
@@ -26,7 +28,9 @@ fn timeout_secs(stage: Stage) -> u8 {
         Close | Login | Subscribe | Publish | Probe | RadioOff | RadioOn => 20,
         #[cfg(feature = "bg95-mqtt-extra")]
         SubscribeExtra | UnsubscribeExtra | PublishExtra => 20,
-        Begin | Stop | Ping => 10,
+        Begin | Stop => 10,
+        #[cfg(feature = "bg95-ping")]
+        Ping => 10,
         _ => 5,
     }
 }
@@ -75,14 +79,27 @@ impl Engine {
             self.response_len = 0;
         }
         self.job = job;
-        self.recovery = false;
+        #[cfg(feature = "bg95-mqtt-check")]
+        {
+            self.recovery = false;
+        }
         self.s.error = None;
+        self.s.power_event = PowerEvent::Unknown;
         self.s.failed_at = Idle;
+    }
+
+    #[cfg(feature = "bg95-mqtt")]
+    fn connecting(&self) -> bool {
+        #[cfg(bg95_pdp_query)]
+        if matches!(self.job, Job::Connect | Job::ConnectChecked) {
+            return true;
+        }
+        self.job == Job::ConnectActive
     }
 
     pub(super) fn finish(&mut self, error: Option<Error>) {
         #[cfg(feature = "bg95-mqtt")]
-        if matches!(self.job, Job::Connect | Job::ConnectActive) && !self.session {
+        if self.connecting() && !self.session {
             self.wanted = false;
         }
         if error.is_some() {
@@ -167,6 +184,10 @@ impl Engine {
             self.finish(Some(err));
             return;
         }
+        self.arm_or_sync(stage, delay);
+    }
+
+    pub(super) fn arm_or_sync(&mut self, stage: Stage, delay: u32) {
         if self.dirty {
             self.retry = stage;
             self.arm(Sync, 500);
@@ -188,12 +209,17 @@ impl Engine {
         match stage {
             #[cfg(feature = "bg95-dns")]
             Dns => self.dns_left = 0,
-            Deactivate | RadioOff | RadioOn | Shutdown if matches!(self.job, Job::Single) => {
+            Deactivate | RadioOff | RadioOn | Shutdown
+                if matches!(self.job, Job::Single | Job::SessionPdp) =>
+            {
                 self.invalidate();
                 self.wanted = false;
                 self.s.resume = Resume::None;
                 self.unread = false;
-                self.s.pdp = None;
+                #[cfg(bg95_pdp_query)]
+                {
+                    self.s.pdp = None;
+                }
                 if stage != Deactivate {
                     self.s.rf = None;
                     self.s.registration = None;
@@ -204,7 +230,8 @@ impl Engine {
             }
             #[cfg(feature = "bg95-gnss")]
             Locate => self.location = None,
-            Pdp => self.s.pdp = None,
+            #[cfg(bg95_pdp_query)]
+            Pdp | Activate => self.s.pdp = None,
             #[cfg(feature = "bg95-gnss")]
             PriorityRead | Verify => {
                 self.s.priority = None;
@@ -315,10 +342,14 @@ impl Engine {
         self.s.resume = Resume::Pending;
         self.s.connected = false;
         self.resume_deadline = self.now.wrapping_add(RESUME_MS);
-        self.reactivated = false;
+        #[cfg(bg95_pdp_query)]
+        {
+            self.reactivated = false;
+        }
         self.next(Register);
     }
 
+    #[cfg(feature = "bg95-mqtt-check")]
     fn reconnect(&mut self) {
         self.invalidate();
         if self.recovery {
@@ -368,19 +399,39 @@ impl Engine {
             self.dirty = true;
             self.invalidate();
         }
+        #[cfg(any(feature = "bg95-ping", feature = "bg95-dns"))]
         let uncertain = matches!(
             err,
             Error::Timeout | Error::Rx | Error::Malformed | Error::Cancelled
         );
         #[cfg(all(feature = "bg95-remote", any(feature = "bg95-ping", feature = "bg95-dns")))]
         let uncertain = uncertain || (err == Error::Offline && self.job == Job::DiagnosticProbe);
-        if cfg!(any(feature = "bg95-ping", feature = "bg95-dns"))
-            && matches!(stage, Ping | Dns)
-            && uncertain
+        #[cfg(feature = "bg95-ping")]
+        if stage == Ping && uncertain {
+            self.dirty = true;
+            self.ping_unknown = true;
+        }
+        #[cfg(feature = "bg95-dns")]
+        if stage == Dns && uncertain {
+            self.dirty = true;
+            self.dns_unknown = true;
+        }
+        if stage == Deactivate && self.job == Job::SessionPdp
+            && matches!(err, Error::Response | Error::Cme(_))
+        {
+            // 既に解放済みでもエラーになる。終端を確認した場合だけ次の試行を許す。
+            self.finish(None);
+            return;
+        }
+        if err == Error::Malformed
+            && !self.accepted
+            && matches!(
+                stage,
+                Register | Attach | Pdp | Activate | Deactivate | MqttSetup | Connection
+                    | Probe | Close | Open | Login | Subscribe | Publish
+            )
         {
             self.dirty = true;
-            self.ping_unknown |= stage == Ping;
-            self.dns_unknown |= stage == Dns;
         }
         if err == Error::Cancelled {
             self.invalidate();
@@ -404,21 +455,14 @@ impl Engine {
         } else if cfg!(feature = "bg95-gnss") && stage == Stop {
             // 停止済み、あるいは応答欠落でも、照会して確認できれば復帰を続行する。
             self.next(Stopped);
-        } else if cfg!(feature = "bg95-mqtt-check")
-            && stage == Probe
-            && self.wanted
-            && !self.deactivated
-        {
-            self.reconnect();
-        } else if stage == Close
-            && err == Error::Response
-            && self.recovery
-            && self.wanted
-            && !matches!(self.job, Job::Disconnect)
-        {
-            // モデムが既にソケットを解放している場合もある。OPEN は一度だけ。
-            self.next(Open);
         } else {
+            #[cfg(feature = "bg95-mqtt-check")]
+            if stage == Probe && self.wanted && !self.deactivated {
+                return self.reconnect();
+            } else if stage == Close && err == Error::Response && self.recovery && self.wanted {
+                // 明示的な Disconnect では recovery をセットしない。
+                return self.next(Open);
+            }
             if stage == Close {
                 self.invalidate();
             }
@@ -431,6 +475,17 @@ impl Engine {
                 self.s.connected = false;
             }
             self.finish(Some(err));
+        }
+    }
+
+    fn clear_probes(&mut self) {
+        #[cfg(feature = "bg95-ping")]
+        {
+            self.ping_unknown = false;
+        }
+        #[cfg(feature = "bg95-dns")]
+        {
+            self.dns_unknown = false;
         }
     }
 
@@ -488,7 +543,11 @@ impl Engine {
             Attach
                 if matches!(self.s.registration, Some(1 | 5)) && self.s.attached == Some(true) =>
             {
-                self.next(Pdp)
+                #[cfg(bg95_pdp_query)]
+                if self.job != Job::ConnectActive {
+                    return self.next(Pdp);
+                }
+                self.next(Open)
             }
             #[cfg(all(feature = "bg95-mqtt-check", feature = "bg95-gnss"))]
             Attach
@@ -571,26 +630,36 @@ impl Engine {
             #[cfg(feature = "bg95-gnss")]
             Verify => self.issue(Verify, 500, &[]),
             RadioOff | RadioOn | Deactivate => {
-                self.deactivated = false;
+                #[cfg(bg95_pdp_query)]
+                {
+                    self.deactivated = false;
+                    if self.s.stage != RadioOn {
+                        self.s.pdp = Some(false);
+                    }
+                }
                 if self.s.stage != RadioOn {
-                    self.ping_unknown = false;
-                    self.dns_unknown = false;
-                    self.s.pdp = Some(false);
+                    self.clear_probes();
                 }
                 if self.s.stage != Deactivate {
                     self.s.rf = Some(if self.s.stage == RadioOn { 1 } else { 4 });
                 }
-                if matches!(self.job, Job::Single) {
+                #[cfg(bg95_pdp_query)]
+                if !matches!(self.job, Job::Single | Job::SessionPdp) {
+                    return self.next(Activate);
+                }
+                self.finish(None);
+            }
+            #[cfg(bg95_pdp_query)]
+            Activate => {
+                self.deactivated = false;
+                if self.job == Job::SessionPdp {
                     self.finish(None);
                 } else {
-                    self.next(Activate);
+                    self.reactivated = true;
+                    self.next(Pdp);
                 }
             }
-            Activate => {
-                self.reactivated = true;
-                self.deactivated = false;
-                self.next(Pdp);
-            }
+            #[cfg(bg95_pdp_query)]
             Pdp => {
                 if self.s.pdp.is_none() {
                     self.s.pdp = Some(false);
@@ -599,7 +668,11 @@ impl Engine {
                     self.finish(None);
                 } else if self.s.pdp != Some(true) || self.deactivated {
                     self.invalidate();
-                    if self.reactivated || matches!(self.job, Job::ConnectActive) {
+                    #[cfg(feature = "bg95-mqtt")]
+                    if self.job == Job::ConnectChecked {
+                        return self.finish(Some(Error::Offline));
+                    }
+                    if self.reactivated {
                         self.finish(Some(Error::Offline));
                     } else if self.deactivated {
                         self.next(Deactivate);
@@ -608,7 +681,7 @@ impl Engine {
                     }
                 } else {
                     #[cfg(feature = "bg95-mqtt-check")]
-                    if !matches!(self.job, Job::Connect | Job::ConnectActive) {
+                    if !self.connecting() {
                         return self.next(Connection);
                     }
                     self.next(Open);
@@ -669,15 +742,13 @@ impl Engine {
                 self.s.subscribed = true;
                 self.s.connected = true;
                 self.s.last_ack_ms = Some(self.now);
-                if matches!(self.s.resume, Resume::Unverified | Resume::Failed)
-                    || (self.s.resume == Resume::Pending
-                        && !self.recovery
-                        && !matches!(self.job, Job::Connect | Job::ConnectActive))
-                {
-                    self.s.resume = Resume::Reused;
-                } else if self.s.resume == Resume::Pending {
-                    self.s.resume = Resume::Reconnected;
-                }
+                self.s.resume = match self.s.resume {
+                    Resume::Unverified | Resume::Failed => Resume::Reused,
+                    #[cfg(feature = "bg95-mqtt-check")]
+                    Resume::Pending if !self.recovery && !self.connecting() => Resume::Reused,
+                    Resume::Pending => Resume::Reconnected,
+                    other => other,
+                };
                 self.finish(None);
             }
             _ => self.finish(None),
@@ -691,6 +762,11 @@ impl Engine {
             #[cfg(any(feature = "bg95-xtra", feature = "bg95-xtra-init"))]
             Line::Ready if stage == XtraReboot && self.accepted => return,
             Line::Ready | Line::AppReady | Line::PoweredDown => {
+                self.s.power_event = if matches!(line, Line::PoweredDown) {
+                    PowerEvent::PoweredDown
+                } else {
+                    PowerEvent::Ready
+                };
                 #[cfg(any(
                     feature = "bg95-identity",
                     feature = "bg95-temperature",
@@ -716,15 +792,20 @@ impl Engine {
                 self.s.attached = None;
                 self.s.registration = None;
                 self.s.registration_urc = None;
-                self.s.pdp = None;
+                #[cfg(bg95_pdp_query)]
+                {
+                    self.s.pdp = None;
+                }
                 self.s.fix = None;
                 self.s.ttff_ms = None;
                 self.s.fix_error = Some(Error::Reset);
                 self.s.paused = false;
                 self.unread = false;
-                self.deactivated = false;
-                self.ping_unknown = false;
-                self.dns_unknown = false;
+                #[cfg(bg95_pdp_query)]
+                {
+                    self.deactivated = false;
+                }
+                self.clear_probes();
                 self.s.running = None;
                 self.s.priority = None;
                 self.s.radio = None;
@@ -780,12 +861,6 @@ impl Engine {
                 #[cfg(feature = "bg95-mqtt")]
                 if self.session && self.wanted && matches!(line, Line::Lost(0, 1)) {
                     self.peer_closed = true;
-                    if matches!(stage, Probe | Publish | Subscribe)
-                        && self.sent != 0
-                        && !self.accepted
-                    {
-                        self.dirty = true;
-                    }
                 }
                 self.invalidate();
                 if let Line::Lost(_, why) = line {
@@ -793,11 +868,31 @@ impl Engine {
                 }
                 // QMTSTAT: 0,2 は MQTT PING の失敗。PDP や別の IP 操作の失敗とは限らない。
                 if matches!(line, Line::PdpLost(1)) {
-                    self.s.pdp = Some(false);
-                    self.deactivated = true;
-                    if matches!(stage, Ping | Dns) {
+                    #[cfg(bg95_pdp_query)]
+                    {
+                        self.s.pdp = Some(false);
+                        self.deactivated = true;
+                    }
+                    // QIACT の完了と次の要求の間に受けた失効も呼出し側へ返す。
+                    // QIDEACT の実行中は自身が要求した解放なので終端まで待つ。
+                    if stage == Idle && self.s.error.is_none() {
+                        self.s.error = Some(Error::Offline);
+                        self.s.failed_at = Idle;
+                    } else if (cfg!(feature = "bg95-ping") && stage == Ping)
+                        || (cfg!(feature = "bg95-dns") && stage == Dns)
+                    {
+                        // PING・DNS は受付 OK 後も非同期の結果を待っている。
                         self.dirty = true;
                         self.interrupt(Error::Offline);
+                        return;
+                    } else if (stage == Activate && self.job == Job::SessionPdp)
+                        || stage == MqttSetup
+                        || (self.job == Job::ConnectActive
+                            && matches!(stage, Register | Attach | Sync))
+                    {
+                        self.dirty |= self.sent != 0 && !self.accepted;
+                        self.interrupt(Error::Offline);
+                        return;
                     }
                 }
                 #[cfg(feature = "bg95-mqtt-extra")]
@@ -806,6 +901,8 @@ impl Engine {
                     self.interrupt(Error::Offline);
                 }
                 if matches!(stage, Probe | Publish | Login | Open | Subscribe) {
+                    // 終端前の切断では遅れた OK を次の CLOSE や PDP 解放に渡さない。
+                    self.dirty |= self.sent != 0 && !self.accepted;
                     self.interrupt(Error::Offline);
                 }
                 return;
@@ -825,7 +922,11 @@ impl Engine {
                 self.accepted = true;
                 match stage {
                     Close | Open | Login | Subscribe | Probe | Publish | XtraDownload
-                    | XtraReboot | Ping | Dns | Shutdown => return,
+                    | XtraReboot | Shutdown => return,
+                    #[cfg(feature = "bg95-ping")]
+                    Ping => return,
+                    #[cfg(feature = "bg95-dns")]
+                    Dns => return,
                     #[cfg(feature = "bg95-mqtt-extra")]
                     SubscribeExtra | UnsubscribeExtra | PublishExtra => return,
                     #[cfg(feature = "bg95-identity")]
@@ -897,6 +998,7 @@ impl Engine {
             (Register, Line::Registration(n)) => self.s.registration = Some(n),
             (Attach, Line::Attached(v)) => self.s.attached = Some(v),
             (Signal, Line::Csq(n)) => self.s.csq = Some(n),
+            #[cfg(bg95_pdp_query)]
             (Pdp, Line::Pdp(1, active)) => self.s.pdp = Some(active),
             #[cfg(feature = "bg95-gnss")]
             (PriorityRead | Verify, Line::Priority(p, r)) => {

@@ -115,6 +115,9 @@ pub enum Request<'a> {
     XtraInject,
     /// 内蔵 UFS の空き容量・総容量を問い合わせる。
     Ufs,
+    #[cfg(feature = "bg95-rssi")]
+    /// CSQ だけを取得する。開始時に前回値を消し、終端成功時の Status::csq を使う。
+    Rssi,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,11 +216,23 @@ pub enum Resume {
     Failed,
 }
 
+/// 今回の要求を開始してから最後に観測した終了要求の送出または電源通知。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerEvent {
+    Unknown,
+    RxLost,
+    /// QPOWD の終端まで UART が受理した時点のドライバー時計。
+    ShutdownSent(u32),
+    PoweredDown,
+    Ready,
+}
+
 /// None は未観測。特に CSQ=99 と未観測を区別する。
 #[derive(Debug)]
 pub struct Status {
     pub stage: Stage,
     pub failed_at: Stage,
+    pub power_event: PowerEvent,
     pub error: Option<Error>,
     #[cfg(feature = "bg95-xtra")]
     pub xtra: Xtra,
@@ -231,6 +246,7 @@ pub struct Status {
     pub registration_urc: Option<u8>,
     pub attached: Option<bool>,
     pub csq: Option<u8>,
+    #[cfg(bg95_pdp_query)]
     pub pdp: Option<bool>,
     pub priority: Option<u8>,
     pub radio: Option<u8>,
@@ -260,6 +276,7 @@ impl Status {
         Self {
             stage: Stage::Idle,
             failed_at: Stage::Idle,
+            power_event: PowerEvent::Unknown,
             error: None,
             #[cfg(feature = "bg95-xtra")]
             xtra: Xtra::new(),
@@ -271,6 +288,7 @@ impl Status {
             registration_urc: None,
             attached: None,
             csq: None,
+            #[cfg(bg95_pdp_query)]
             pdp: None,
             priority: None,
             radio: None,
@@ -299,6 +317,7 @@ impl Status {
 enum Job {
     // 共通の完了・失敗判定でも照合する。機能を外すと対応する要求の生成元がなくなる。
     Single,
+    SessionPdp,
     Net,
     #[cfg(feature = "bg95-gnss")]
     Mode,
@@ -306,9 +325,10 @@ enum Job {
     Fix,
     #[cfg(feature = "bg95-gnss")]
     Restore,
-    #[cfg(feature = "bg95-mqtt")]
+    #[cfg(all(bg95_pdp_query, feature = "bg95-mqtt"))]
     Connect,
-    #[cfg_attr(not(feature = "bg95-mqtt"), expect(dead_code))]
+    #[cfg(all(bg95_pdp_query, feature = "bg95-mqtt"))]
+    ConnectChecked,
     ConnectActive,
     #[cfg(feature = "bg95-mqtt-check")]
     Check,
@@ -360,15 +380,20 @@ struct Engine {
     session: bool,
     #[cfg(feature = "bg95-mqtt")]
     peer_closed: bool,
+    #[cfg(feature = "bg95-mqtt-check")]
     recovery: bool,
+    #[cfg(bg95_pdp_query)]
     reactivated: bool,
+    #[cfg(bg95_pdp_query)]
     deactivated: bool,
     #[cfg(feature = "bg95-mqtt-check")]
     reported: bool,
     #[cfg(feature = "bg95-dns")]
     dns_left: u8,
     setup_step: u8,
+    #[cfg(feature = "bg95-ping")]
     ping_unknown: bool,
+    #[cfg(feature = "bg95-dns")]
     dns_unknown: bool,
     unread: bool,
     #[cfg(feature = "bg95-mqtt")]
@@ -451,15 +476,20 @@ impl Driver {
                 session: false,
                 #[cfg(feature = "bg95-mqtt")]
                 peer_closed: false,
+                #[cfg(feature = "bg95-mqtt-check")]
                 recovery: false,
+                #[cfg(bg95_pdp_query)]
                 reactivated: false,
+                #[cfg(bg95_pdp_query)]
                 deactivated: false,
                 #[cfg(feature = "bg95-mqtt-check")]
                 reported: false,
                 #[cfg(feature = "bg95-dns")]
                 dns_left: 0,
                 setup_step: 0,
+                #[cfg(feature = "bg95-ping")]
                 ping_unknown: false,
+                #[cfg(feature = "bg95-dns")]
                 dns_unknown: false,
                 unread: false,
                 #[cfg(feature = "bg95-mqtt")]
@@ -490,6 +520,7 @@ impl Driver {
         &self.engine.s
     }
 
+    #[cfg(bg95_pdp_query)]
     /// CID 1 の失効通知が未解消のまま、同じ CID に有効な IPv4 が表示されている。
     /// 照会の完了・成否は別に確認する。読み出しても失効記録は消えない。
     pub fn pdp_conflict(&self) -> bool {
@@ -574,6 +605,17 @@ impl Driver {
     /// ビルド対象外の要求は待機中に Error::Argument を返し、送信を開始しない。
     /// 既存の Request と Stage の番号は機能選択によらず共通。
     pub fn start(&mut self, request: Request<'_>) -> Result<(), Error> {
+        self.start_inner::<true>(request)
+    }
+
+    /// 接続管理に必要な要求だけを使う場合の入口。手動の Apn・Publish・Mode・
+    /// Connect・RadioOff は受け付けない。Deactivate は明示エラーでも完了、
+    /// Activate は終端 OK が必要。ConnectActive は登録・アタッチ後に直接 OPEN する。
+    pub fn start_session(&mut self, request: Request<'_>) -> Result<(), Error> {
+        self.start_inner::<false>(request)
+    }
+
+    fn start_inner<const MANUAL: bool>(&mut self, request: Request<'_>) -> Result<(), Error> {
         use Request::*;
         if self.busy() {
             return Err(Error::Busy);
@@ -583,6 +625,9 @@ impl Driver {
             return Err(Error::Restore);
         }
         e.cleaning = false;
+        #[cfg(not(any(feature = "bg95-ping", feature = "bg95-dns")))]
+        let arg: &[u8] = &[];
+        #[cfg(any(feature = "bg95-ping", feature = "bg95-dns"))]
         let mut arg: &[u8] = &[];
         let (job, stage) = match request {
             At => (Job::Single, Stage::At),
@@ -603,6 +648,11 @@ impl Driver {
                 e.s.ufs = None;
                 (Job::Single, Stage::Ufs)
             }
+            #[cfg(feature = "bg95-rssi")]
+            Rssi => {
+                e.s.csq = None;
+                (Job::Single, Stage::Signal)
+            }
             Net => {
                 e.s.sim = None;
                 e.s.rf = None;
@@ -612,10 +662,17 @@ impl Driver {
                 (Job::Net, Stage::Sim)
             }
             #[cfg(feature = "bg95-gnss")]
-            Mode => (Job::Mode, Stage::Running),
+            Mode if MANUAL => (Job::Mode, Stage::Running),
+            #[cfg(bg95_pdp_query)]
             Pdp => (Job::Single, Stage::Pdp),
-            Activate => (Job::Single, Stage::Activate),
-            Deactivate => (Job::Single, Stage::Deactivate),
+            Activate | Deactivate => {
+                let stage = match request {
+                    Activate => Stage::Activate,
+                    _ => Stage::Deactivate,
+                };
+                let job = if MANUAL { Job::Single } else { Job::SessionPdp };
+                (job, stage)
+            }
             #[cfg(feature = "bg95-ping")]
             Ping(ip) if valid_ping_ip(ip) => {
                 if e.ping_unknown {
@@ -632,7 +689,13 @@ impl Driver {
                 arg = host;
                 (Job::Single, Stage::Dns)
             }
-            RadioOff => (Job::Single, Stage::RadioOff),
+            RadioOff if MANUAL => {
+                // 専用入口から到達しない操作の文字列を共用のコマンド表に残さない。
+                e.tx.set(b"AT+CFUN=4\r")?;
+                e.begin(Job::Single);
+                e.arm_or_sync(Stage::RadioOff, 0);
+                return Ok(());
+            }
             RadioOn => (Job::Single, Stage::RadioOn),
             Shutdown => (Job::Single, Stage::Shutdown),
             #[cfg(feature = "bg95-mqtt")]
@@ -652,13 +715,19 @@ impl Driver {
                 (Job::Restore, Stage::Running)
             }
             #[cfg(feature = "bg95-mqtt")]
-            Connect | ConnectActive if e.cfg.port != 0 && !e.wanted && !e.session => {
+            Connect | ConnectActive
+                if ((cfg!(bg95_pdp_query) && MANUAL) || matches!(request, ConnectActive))
+                    && e.cfg.port != 0 && !e.wanted && !e.session =>
+            {
                 e.wanted = true;
-                let job = if request == ConnectActive {
-                    Job::ConnectActive
-                } else {
-                    Job::Connect
+                #[cfg(bg95_pdp_query)]
+                let job = match request {
+                    Connect => Job::Connect,
+                    _ if MANUAL => Job::ConnectChecked,
+                    _ => Job::ConnectActive,
                 };
+                #[cfg(not(bg95_pdp_query))]
+                let job = Job::ConnectActive;
                 (job, Stage::Register)
             }
             #[cfg(feature = "bg95-mqtt-check")]
@@ -676,26 +745,32 @@ impl Driver {
             }
             #[cfg(feature = "bg95-mqtt")]
             PublishQos1 { topic, payload } => return e.publish_qos1(topic, payload),
-            Apn(a) if valid(a) && a.len() <= 72 => {
+            Apn(a) if MANUAL && valid(a) && a.len() <= 72 => {
                 if e.dirty {
                     return Err(Error::Unverified);
                 }
                 if e.wanted || e.session {
                     return Err(Error::Offline);
                 }
-                arg = a;
-                (Job::Single, Stage::Apn)
+                e.tx.set(b"AT+QICSGP=1,1,\"")?;
+                e.tx.add(a)?;
+                e.tx.add(b"\",\"\",\"\",0\r")?;
+                e.begin(Job::Single);
+                e.arm(Stage::Apn, 0);
+                return Ok(());
             }
             #[cfg(feature = "bg95-mqtt")]
-            Publish(a) if valid(a) && a.len() <= 72 => {
+            Publish(a) if MANUAL && valid(a) && a.len() <= 72 => {
                 if e.dirty {
                     return Err(Error::Unverified);
                 }
                 if !e.s.connected || !e.s.subscribed || wildcard(e.cfg.topic.get()) {
                     return Err(Error::Offline);
                 }
-                arg = a;
-                (Job::Single, Stage::Publish)
+                e.tx.publish(0, e.cfg.topic.get(), a)?;
+                e.begin(Job::Single);
+                e.arm(Stage::Publish, 0);
+                return Ok(());
             }
             _ => return Err(Error::Argument),
         };
@@ -777,6 +852,7 @@ impl Driver {
         self.discard = false;
         self.engine.accepted = false;
         self.engine.receive(Line::Ready);
+        self.engine.s.power_event = PowerEvent::Unknown;
     }
 
     /// 終了要求用。送信途中の 1 行だけは CR まで完送し、後続の AT を止める。
@@ -824,6 +900,10 @@ impl Driver {
         let e = &mut self.engine;
         e.sent += 1;
         if e.sent as usize == e.command().len() {
+            // 受信欠落があっても送信中の行は完送する。欠落の記録を優先する。
+            if e.s.stage == Stage::Shutdown && e.s.power_event == PowerEvent::Unknown {
+                e.s.power_event = PowerEvent::ShutdownSent(e.now);
+            }
             if let Some(error) = e.deferred.take() {
                 e.dirty = true;
                 e.fail(error);
@@ -835,7 +915,7 @@ impl Driver {
         if matches!(byte, b'\r' | b'\n') {
             if !self.discard && !self.line.get().is_empty() {
                 let raw = self.line.get();
-                let line = parse(raw);
+                let line = parse::parse(raw);
                 #[cfg(feature = "bg95-remote")]
                 let line = self.engine.diagnostic_line(raw, line);
                 #[cfg(any(
@@ -870,6 +950,7 @@ impl Driver {
             feature = "bg95-operator"
         ))]
         e.clear_info();
+        e.s.power_event = PowerEvent::RxLost;
         e.s.rx_errors = e.s.rx_errors.saturating_add(1);
         e.s.subscribed = false;
         e.s.connected = false;
