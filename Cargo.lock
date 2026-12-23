@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "sunshow-arch"
-version = "0.4.0+0"
+version = "0.5.0+0"
 
 [[package]]
 name = "sunshow-atmega4809-app"
-version = "0.4.0+0"
+version = "0.5.0+0"
 dependencies = [
  "sunshow-arch",
  "sunshow-avr-mega0",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "sunshow-avr-mega0"
-version = "0.4.0+0"
+version = "0.5.0+0"
 dependencies = [
  "sunshow-arch",
  "sunshow-hal",
@@ -28,33 +28,33 @@ dependencies = [
 
 [[package]]
 name = "sunshow-config"
-version = "0.4.0+0"
+version = "0.5.0+0"
 
 [[package]]
 name = "sunshow-drivers"
-version = "0.4.0+0"
+version = "0.5.0+0"
 dependencies = [
  "sunshow-hal",
 ]
 
 [[package]]
 name = "sunshow-hal"
-version = "0.4.0+0"
+version = "0.5.0+0"
 
 [[package]]
 name = "sunshow-journal"
-version = "0.4.0+0"
+version = "0.5.0+0"
 
 [[package]]
 name = "sunshow-kernel"
-version = "0.4.0+0"
+version = "0.5.0+0"
 dependencies = [
  "sunshow-arch",
 ]
 
 [[package]]
 name = "sunshow-minimal"
-version = "0.4.0+0"
+version = "0.5.0+0"
 dependencies = [
  "sunshow-arch",
  "sunshow-config",
@@ -65,14 +65,14 @@ dependencies = [
 
 [[package]]
 name = "sunshow-mps2"
-version = "0.4.0+0"
+version = "0.5.0+0"
 dependencies = [
  "sunshow-hal",
 ]
 
 [[package]]
 name = "sunshow-nucleo-f401re-app"
-version = "0.4.0+0"
+version = "0.5.0+0"
 dependencies = [
  "sunshow-arch",
  "sunshow-config",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "sunshow-qemu-mpu-demo"
-version = "0.4.0+0"
+version = "0.5.0+0"
 dependencies = [
  "sunshow-arch",
  "sunshow-config",
@@ -96,21 +96,21 @@ dependencies = [
 
 [[package]]
 name = "sunshow-stm32f4"
-version = "0.4.0+0"
+version = "0.5.0+0"
 dependencies = [
  "sunshow-hal",
 ]
 
 [[package]]
 name = "sunshow-stm32u5"
-version = "0.4.0+0"
+version = "0.5.0+0"
 dependencies = [
  "sunshow-hal",
 ]
 
 [[package]]
 name = "sunshow-subsys"
-version = "0.4.0+0"
+version = "0.5.0+0"
 dependencies = [
  "sunshow-hal",
  "sunshow-kernel",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.4.0+0"
+version = "0.5.0+0"
 dependencies = [
  "sunshow-config",
 ]

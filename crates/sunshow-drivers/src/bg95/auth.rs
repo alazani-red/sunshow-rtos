@@ -91,4 +91,24 @@ impl Driver {
         }
         Ok(())
     }
+
+    #[cfg(feature = "bg95-apn-auth")]
+    /// CGDCONT で CID 1 の IPv4 と APN（1〜72 B）だけを設定する。
+    /// 認証設定と PDP の有効化は行わない。完了は Stage::Apn の終端応答で判定する。
+    pub fn set_pdp_context(&mut self, apn: &[u8]) -> Result<(), Error> {
+        let e = &mut self.engine;
+        e.require_idle()?;
+        if e.wanted || e.session {
+            return Err(Error::Offline);
+        }
+        if apn.len() > 72 || !valid(apn) {
+            return Err(Error::Argument);
+        }
+        e.tx.set(b"AT+CGDCONT=1,\"IP\",\"")?;
+        e.tx.add(apn)?;
+        e.tx.add(b"\"\r")?;
+        e.begin(Job::Single);
+        e.arm(Stage::Apn, 0);
+        Ok(())
+    }
 }

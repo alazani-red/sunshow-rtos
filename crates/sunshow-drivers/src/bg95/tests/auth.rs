@@ -6,6 +6,69 @@ mod apn {
     use super::*;
 
     #[test]
+    fn pdp_context_only_sends_cgdcont_and_waits_for_the_terminal() {
+        let mut m = Modem::new();
+        for apn in ["a", "lab.example", &"a".repeat(72)] {
+            m.driver.set_pdp_context(apn.as_bytes()).unwrap();
+            let command = format!(r#"AT+CGDCONT=1,"IP","{apn}""#);
+            assert_eq!(m.next().as_deref(), Some(command.as_str()));
+            m.reply(&command);
+            assert_eq!(m.driver.status().stage, Stage::Apn);
+            m.reply("OK");
+            assert_eq!(m.driver.status().error, None);
+            assert_eq!(m.next(), None);
+        }
+    }
+
+    #[test]
+    fn pdp_context_rejects_invalid_fields_and_preserves_the_active_operation() {
+        let mut m = Modem::new();
+        for apn in [&b""[..], &[b'a'; 73], b"a\rAT", b"a\"", b"a\\", b"\x80"] {
+            assert_eq!(m.driver.set_pdp_context(apn), Err(Error::Argument));
+            assert!(!m.driver.busy());
+            assert_eq!(m.driver.tx_byte(), None);
+        }
+        m.driver.start(Request::At).unwrap();
+        assert_eq!(m.driver.set_pdp_context(b"apn"), Err(Error::Busy));
+        assert_eq!(m.next().as_deref(), Some("AT"));
+        m.reply("OK");
+        #[cfg(feature = "bg95-mqtt")]
+        {
+            m.connect();
+            assert_eq!(m.driver.set_pdp_context(b"apn"), Err(Error::Offline));
+            assert!(m.driver.status().subscribed);
+            assert_eq!(m.driver.tx_byte(), None);
+        }
+    }
+
+    #[test]
+    fn pdp_context_reports_errors_and_requires_resync_after_timeout() {
+        let mut m = Modem::new();
+        for (reply, error) in [
+            ("ERROR", Error::Response),
+            ("+CME ERROR: 30", Error::Cme(30)),
+        ] {
+            m.driver.set_pdp_context(b"apn").unwrap();
+            assert!(m.next().is_some());
+            m.reply(reply);
+            assert_eq!(m.driver.status().failed_at, Stage::Apn);
+            assert_eq!(m.driver.status().error, Some(error));
+            assert_eq!(m.next(), None);
+        }
+        let started = m.now;
+        m.driver.set_pdp_context(b"apn").unwrap();
+        assert!(m.next().is_some());
+        m.advance(started + 4_999 - m.now);
+        assert!(m.driver.busy());
+        m.advance(1);
+        assert_eq!(m.driver.status().failed_at, Stage::Apn);
+        assert_eq!(m.driver.status().error, Some(Error::Timeout));
+        m.reply("OK");
+        assert_eq!(m.driver.set_pdp_context(b"apn"), Err(Error::Unverified));
+        assert_eq!(m.driver.tx_byte(), None);
+    }
+
+    #[test]
     fn always_sends_the_auth_mode_even_with_empty_fields() {
         let mut m = Modem::new();
         for (auth, field, code) in [

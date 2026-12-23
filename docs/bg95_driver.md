@@ -12,7 +12,7 @@
 | `bg95-identity` | IMEI、モデム詳細版、ICCID、IMSI、MSISDN の個別照会 |
 | `bg95-rssi` | `Request::Rssi` による CSQ 単独照会。通常の網照会には不要 |
 | `bg95-temperature` | QTEMP によるモデム内温度の照会 |
-| `bg95-apn-auth` | APN のユーザー名・パスワード・認証方式 |
+| `bg95-apn-auth` | APN のユーザー名・パスワード・認証方式、または `CGDCONT` による APN 単独設定 |
 | `bg95-mqtt-auth` | MQTT にログイン情報の設定と再接続での再利用を追加 |
 | `bg95-gnss` | 測位と中止、優先モードの照会・切替、網優先への復帰 |
 | `bg95-xtra` | GNSS と XTRA の状態・設定、モデム内蔵のダウンローダによる補助データ更新 |
@@ -79,6 +79,7 @@ cargo test --locked -p sunshow-drivers --no-default-features --features bg95-xtr
 
 [認証 API](../crates/sunshow-drivers/src/bg95/auth.rs) は引用符・バックスラッシュを除く印字可能な ASCII を受け付ける。制御文字・長さ超過は `Error::Argument`。長さは固定バッファに収めるためのドライバ上限。送信途中で切り詰めない。
 
+- `set_pdp_context(apn)` は `AT+CGDCONT=1,"IP","<apn>"` の 1 行だけを送る。APN は 1〜72 B。MQTT 接続要求中・接続中は受け付けない。戻り値の `Ok(())` は要求受理を表す。`Stage::Apn` で終端応答を待ち、成功後に呼出し側が PDP を有効化する。以前の認証設定が消去されたかは確認しない。
 - `set_apn(apn, username, password, auth)` は CID 1 の IPv4 を `QICSGP` で設定する。APN 1〜72 B、ユーザー名・パスワード各 0〜128 B、3 項目の合計は 167 B 以内。`ApnAuth` は `None`（0）、`Pap`（1）、`Chap`（2）、`PapOrChap`（3）。両欄が空でも方式を明示する。MQTT 接続要求中・接続中は設定を変更しない。従来の `Request::Apn` は空欄・方式 0 のまま。モデム側の設定保存に注意し、PDP の有効化は別途要求する。参照は Quectel TCP/IP Application Note V1.2 §2.3.1。
 - `configure_authenticated(host, port, id, topic, probe, MqttLogin { username, password })` は接続先と認証値をまとめて検査して保持する。ユーザー名は必須、パスワードと合わせて 120 B 以内。パスワードは `None` で省略、`Some(b"")` で空文字を送る。従来の ID 上限は 48 B。[QMTCONN](https://quectel.com/content/uploads/2024/02/Quectel_BG95BG77BG600L_Series_MQTT_Application_Note_V1.1-2.pdf#page=15) は `Connect`、`ConnectActive`、再接続で同じ設定を使う。AT の OK と最終結果を区別し、拒否コードは従来どおり `Stage::Login` の `Error::Mqtt` に返す。
 - `reset_transport()` 後も MQTT 認証値を保持する。無認証の `configure` が成功すると旧値を消す。設定失敗時は従前のプロファイルを維持する。MQTT 認証を外すと 126 B の追加保存領域は不要。
