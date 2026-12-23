@@ -43,7 +43,9 @@ fn index<const N: usize>(generation: u16) -> usize {
     usize::from(generation) & (N - 1)
 }
 
-fn crc16(data: &[u8]) -> u16 {
+/// 記録の検査に使う CRC-16（初期値 0xffff、多項式 0x1021、MSB 先頭、最終 XOR なし）。
+/// 対象バイト列と CRC の格納順は各記録形式で決める。
+pub fn crc16(data: &[u8]) -> u16 {
     let mut crc = 0xffff_u16;
     for &byte in data {
         crc ^= u16::from(byte) << 8;

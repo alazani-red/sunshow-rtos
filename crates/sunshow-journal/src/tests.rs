@@ -3,6 +3,12 @@ use record::{Fault, Record, SLOT_BYTES, interrupted, load, prepare};
 
 const EMPTY: Slot = [0xff; SLOT_BYTES];
 
+#[test]
+fn record_checksum_matches_fixed_vectors() {
+    assert_eq!(record::crc16(b""), 0xffff);
+    assert_eq!(record::crc16(b"123456789"), 0x29b1);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Number(u8);
 
