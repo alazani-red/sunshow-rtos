@@ -57,6 +57,8 @@ ATmega4809（`AVRxt`）には Cortex-M の `PendSV`・特権分離・MPU・ハ�
 
 ## 3. 実機ビルド＆UPDI 書き込み手順
 
+稼働中の機器を PICkit 4 で診断するには、ビルド前に [UPDI 診断シェル](avr_updi_shell.md) を有効にする。既定は無効。
+
 ### 3.1 ホスト上での単体・統合テスト（`stable` Rust で即実行可）
 [ADC0・VREF と内蔵 EEPROM の API・制約・試験](avr_atmega4809_adc_eeprom.md) は独立した feature で選択します。
 

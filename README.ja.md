@@ -28,6 +28,7 @@ ARM Cortex-M0+ クラスの小容量マイコン（最小構成目標：ROM 6〜
 
 ## 主な特徴
 
+- [ATmega4809 の UPDI 診断シェル](docs/avr_updi_shell.md) — PICkit 4 と 108 B の共有 SRAM で稼働中の機器を診断する。専用 UART は不要。`app.overlay.toml` で有効化。
 - **ハイブリッド実行モデル＆優先度継承付き統合同期**：極小の優先度付きプリエンプティブ・カーネル（ARMv7-M / v8-M では `BASEPRI = 0x80` マスクにより `0x00..=0x7F` のゼロ遅延ハードウェア割り込み帯を無遮断維持）を土台に、各タスク内で省 RAM な `async/await` Executor を実行可能。優先度順・キャンセル安全な `WaitQueue`、双方向バックプレッシャ対応 `AsyncChannel`（`send().await` / `recv().await`）、マルチウェイタ `AsyncSignal`、複数ロック保持対応の優先度継承＆フォルトタスク救出連動 `PriorityMutex`、非同期 `TimerTable`（`delay_ticks`, `sleep_until`, `with_timeout`）、および真の `O(1)` `FixedSlab` を統合。
 - **段階的セキュリティ保護（複数タスク動的 PMSAv8 MPU・システムコール IPC・Lazy FPU）**：信頼済み特権タスクは MPU 切替コストゼロで高速動作させつつ、複数の非特権境界タスクには `PendSV` エイリアスレジスタ切替による独立 `PMSAv8` MPU リージョン（`Region 4..7`）＋ `PSPLIM` スタック下限保護を適用。信頼済みカーネル内 `Waker` を用いた `svc #0` 非特権 `TypedIpcChannel` / `TypedIpcSignal` ＆非同期タイマ、オンデマンド Lazy FPU（`S16..S31`）退避、および `SVCall` / 例外 `PSP` 境界検証（Confused Deputy 防御）を完備。
 - **ゼロスピン非同期 HAL・Tickless Idle 省電力・内蔵/外部ドライバ**：起床競合フリー＆サブティック端数補償付き `SysTickTickless`（`WFI` 省電力待機）、割り込み駆動 `AsyncUartPort` ＆ `InterruptEdgePin`（EXTI）、優先度継承＆エラー時 CS 自動復帰保証付きの `SharedSpiDevice` / `SharedI2cBus`、STM32F4 / STM32U5 レジスタレベル GPIO・EXTI・UART・SPI・I2C・IWDG・内蔵 `NorFlash` ドライバ（STM32U5 128-bit ECC Quad-Word / 8 KB デュアルバンク、STM32F4 セクタ消去）、および汎用外部デバイスドライバ（`Lm75TempSensor`、協調イールド＆256B ページ分割付き `JedecSpiFlash` / `JedecFlashVolume`）を提供。

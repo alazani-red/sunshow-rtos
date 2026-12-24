@@ -8,6 +8,7 @@
 //!
 //! - **Cortex-M / MPU / Syscall / FPU 非依存**：`sunshow-kernel` の `--no-default-features` コアのみを使用
 //! - **省 RAM ハイブリッド実行**：`AvrArch`（35B 初期フレーム）＋ タスク内 `async/await` ＋ `Mega0RtcTickless`
+//! - **UPDI 診断**：app.overlay.toml で選択する共有 SRAM メールボックス
 //! - **DI Interactive Shell & `ps` 診断**：`version` / `board` / `status` / `led` / `ps`
 
 #[cfg(test)]
@@ -307,6 +308,8 @@ pub mod bootstrap {
     };
     #[cfg(all(feature = "bare-metal", not(test)))]
     use sunshow_kernel::{Priority, PrivilegeLevel};
+    #[cfg(sunshow_updi_shell)]
+    use sunshow_subsys::updi::{DeviceInfo, Mailbox, Server};
 
     pub const MAX_TASKS: usize = board::kernel_config::MAX_TASKS;
     pub const MAX_TIMERS: usize = board::kernel_config::MAX_TIMERS;
@@ -401,18 +404,40 @@ pub mod bootstrap {
         }
         .unwrap_or_else(|_| fatal_fault_halt(CrashRecord::empty()));
 
+        #[cfg(sunshow_updi_shell)]
+        let mut shell = {
+            static mut MAILBOX: Mailbox = Mailbox::EMPTY;
+            // SAFETY: 起動時に制御タスクが一度だけ公開し、ISR・他タスクは触れない。
+            unsafe { Server::attach(&raw mut MAILBOX) }
+        };
+
         loop {
             let _ = controller.step_heartbeat();
             wdt.feed();
+            #[cfg(sunshow_updi_shell)]
+            {
+                const INFO: DeviceInfo<'static> = DeviceInfo {
+                    version: crate::OS_VERSION,
+                    board: board::BOARD_NAME,
+                    mcu: board::MCU_NAME,
+                    flash_kb: board::FLASH_KB,
+                    ram_kb: board::RAM_KB,
+                    tick_hz: board::kernel_config::TICK_HZ,
+                };
+                shell.poll(&INFO, || (KERNEL.now_ticks(), controller.state().led_on));
+            }
             KERNEL.sleep_current(500);
         }
     }
 
-    /// Idle タスクエントリ：`RTC` (`INT1K`) 連動の省電力 Tickless Idle ループを実行する。
+    /// UPDI 診断時は通常の Idle、それ以外は設定に従い RTC 連動の Tickless Idle を使う。
     pub fn avr_idle_entry() -> ! {
-        // SAFETY: ATmega4809 実機の RTC を 1024 Hz Tickless Idle タイマとして構成する。
-        if let Ok(rtc_clock) =
-            unsafe { Mega0RtcTickless::init_int1k_at(sunshow_avr_mega0::RTC_BASE as *mut _) }
+        // 診断時は TCB0 を動かしたまま RTC の経過分も加算しないよう、通常の Idle を使う。
+        if board::kernel_config::TICKLESS_IDLE && !cfg!(sunshow_updi_shell)
+            // SAFETY: 起動後に Idle タスクだけが ATmega4809 の RTC を初期化する。
+            && let Ok(rtc_clock) = unsafe {
+                Mega0RtcTickless::init_int1k_at(sunshow_avr_mega0::RTC_BASE as *mut _)
+            }
         {
             KERNEL.run_tickless_idle_loop(rtc_clock);
         }

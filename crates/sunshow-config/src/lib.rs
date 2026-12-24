@@ -337,6 +337,11 @@ impl RawConfig {
 
     /// 必須フィールドチェックおよび全 GPIO / UART / SPI / I2C のピン競合を検証し、構造化する。
     pub fn validate(&self) -> Result<ValidatedBoardSummary, ConfigError> {
+        self.validate_with_shell().map(|(board, _)| board)
+    }
+
+    // シェルの有無はアプリのコンパイル条件。公開ボード型に必須フィールドを追加しない。
+    fn validate_with_shell(&self) -> Result<(ValidatedBoardSummary, bool), ConfigError> {
         let board_sec = self.sections.get("board").ok_or_else(|| ConfigError::MissingField {
             section: "board".into(),
             key: "name".into(),
@@ -348,6 +353,7 @@ impl RawConfig {
             .cloned()
             .unwrap_or_else(|| "unknown".into());
         let arch_family = TargetArchFamily::from_arch_str(&arch);
+        let updi_shell = self.updi_shell_enabled(&mcu, &arch)?;
         let flash_origin = parse_opt_hex_addr(board_sec, "board", "flash_origin", "0x08000000")?;
         let flash_origin_u32 = parse_u32_dec_or_hex("board", "flash_origin", &flash_origin)?;
         let flash_kb = parse_opt_u32(board_sec, "board", "flash_kb", 64)?;
@@ -820,7 +826,7 @@ impl RawConfig {
             }
         }
 
-        Ok(ValidatedBoardSummary {
+        let board = ValidatedBoardSummary {
             board_name,
             mcu,
             arch,
@@ -838,7 +844,38 @@ impl RawConfig {
             i2cs,
             partitions,
             assigned_pins: pin_owners,
-        })
+        };
+        Ok((board, updi_shell))
+    }
+
+    fn updi_shell_enabled(&self, mcu: &str, arch: &str) -> Result<bool, ConfigError> {
+        let Some(shell) = self.sections.get("shell") else {
+            return Ok(false);
+        };
+        for key in shell.keys() {
+            if !matches!(key.as_str(), "enabled" | "transport") {
+                return Err(ConfigError::InvalidValue {
+                    section: "shell".into(),
+                    key: key.clone(),
+                    value: "未対応の設定項目".into(),
+                });
+            }
+        }
+        let enabled = parse_opt_bool(shell, "shell", "enabled", false)?;
+        if enabled || shell.contains_key("transport") {
+            let transport = get_required(shell, "shell", "transport")?;
+            if transport != "updi"
+                || !mcu.eq_ignore_ascii_case("ATmega4809")
+                || !arch.eq_ignore_ascii_case("avr-mega0")
+            {
+                return Err(ConfigError::InvalidValue {
+                    section: "shell".into(),
+                    key: "transport".into(),
+                    value: format!("{transport} (mcu={mcu}, arch={arch})"),
+                });
+            }
+        }
+        Ok(enabled)
     }
 }
 
@@ -1458,6 +1495,9 @@ pub fn builtin_board_toml(board_name: &str) -> Option<&'static str> {
 /// - `board_or_path`: 標準ボード名（例: `"qemu_mps2_an505"`, `"nucleo_f446re"`）または
 ///   アプリパッケージからの相対 TOML パス（例: `"custom_board.toml"`）。
 /// - `overlay_rel_path`: 上書き合成する Overlay TOML の相対パス（例: `Some("app.overlay.toml")`、不要なら `None`）。
+///
+/// ATmega4809 では、合成後の `[shell]` で `enabled = true` と `transport = "updi"`
+/// を指定すると、呼出元アプリの `cfg(sunshow_updi_shell)` が有効になる。既定は無効。
 pub fn build_firmware_config(board_or_path: &str, overlay_rel_path: Option<&str>) {
     use std::env;
     use std::fs;
@@ -1497,9 +1537,13 @@ pub fn build_firmware_config(board_or_path: &str, overlay_rel_path: Option<&str>
         cfg.apply_overlay(&overlay);
     }
 
-    let validated = cfg
-        .validate()
+    let (validated, updi_shell) = cfg
+        .validate_with_shell()
         .unwrap_or_else(|e| panic!("sunshow-config board validation failed: {e}"));
+    println!("cargo:rustc-check-cfg=cfg(sunshow_updi_shell)");
+    if updi_shell {
+        println!("cargo:rustc-cfg=sunshow_updi_shell");
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
     fs::write(out_dir.join("board_gen.rs"), validated.generate_rust_code())
@@ -1780,6 +1824,53 @@ tx = "PA2"
 rx = "PA3"
 baudrate = 115200
 "#;
+
+    #[test]
+    fn updi_shell_is_opt_in_after_overlay_merge() {
+        let base = builtin_board_toml("atmega4809_curiosity_nano").unwrap();
+        let mut cfg = RawConfig::parse_toml(base).unwrap();
+        let (board, enabled) = cfg.validate_with_shell().unwrap();
+        assert!(!enabled);
+        for (settings, expected) in [
+            ("enabled = false", false),
+            ("transport = \"updi\"", false),
+            ("enabled = true", true),
+            ("enabled = false", false),
+        ] {
+            cfg.apply_overlay(&RawConfig::parse_toml(&format!("[shell]\n{settings}")).unwrap());
+            let (merged, enabled) = cfg.validate_with_shell().unwrap();
+            assert_eq!(enabled, expected);
+            assert_eq!(merged, board);
+        }
+    }
+
+    #[test]
+    fn updi_shell_rejects_missing_transport_and_invalid_settings() {
+        let base = builtin_board_toml("atmega4809_curiosity_nano").unwrap();
+        let mut cfg = RawConfig::parse_toml(base).unwrap();
+        cfg.apply_overlay(&RawConfig::parse_toml("[shell]\nenabled = true").unwrap());
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::MissingField { section, key })
+                if section == "shell" && key == "transport"
+        ));
+        cfg.apply_overlay(&RawConfig::parse_toml("[shell]\ntransport = \"updi\"").unwrap());
+        for (overlay, field) in [
+            ("[shell]\nenabled = yes", "enabled"),
+            ("[shell]\nenabeld = false", "enabeld"),
+            ("[shell]\nenabled = false\ntransport = \"udpi\"", "transport"),
+            ("[board]\nmcu = \"ATmega4808\"", "transport"),
+            ("[board]\narch = \"avr\"", "transport"),
+        ] {
+            let mut invalid = cfg.clone();
+            invalid.apply_overlay(&RawConfig::parse_toml(overlay).unwrap());
+            assert!(matches!(
+                invalid.validate(),
+                Err(ConfigError::InvalidValue { section, key, .. })
+                    if section == "shell" && key == field
+            ), "{overlay}");
+        }
+    }
 
     #[test]
     fn overlay_merge_and_pin_conflict_detection() {

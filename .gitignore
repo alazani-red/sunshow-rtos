@@ -17,3 +17,6 @@ secrets.toml
 .DS_Store
 *.swp
 *~
+
+# UPDI 診断ツールの Python キャッシュ
+/tools/updi/__pycache__/
