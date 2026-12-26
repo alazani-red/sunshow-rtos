@@ -15,6 +15,7 @@ pub mod diag;
 pub mod io;
 pub mod ota;
 pub mod storage;
+pub mod updi;
 
 pub use crc::{Crc32Hasher, crc32_ieee};
 pub use diag::{write_kernel_diagnostics, write_u64_dec};

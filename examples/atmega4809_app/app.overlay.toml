@@ -5,3 +5,9 @@ max_tasks = 4
 max_timers = 4
 tickless_idle = true
 min_msp_stack_bytes = 96
+
+# UPDI 診断シェルを組み込む場合は enabled を true にして再ビルドする。
+# 有効時は時刻を TCB0 だけで計測し、上の tickless_idle 設定にかかわらず通常の Idle を使う。
+[shell]
+enabled = false
+transport = "updi"
