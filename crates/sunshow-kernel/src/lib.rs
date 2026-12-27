@@ -31,8 +31,8 @@ pub use ipc::{
 pub use ipc::syscall_wait_until_flag;
 pub use runtime::{
     ContainedFaultNotice, CriticalCell, DispatchedTask, FatalFaultHook, FaultResolution,
-    KernelCell, KernelRuntime, PendSvOutcome, TaskEntryFn, TaskWakeBinding, idle_task_entry,
-    prepare_arch_task_stack,
+    KernelCell, KernelRuntime, PendSvOutcome, PrivilegedKernelCell, TaskEntryFn, TaskWakeBinding,
+    idle_task_entry, prepare_arch_task_stack,
 };
 #[cfg(feature = "cortex-m")]
 pub use runtime::{

@@ -1,6 +1,7 @@
 //! `sunshow_kernel::runtime`: ハードウェア割り込み（`SysTick` / `PendSV` / `SVCall` / Fault、または他アーキテクチャのタイマ・トラップ）と
 //! 統合された真のプリエンプティブ実行ランタイム（`KernelRuntime` / `KernelCell`）および
 //! `async/await` Waker と OS スレッド起床を直結する [`TaskWakeBinding`]。
+//! 特権タスクと周期 tick だけを使う構成では [`PrivilegedKernelCell`] を選択できる。
 //!
 //! - 完全 `no-alloc`（ヒープ 0 バイト）・`panic!` 不使用
 //! - 特権タスクのゼロコスト実行と、選択的な非特権 MPU 隔離タスクの `SVC` システムコール／ハードウェアフォルト封じ込めを単一ランタイムで統治
@@ -45,6 +46,15 @@ use sunshow_arch::{
     Arch, ArchError, PortableAtomicBool, PortableAtomicU8, PrivilegeLevel, TaskStackInit,
     TicklessClock, default_task_exit_trap, scan_painted_stack_peak_used_bytes,
 };
+
+mod privileged;
+mod tasks;
+
+pub use privileged::PrivilegedKernelCell;
+use tasks::TaskRuntime;
+
+#[cfg(test)]
+mod privileged_tests;
 
 /// タスクエントリ関数の標準シグネチャ（発散関数 `fn() -> !`）。
 pub type TaskEntryFn = fn() -> !;
@@ -433,18 +443,14 @@ impl<A: Arch, T> CriticalCell<A, T> {
 
 /// スケジューラ・非同期タイマ・現在実行中タスク・`PSPLIM` 境界・FPU 状態・タスク別動的 MPU・システムコール境界検査を統合管理するランタイムエンジン。
 pub struct KernelRuntime<const MAX_TASKS: usize, const MAX_TIMERS: usize = DEFAULT_MAX_TIMERS> {
-    scheduler: Scheduler<MAX_TASKS>,
+    tasks: TaskRuntime<MAX_TASKS>,
     timers: TimerTable<MAX_TIMERS>,
-    active_on_cpu: Option<TaskId>,
-    idle_task: Option<TaskId>,
     pending_fault_notices: FixedChannel<ContainedFaultNotice, MAX_TASKS>,
     contained_fault_count: u32,
     tickless_suppressed_ticks: u64,
     tickless_sleep_entries: u32,
     #[cfg(feature = "mpu")]
     common_mpu_slots: TaskMpuSlots,
-    #[cfg(feature = "mpu")]
-    mpu_partition_active: bool,
     #[cfg(feature = "syscall")]
     ipc_endpoints: [Option<&'static dyn KernelIpcEndpoint>; DEFAULT_MAX_IPC_ENDPOINTS],
 }
@@ -460,18 +466,14 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> Default
 impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, MAX_TIMERS> {
     pub const fn new() -> Self {
         Self {
-            scheduler: Scheduler::new(),
+            tasks: TaskRuntime::new(),
             timers: TimerTable::new(),
-            active_on_cpu: None,
-            idle_task: None,
             pending_fault_notices: FixedChannel::new(),
             contained_fault_count: 0,
             tickless_suppressed_ticks: 0,
             tickless_sleep_entries: 0,
             #[cfg(feature = "mpu")]
             common_mpu_slots: TaskMpuSlots::empty(),
-            #[cfg(feature = "mpu")]
-            mpu_partition_active: false,
             #[cfg(feature = "syscall")]
             ipc_endpoints: [None; DEFAULT_MAX_IPC_ENDPOINTS],
         }
@@ -484,17 +486,17 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
 
     #[inline]
     pub const fn now_ticks(&self) -> u64 {
-        self.scheduler.now_ticks()
+        self.tasks.scheduler.now_ticks()
     }
 
     #[inline]
     pub const fn active_task(&self) -> Option<TaskId> {
-        self.active_on_cpu
+        self.tasks.active_on_cpu
     }
 
     #[inline]
     pub const fn idle_task(&self) -> Option<TaskId> {
-        self.idle_task
+        self.tasks.idle_task
     }
 
     #[inline]
@@ -504,12 +506,12 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
 
     #[inline]
     pub const fn scheduler(&self) -> &Scheduler<MAX_TASKS> {
-        &self.scheduler
+        &self.tasks.scheduler
     }
 
     #[inline]
     pub fn scheduler_mut(&mut self) -> &mut Scheduler<MAX_TASKS> {
-        &mut self.scheduler
+        &mut self.tasks.scheduler
     }
 
     #[inline]
@@ -526,7 +528,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
     #[cfg(feature = "mpu")]
     pub fn configure_mpu_partition(&mut self, common_slots: TaskMpuSlots) {
         self.common_mpu_slots = common_slots;
-        self.mpu_partition_active = true;
+        self.tasks.mpu_partition_active = true;
     }
 
     /// 単一プロファイル MPU 利用時などに、非特権タスクの `SVC` ポインタ境界検査基準となる共通スロットを登録する。
@@ -542,11 +544,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
         privilege: PrivilegeLevel,
         stack: impl Into<TaskStackInit>,
     ) -> Result<TaskId, KernelError> {
-        let id = self
-            .scheduler
-            .spawn_task_with_stack(priority, privilege, stack.into())?;
-        let _ = self.scheduler.mark_task_stack_painted(id, true);
-        Ok(id)
+        self.tasks.spawn_task(priority, privilege, stack.into())
     }
 
     /// タスク固有の動的 PMSAv8 MPU リージョン群（最大 4 領域：専用スタックアリーナ・専用 MMIO 等）を伴う
@@ -566,7 +564,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
         let stack = stack.into();
         let slots = TaskMpuSlots::from_regions(task_regions)
             .map_err(|_| KernelError::InvalidMpuConfig)?;
-        if self.mpu_partition_active && slots.overlaps_with(&self.common_mpu_slots) {
+        if self.tasks.mpu_partition_active && slots.overlaps_with(&self.common_mpu_slots) {
             return Err(KernelError::InvalidMpuConfig);
         }
         // 初期フレームおよび stack_limit までのスタック領域が RW 許可されていることを事前検証
@@ -583,13 +581,13 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
             return Err(KernelError::InvalidMpuConfig);
         }
 
-        let id = self.scheduler.spawn_task_with_stack_and_mpu(
+        let id = self.tasks.scheduler.spawn_task_with_stack_and_mpu(
             priority,
             PrivilegeLevel::Unprivileged,
             stack,
             Some(slots),
         )?;
-        let _ = self.scheduler.mark_task_stack_painted(id, true);
+        let _ = self.tasks.scheduler.mark_task_stack_painted(id, true);
         Ok(id)
     }
 
@@ -600,7 +598,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
     #[cfg(feature = "cortex-m")]
     #[inline]
     pub unsafe fn saved_task_pc(&self, id: TaskId) -> u32 {
-        if let Some(tcb) = self.scheduler.task(id) {
+        if let Some(tcb) = self.tasks.scheduler.task(id) {
             // SAFETY: 呼び出し元がサスペンド状態の退避スタック妥当性を保証し、fpu_active で正確にオフセットを選択する。
             unsafe { inspect_saved_task_pc_ext(tcb.stack_ptr, tcb.is_fpu_active()) }
         } else {
@@ -618,6 +616,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
         writable: bool,
     ) -> Result<(), KernelError> {
         let tcb = self
+            .tasks
             .scheduler
             .task(task_id)
             .ok_or(KernelError::InvalidTaskId)?;
@@ -642,7 +641,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
                             return Ok(());
                         }
                         Err(KernelError::MemoryAccessDenied)
-                    } else if self.mpu_partition_active {
+                    } else if self.tasks.mpu_partition_active {
                         // パーティション MPU 有効時に専用スロット未割当の非特権タスクは共通 RO 領域の読み取りのみ許可
                         if !writable && self.common_mpu_slots.allows_access(addr, len, false, false)
                         {
@@ -676,8 +675,9 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
         if (psp & 0x3) != 0 {
             return Err(KernelError::MemoryAccessDenied);
         }
-        let caller = self.active_on_cpu.ok_or(KernelError::InvalidTaskId)?;
+        let caller = self.tasks.active_on_cpu.ok_or(KernelError::InvalidTaskId)?;
         let tcb = self
+            .tasks
             .scheduler
             .task(caller)
             .ok_or(KernelError::InvalidTaskId)?;
@@ -705,14 +705,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
         &mut self,
         stack: impl Into<TaskStackInit>,
     ) -> Result<TaskId, KernelError> {
-        let id = self.scheduler.spawn_task_with_stack(
-            Priority(u8::MAX),
-            PrivilegeLevel::Privileged,
-            stack.into(),
-        )?;
-        let _ = self.scheduler.mark_task_stack_painted(id, true);
-        self.idle_task = Some(id);
-        Ok(id)
+        self.tasks.spawn_idle_task(stack.into())
     }
 
     /// システムタイマ割り込み（`SysTick`）で 1 tick 進め、プリエンプション要否を返す。
@@ -721,7 +714,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
     /// [`KernelCell::advance_ticks`] または [`Self::advance_ticks_and_collect_timers`] を使用する。
     #[inline]
     pub fn on_tick(&mut self) -> PreemptDecision {
-        self.scheduler.on_tick()
+        self.tasks.scheduler.on_tick()
     }
 
     /// 指定した `elapsed_ticks` 分だけ時刻を進め、タスク起床判定と期限到来済み非同期タイマの [`Waker`] 回収を行う。
@@ -730,21 +723,21 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
         elapsed_ticks: u64,
         expired_out: &mut [Option<Waker>; MAX_TIMERS],
     ) -> (PreemptDecision, usize) {
-        let decision = self.scheduler.advance_ticks(elapsed_ticks);
+        let decision = self.tasks.scheduler.advance_ticks(elapsed_ticks);
         let expired_count = self
             .timers
-            .collect_expired(self.scheduler.now_ticks(), expired_out);
+            .collect_expired(self.tasks.scheduler.now_ticks(), expired_out);
         (decision, expired_count)
     }
 
     /// Tickless Idle 省電力制御用：スレッドスリープおよび非同期タイマ（[`TimerTable`]）の双方を統合し、
     /// 次にシステムが起床すべき最短残り tick 数を返す。
     pub fn next_wake_ticks(&self) -> Option<u64> {
-        let sched_rem = self.scheduler.next_wake_ticks(self.idle_task);
+        let sched_rem = self.tasks.scheduler.next_wake_ticks(self.tasks.idle_task);
         let timer_rem = self
             .timers
             .next_due_tick()
-            .map(|due| due.saturating_sub(self.scheduler.now_ticks()));
+            .map(|due| due.saturating_sub(self.now_ticks()));
         match (sched_rem, timer_rem) {
             (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
             (Some(a), None) => Some(a),
@@ -770,74 +763,26 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
     /// 2. 健全なら `saved_psp` と `saved_fpu_active` を TCB に保存
     /// 3. 次実行タスクを選択し、非特権タスクへの遷移時のみ動的 MPU スロットを添付（特権タスクへは切替コストゼロ）
     pub fn on_pendsv_ext(&mut self, saved_psp: usize, saved_fpu_active: bool) -> PendSvOutcome {
-        if saved_psp != 0
-            && let Some(prev_id) = self.active_on_cpu
-            && let Some(prev_tcb) = self.scheduler.task(prev_id)
-            && !matches!(prev_tcb.state, TaskState::Faulted(_))
-        {
-            if prev_tcb.stack_limit != 0 && saved_psp < prev_tcb.stack_limit {
-                match self.report_task_fault(
-                    prev_id,
-                    FaultKind::StackOverflow,
-                    saved_psp as u32,
-                    0,
-                ) {
-                    Ok(FaultResolution::Contained(_)) => {
-                        // 非特権タスクのスタック下限超過はその場で隔離停止し、次の健全タスクへスイッチ継続
-                    }
-                    Ok(FaultResolution::Fatal(rec)) => {
-                        return PendSvOutcome::FatalStackOverflow(rec);
-                    }
-                    Err(_) => {
-                        return PendSvOutcome::FatalStackOverflow(CrashRecord::new(
-                            prev_id,
-                            FaultKind::StackOverflow,
-                            0,
-                        ));
-                    }
+        if let Some(prev_id) = self.tasks.save_previous(saved_psp, saved_fpu_active) {
+            match self.report_task_fault(prev_id, FaultKind::StackOverflow, saved_psp as u32, 0) {
+                Ok(FaultResolution::Contained(_)) => {
+                    // 非特権タスクを隔離後、次の健全なタスクへ切り替える。
                 }
-            } else {
-                let _ = self
-                    .scheduler
-                    .save_task_context(prev_id, saved_psp, saved_fpu_active);
+                Ok(FaultResolution::Fatal(rec)) => return PendSvOutcome::FatalStackOverflow(rec),
+                Err(_) => {
+                    return PendSvOutcome::FatalStackOverflow(CrashRecord::new(
+                        prev_id,
+                        FaultKind::StackOverflow,
+                        0,
+                    ));
+                }
             }
         }
 
-        let Some(next_id) = self.scheduler.select_next().or(self.idle_task) else {
-            return PendSvOutcome::NoRunnableTask;
-        };
-        let Some(tcb) = self.scheduler.task(next_id) else {
-            return PendSvOutcome::NoRunnableTask;
-        };
-        if matches!(tcb.state, TaskState::Faulted(_)) {
-            return PendSvOutcome::NoRunnableTask;
+        match self.tasks.dispatch() {
+            Some(task) => PendSvOutcome::Dispatched(task),
+            None => PendSvOutcome::NoRunnableTask,
         }
-
-        #[cfg(feature = "mpu")]
-        let mpu_slots = match tcb.privilege {
-            PrivilegeLevel::Privileged => None,
-            PrivilegeLevel::Unprivileged => {
-                if let Some(slots) = tcb.mpu_slots {
-                    Some(slots)
-                } else if self.mpu_partition_active {
-                    Some(TaskMpuSlots::empty())
-                } else {
-                    None
-                }
-            }
-        };
-
-        self.active_on_cpu = Some(next_id);
-        PendSvOutcome::Dispatched(DispatchedTask {
-            id: next_id,
-            stack_ptr: tcb.stack_ptr,
-            privilege: tcb.privilege,
-            stack_limit: tcb.stack_limit,
-            #[cfg(feature = "fpu")]
-            fpu_active: tcb.fpu_active,
-            #[cfg(feature = "mpu")]
-            mpu_slots,
-        })
     }
 
     /// `SVCall` 例外経由で要求されたシステムコール（2引数互換）を現在実行中タスクに対して処理する。
@@ -901,7 +846,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
         frame: SvcallFrame,
         waker_for_task: impl Fn(TaskId) -> Waker,
     ) -> (Result<PreemptDecision, KernelError>, Option<Waker>) {
-        let Some(caller) = self.active_on_cpu else {
+        let Some(caller) = self.tasks.active_on_cpu else {
             return (Err(KernelError::InvalidTaskId), None);
         };
         let Some(cmd) = SyscallNumber::from_raw(frame.id) else {
@@ -910,14 +855,16 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
 
         match cmd {
             SyscallNumber::SleepTicks => (
-                self.scheduler
+                self.tasks
+                    .scheduler
                     .sleep_task(caller, frame.arg0 as u64)
                     .map(|()| PreemptDecision::ContextSwitchNeeded),
                 None,
             ),
             SyscallNumber::YieldNow => (Ok(PreemptDecision::ContextSwitchNeeded), None),
             SyscallNumber::BlockCurrent => (
-                self.scheduler
+                self.tasks
+                    .scheduler
                     .block_task(caller)
                     .map(|()| PreemptDecision::ContextSwitchNeeded),
                 None,
@@ -932,7 +879,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
                 {
                     return (Err(e), None);
                 }
-                let ticks = self.scheduler.now_ticks();
+                let ticks = self.now_ticks();
                 // SAFETY: 呼び出し元タスクの RW 許可領域内かつ 4 バイト整列を確認済み。write_unaligned で ARMv6-M とも完全互換。
                 unsafe {
                     core::ptr::write_unaligned(out_addr as *mut u64, ticks);
@@ -980,7 +927,8 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
                     None
                 };
                 (
-                    self.scheduler
+                    self.tasks
+                        .scheduler
                         .consume_or_wait_ipc_notification(caller, already_signaled, timeout),
                     None,
                 )
@@ -1010,7 +958,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
                 }
                 // SAFETY: 呼び出し元タスクの RW 許可領域内かつ 4 バイト整列を確認済み。
                 let mut req = unsafe { core::ptr::read_unaligned(req_addr as *const SyscallTimerReq) };
-                let now = self.scheduler.now_ticks();
+                let now = self.now_ticks();
                 if req.is_absolute == 0 {
                     req.duration_or_deadline = now.saturating_add(req.duration_or_deadline);
                     req.is_absolute = 1;
@@ -1093,6 +1041,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
                             let raw_tok = unsafe { core::ptr::read_volatile(tok_addr as *const u32) };
                             let mut opt_tok = if raw_tok == 0 { None } else { Some(raw_tok) };
                             let prio = self
+                                .tasks
                                 .scheduler
                                 .task(caller)
                                 .map(|t| t.priority)
@@ -1145,6 +1094,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
                             let raw_tok = unsafe { core::ptr::read_volatile(tok_addr as *const u32) };
                             let mut opt_tok = if raw_tok == 0 { None } else { Some(raw_tok) };
                             let prio = self
+                                .tasks
                                 .scheduler
                                 .task(caller)
                                 .map(|t| t.priority)
@@ -1189,7 +1139,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
         fault_lr: u32,
         cfsr: u32,
     ) -> FaultResolution {
-        let Some(culprit) = self.active_on_cpu else {
+        let Some(culprit) = self.tasks.active_on_cpu else {
             return FaultResolution::Fatal(CrashRecord::with_details(
                 TaskId(u8::MAX),
                 kind,
@@ -1230,11 +1180,11 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
         fault_lr: u32,
         cfsr: u32,
     ) -> Result<FaultResolution, KernelError> {
-        let (action, record) = self.scheduler.report_fault_detailed(
+        let (action, record) = self.tasks.scheduler.report_fault_detailed(
             target, kind, fault_pc, fault_lr, fault_addr, cfsr,
         )?;
-        if self.active_on_cpu == Some(target) {
-            self.active_on_cpu = None;
+        if self.tasks.active_on_cpu == Some(target) {
+            self.tasks.active_on_cpu = None;
         }
         match action {
             FaultAction::TaskContained => {
@@ -1275,9 +1225,10 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
         fresh_stack: impl Into<TaskStackInit>,
     ) -> Result<PreemptDecision, KernelError> {
         let dec = self
+            .tasks
             .scheduler
             .restart_faulted_task_with_stack(id, fresh_stack.into())?;
-        let _ = self.scheduler.mark_task_stack_painted(id, true);
+        let _ = self.tasks.scheduler.mark_task_stack_painted(id, true);
         Ok(dec)
     }
 
@@ -1327,10 +1278,10 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
         let mut idle_ticks = 0u64;
 
         for idx in 0..MAX_TASKS {
-            let Some(tcb) = self.scheduler.task(TaskId(idx as u8)) else {
+            let Some(tcb) = self.tasks.scheduler.task(TaskId(idx as u8)) else {
                 continue;
             };
-            let is_idle = Some(tcb.id) == self.idle_task;
+            let is_idle = Some(tcb.id) == self.tasks.idle_task;
             if matches!(tcb.state, TaskState::Faulted(_)) {
                 faulted_count = faulted_count.saturating_add(1);
             }
@@ -1368,7 +1319,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
 
             #[cfg(feature = "mpu")]
             let has_mpu_isolation = tcb.mpu_slots.is_some()
-                || (tcb.privilege == PrivilegeLevel::Unprivileged && self.mpu_partition_active);
+                || (tcb.privilege == PrivilegeLevel::Unprivileged && self.tasks.mpu_partition_active);
             #[cfg(not(feature = "mpu"))]
             let has_mpu_isolation = false;
 
@@ -1400,7 +1351,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
         };
 
         let summary = KernelDiagSummary {
-            uptime_ticks: self.scheduler.now_ticks(),
+            uptime_ticks: self.now_ticks(),
             task_count: count as u8,
             faulted_task_count: faulted_count,
             contained_fault_total: self.contained_fault_count,
@@ -1703,6 +1654,7 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize>
         privilege: PrivilegeLevel,
         stack: impl Into<TaskStackInit>,
     ) -> Result<TaskId, KernelError> {
+        let stack = stack.into();
         self.with(|rt| rt.spawn_task(priority, privilege, stack))
     }
 
@@ -1714,6 +1666,7 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize>
         stack: impl Into<TaskStackInit>,
         task_regions: &[Armv8mIsolationRegion],
     ) -> Result<TaskId, KernelError> {
+        let stack = stack.into();
         self.with(|rt| rt.spawn_isolated_task(priority, stack, task_regions))
     }
 
@@ -1722,6 +1675,7 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize>
         &self,
         stack: impl Into<TaskStackInit>,
     ) -> Result<TaskId, KernelError> {
+        let stack = stack.into();
         self.with(|rt| rt.spawn_idle_task(stack))
     }
 
@@ -1741,14 +1695,7 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize>
             return;
         }
 
-        let switched = self.with(|rt| {
-            if let Some(curr) = rt.active_task() {
-                rt.scheduler_mut().sleep_task(curr, duration_ticks).is_ok()
-            } else {
-                false
-            }
-        });
-        if switched {
+        if self.with(|rt| rt.tasks.sleep_current(duration_ticks)) {
             A::pend_context_switch();
         }
     }
