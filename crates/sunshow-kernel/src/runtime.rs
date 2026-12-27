@@ -1556,15 +1556,21 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize>
 
     /// 指定した `elapsed_ticks` 分だけシステム時刻を進め、期限到来タスクおよび非同期 [`DelayFuture`] / [`TimeoutFuture`] を一括起床させる。
     pub fn advance_ticks(&self, elapsed_ticks: u64) {
-        let mut expired: [Option<Waker>; MAX_TIMERS] = [const { None }; MAX_TIMERS];
-        let (decision, count) =
-            self.with(|rt| rt.advance_ticks_and_collect_timers(elapsed_ticks, &mut expired));
+        self.advance_and_wake(elapsed_ticks, false);
+    }
 
-        // リエントラント借用を防ぐため、クリティカルセクション（`self.with`）を抜けた外側で Waker を起床させる
-        for slot in expired.iter_mut().take(count) {
-            if let Some(waker) = slot.take() {
-                waker.wake();
+    fn advance_and_wake(&self, elapsed_ticks: u64, tickless: bool) {
+        let mut expired: [Option<Waker>; MAX_TIMERS] = [const { None }; MAX_TIMERS];
+        let (decision, count) = self.with(|rt| {
+            if tickless {
+                rt.record_tickless_sleep(elapsed_ticks);
             }
+            rt.advance_ticks_and_collect_timers(elapsed_ticks, &mut expired)
+        });
+
+        // Waker からカーネルに再入できるよう、ランタイムの借用を解除してから起床する。
+        for waker in expired.iter_mut().take(count).filter_map(Option::take) {
+            waker.wake();
         }
         if decision == PreemptDecision::ContextSwitchNeeded {
             A::pend_context_switch();
@@ -1635,19 +1641,8 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize>
         };
 
         if elapsed > 0 {
-            let mut expired: [Option<Waker>; MAX_TIMERS] = [const { None }; MAX_TIMERS];
-            let (decision, count) = self.with(|rt| {
-                rt.record_tickless_sleep(elapsed);
-                rt.advance_ticks_and_collect_timers(elapsed, &mut expired)
-            });
-            for slot in expired.iter_mut().take(count) {
-                if let Some(waker) = slot.take() {
-                    waker.wake();
-                }
-            }
-            if decision == PreemptDecision::ContextSwitchNeeded {
-                A::pend_context_switch();
-            }
+            // 時刻更新と起床は外部割り込みのマスクを戻す前に完了させる。
+            self.advance_and_wake(elapsed, true);
         }
 
         A::exit_wfi_critical(irq_state);
