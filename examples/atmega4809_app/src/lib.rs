@@ -360,10 +360,8 @@ pub mod bootstrap {
     #[cfg(all(feature = "bare-metal", target_arch = "avr"))]
     fn tcb0_tick_isr_handler() -> bool {
         let tcb0 = TCB0_BASE as *mut sunshow_avr_mega0::TcbRegs;
-        // SAFETY: `TCB0.INTFLAGS.CAPT` は Write-1-to-Clear。
-        unsafe {
-            core::ptr::write_volatile(&raw mut (*tcb0).intflags, 0x01);
-        }
+        // SAFETY: 初期化済みの TCB0 を担当する唯一の ISR。
+        unsafe { Mega0TcbTick::clear_interrupt_flag_at(tcb0) };
         sunshow_arch::avr::avr_enter_isr();
         KERNEL.on_tick();
         sunshow_arch::avr::avr_exit_isr_should_switch()

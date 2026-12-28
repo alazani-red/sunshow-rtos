@@ -6,6 +6,7 @@
 //! `sunshow-avr-mega0`: Microchip megaAVR 0-series（ATmega4809 等・DS40002016）向けの
 //! ゼロ外部依存レジスタレベル HAL ドライバ群。
 //!
+//! - **リセット (`RSTCTRL`)**：[`Mega0Reset`] による要因の取得・選択クリアとソフトウェアリセット要求
 //! - **クロック＆省電力 (`CLKCTRL` / `SLPCTRL`)**：`CPU.CCP` 保護書き込みによる 20/16 MHz メインクロック設定・`Idle`/`Standby` スリープ構成
 //! - **GPIO (`PORTA..PORTF`)**：型状態 [`Pin`] 所有権ムーブ＋`OUTSET`/`OUTCLR`/`OUTTGL` アトミック操作＋外部割り込み [`ExtiLineHw`]
 //! - **タイマ (`TCB0..3` / `RTC`)**：システムティック周期タイマ [`Mega0TcbTick`] および低消費電力 [`TicklessClock`] 実装 [`Mega0RtcTickless`]
@@ -24,6 +25,9 @@ pub mod adc;
 mod deadline;
 #[cfg(feature = "eeprom")]
 pub mod eeprom;
+mod reset;
+
+pub use reset::{Mega0Reset, ResetFlags};
 
 use core::marker::PhantomData;
 use core::ptr::{read_volatile, write_volatile};
@@ -38,6 +42,7 @@ use sunshow_hal::{
 // ATmega4809 ペリフェラルベースアドレス定義 (DS40002016 Table 7-1)
 // ============================================================================
 
+pub const RSTCTRL_BASE: usize = 0x0040;
 pub const SLPCTRL_BASE: usize = 0x0050;
 pub const CLKCTRL_BASE: usize = 0x0060;
 pub const WDT_BASE: usize = 0x0100;
@@ -501,6 +506,9 @@ pub struct Mega0TcbTick {
 }
 
 impl Mega0TcbTick {
+    /// 周期割り込みモードの `INTCTRL.CAPT` / `INTFLAGS.CAPT`。
+    pub const INT_CAPT: u8 = 1 << 0;
+
     /// 指定クロック周波数 `f_clk_per_hz` と目標ティック周波数 `tick_hz` から
     /// `(clkdiv2: bool, ccmp: u16)` を算出する（16-bit カウンタに収まらなければ `InvalidConfig`）。
     pub const fn compute_periodic_config(
@@ -541,8 +549,8 @@ impl Mega0TcbTick {
             write_volatile(&raw mut (*regs).ctrlb, 0x00); // Periodic Interrupt mode
             write_volatile(&raw mut (*regs).cnt, 0);
             write_volatile(&raw mut (*regs).ccmp, ccmp);
-            write_volatile(&raw mut (*regs).intflags, 0x01); // W1C CAPT
-            write_volatile(&raw mut (*regs).intctrl, 0x01); // Enable CAPT IRQ
+            Self::clear_interrupt_flag_at(regs);
+            write_volatile(&raw mut (*regs).intctrl, Self::INT_CAPT);
             write_volatile(&raw mut (*regs).ctrla, ctrla);
         }
         Ok(Self { regs })
@@ -551,8 +559,18 @@ impl Mega0TcbTick {
     /// TCB 周期割り込み ISR の先頭で呼び出し、`INTFLAGS.CAPT` をクリアする。
     #[inline]
     pub fn clear_interrupt_flag(&mut self) {
-        // SAFETY: `INTFLAGS.CAPT` は Write-1-to-Clear。
-        unsafe { write_volatile(&raw mut (*self.regs).intflags, 0x01) };
+        // SAFETY: init_at で取得したタイマを使用する。
+        unsafe { Self::clear_interrupt_flag_at(self.regs) };
+    }
+
+    /// タイマの所有者を直接参照できない ISR で `INTFLAGS.CAPT` をクリアする。
+    ///
+    /// # Safety
+    /// `regs` は有効な `TcbRegs` を指し、対象タイマの割り込み処理を直列化すること。
+    #[inline]
+    pub unsafe fn clear_interrupt_flag_at(regs: *mut TcbRegs) {
+        // SAFETY: INTFLAGS は W1C。CAPT のマスクのみを書き込む。
+        unsafe { write_volatile(&raw mut (*regs).intflags, Self::INT_CAPT) };
     }
 }
 
@@ -1352,6 +1370,25 @@ mod tests {
         assert_eq!(portf.pinctrl[6] & PINCTRL_ISC_MASK, PINCTRL_ISC_FALLING);
         unsafe { write_volatile(&raw mut portf.intflags, 1 << 6) };
         assert_eq!(sw.check_and_clear_pending(), (false, true));
+    }
+
+    #[test]
+    fn tcb_init_and_isr_write_only_capt_to_intflags() {
+        assert_eq!(TCB0_BASE + core::mem::offset_of!(TcbRegs, intflags), 0x0a86);
+        // SAFETY: TcbRegs の全フィールドは整数または整数配列。模擬レジスタのみ使用。
+        let mut regs: TcbRegs = unsafe { core::mem::zeroed() };
+        // SAFETY: 有効なローカル変数へ排他的に結線する。
+        let mut tick = unsafe { Mega0TcbTick::init_at(&raw mut regs, 20_000_000, 1000) }.unwrap();
+        assert_eq!(regs.intctrl, 1);
+        assert_eq!(regs.intflags, 1);
+        regs.intflags = 0xff;
+        tick.clear_interrupt_flag();
+        assert_eq!(regs.intflags, 1);
+        regs.intflags = 0xfe;
+        // SAFETY: 先の操作完了後に同じ模擬タイマで ISR のクリア経路を試す。
+        unsafe { Mega0TcbTick::clear_interrupt_flag_at(&raw mut regs) };
+        assert_eq!(regs.intflags, 1);
+        assert_eq!(regs.ccmp, 19_999);
     }
 
     #[test]
