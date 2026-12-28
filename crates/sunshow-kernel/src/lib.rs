@@ -3241,5 +3241,17 @@ mod tests {
         assert_eq!(WAIT_PLAIN_CALLED.load(Ordering::SeqCst), 0);
         assert_eq!(PEND_CALLS.load(Ordering::SeqCst), 1);
         assert!(PEND_CALLED_OUTSIDE.load(Ordering::SeqCst));
+
+        // 既に Ready なら待機せず、未使用のコールバックも割り込みマスク復元後に破棄する。
+        struct SleepGuard;
+        impl Drop for SleepGuard {
+            fn drop(&mut self) {
+                assert!(!IN_WFI_CRITICAL.load(Ordering::SeqCst));
+            }
+        }
+        let guard = SleepGuard;
+        let elapsed = STRICT_KERNEL.step_tickless_idle_with(&mut clock, move |_| drop(guard));
+        assert_eq!(elapsed, 0);
+        assert_eq!(PEND_CALLS.load(Ordering::SeqCst), 2);
     }
 }

@@ -1721,14 +1721,28 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize, F: FaultStorage>
         on_sleep: impl FnOnce(&mut C),
     ) -> u64 {
         let irq_state = A::enter_wfi_critical();
+        // 待機不要なら、未使用のコールバックを割り込みマスク復元後まで保持する。
+        let (elapsed, need_switch, _unused_sleep) = self.tickless_idle_in_critical(clock, on_sleep);
+        A::exit_wfi_critical(irq_state);
+        if need_switch {
+            A::pend_context_switch();
+        }
+        elapsed
+    }
+
+    // AVR では WFI 区間の終了時に同期的にタスクを切り替える。
+    // 満了タイマーの作業領域と切替処理のスタックを重ねないようにする。
+    #[cfg_attr(target_arch = "avr", inline(never))]
+    #[cfg_attr(not(target_arch = "avr"), inline(always))]
+    fn tickless_idle_in_critical<C: TicklessClock, S: FnOnce(&mut C)>(
+        &self,
+        clock: &mut C,
+        on_sleep: S,
+    ) -> (u64, bool, Option<S>) {
         let next_wake = self.next_wake_ticks();
 
         let elapsed = match next_wake {
-            Some(0) => {
-                A::exit_wfi_critical(irq_state);
-                A::pend_context_switch();
-                return 0;
-            }
+            Some(0) => return (0, true, Some(on_sleep)),
             Some(1) => {
                 on_sleep(clock);
                 0
@@ -1769,11 +1783,7 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize, F: FaultStorage>
             need_switch = decision == PreemptDecision::ContextSwitchNeeded;
         }
 
-        A::exit_wfi_critical(irq_state);
-        if need_switch {
-            A::pend_context_switch();
-        }
-        elapsed
+        (elapsed, need_switch, None)
     }
 
     /// カーネル全体の診断サマリおよび全タスクのスタック水位・実行統計スナップショットを一括取得する。

@@ -111,8 +111,13 @@ impl AvrSwitchState {
     /// 割り込みハンドラ脱出時にネスト深度を減算し、最外周かつ遅延スイッチ要求があれば `true` を返す。
     #[inline]
     pub fn exit_isr_should_switch(&mut self) -> bool {
+        self.exit_isr(false)
+    }
+
+    #[inline]
+    fn exit_isr(&mut self, wfi_active: bool) -> bool {
         self.isr_depth = self.isr_depth.saturating_sub(1);
-        if self.isr_depth == 0 && self.switch_pending {
+        if !wfi_active && self.isr_depth == 0 && self.switch_pending {
             self.switch_pending = false;
             true
         } else {
@@ -172,12 +177,16 @@ pub fn avr_enter_isr() {
     });
 }
 
-/// ISR 脱出時に呼び出し、最外周かつ遅延コンテキストスイッチ要求が立っていれば `true` を返す。
+/// 最外周の ISR を抜ける時に、遅延コンテキストスイッチを実行するか返す。
+/// `sleep` を解除した ISR でも深度を戻し、切替要求は最外周の `exit_wfi_critical` まで残す。
 #[inline]
 pub fn avr_exit_isr_should_switch() -> bool {
     AvrArch::with_critical(|| {
         // SAFETY: クリティカルセクション内で排他アクセスする。
-        unsafe { (*GLOBAL_AVR_SWITCH.state.get()).exit_isr_should_switch() }
+        unsafe {
+            let wfi_active = *GLOBAL_AVR_SWITCH.wfi_depth.get() != 0;
+            (*GLOBAL_AVR_SWITCH.state.get()).exit_isr(wfi_active)
+        }
     })
 }
 
@@ -759,8 +768,11 @@ mod tests {
         YIELD_CALLS.store(0, Ordering::SeqCst);
         set_avr_yield_hook(Some(test_yield));
 
+        // sei; sleep; cli の sleep を解除した ISR が切替を要求しても、Idle へ戻す。
         let saved = AvrArch::enter_wfi_critical();
+        avr_enter_isr();
         AvrArch::pend_context_switch();
+        assert!(!avr_exit_isr_should_switch());
         assert!(avr_is_switch_pending());
         assert_eq!(YIELD_CALLS.load(Ordering::SeqCst), 0);
 
@@ -773,6 +785,13 @@ mod tests {
 
         // 最外周の exit_wfi_critical 後に 1 回だけ実行されること
         AvrArch::exit_wfi_critical(saved);
+        assert!(!avr_is_switch_pending());
+        assert_eq!(YIELD_CALLS.load(Ordering::SeqCst), 1);
+
+        // WFI 区間外では従来どおり、最外周 ISR の復帰時に切り替える。
+        avr_enter_isr();
+        AvrArch::pend_context_switch();
+        assert!(avr_exit_isr_should_switch());
         assert!(!avr_is_switch_pending());
         assert_eq!(YIELD_CALLS.load(Ordering::SeqCst), 1);
 
