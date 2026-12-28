@@ -106,6 +106,7 @@ fn both_busy_flags_block_memory_access_and_writes() {
     for status in [1, 2, 3] {
         d.io.status = status;
         assert!(d.is_busy());
+        assert!(sunshow_hal::ByteEeprom::is_busy(&d));
         assert_eq!(d.read_byte(0), Err(Error::Busy));
         assert_eq!(d.read(0, &mut [0; 2]), Err(Error::Busy));
         assert_eq!(d.start_write_byte(10, 42, 0, 8), Err(Error::Busy));
@@ -155,9 +156,11 @@ fn timeout_across_wrap_cannot_cancel_or_reuse_busy_hardware() {
     assert_eq!(d.poll_write(3), Ok(Pending));
     assert_eq!(d.poll_write(4), Err(Error::Timeout));
     assert!(d.is_busy());
+    assert!(sunshow_hal::ByteEeprom::is_busy(&d));
     assert_eq!(d.read_byte(0), Err(Error::Busy));
     assert_eq!(d.start_write_byte(1, 2, 5, 6), Err(Error::Busy));
     d.io.complete();
+    assert!(!sunshow_hal::ByteEeprom::is_busy(&d));
     assert_eq!(d.poll_write(7), Err(Error::NoWrite));
     assert_eq!(d.read_byte(0), Ok(1));
     assert_eq!(d.io.starts, 1);
@@ -267,8 +270,101 @@ fn byte_eeprom_trait_read_write_and_error_mapping() {
     );
     assert!(ByteEeprom::is_busy(&d));
     d.io.complete();
+    // ハードウェアが完了しても、読戻しを検証するまでは次のバイトに進めない。
+    assert!(!d.is_busy());
+    assert!(ByteEeprom::is_busy(&d));
+    assert_eq!(ByteEeprom::read(&d, 4, &mut [0]), Err(HalError::BusBusy));
     assert_eq!(ByteEeprom::poll_write(&mut d, 2), Ok(Ready(())));
+    assert!(!ByteEeprom::is_busy(&d));
     let mut out = [0u8; 1];
     ByteEeprom::read(&d, 4, &mut out).unwrap();
     assert_eq!(out, [0x5A]);
+    assert_eq!(
+        ByteEeprom::start_write_byte(&mut d, 4, 0x5A, 3, 8),
+        Ok(Ready(()))
+    );
+    assert!(!ByteEeprom::is_busy(&d));
+}
+
+#[test]
+fn journal_recovers_after_each_byte_and_retries_from_persisted_data() {
+    use sunshow_journal::record::{Record, SLOT_BYTES, Value, interrupted, load};
+    use sunshow_journal::{EepromJournalStore, Progress, Store, Update};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Number(u8);
+    impl Value for Number {
+        const TAG: u8 = b'N';
+        fn encode(self) -> u8 {
+            self.0
+        }
+        fn decode(byte: u8) -> Option<Self> {
+            Some(Self(byte))
+        }
+    }
+
+    type Journal = EepromJournalStore<Mega0Eeprom, 2>;
+    fn reboot(bytes: [u8; CAPACITY]) -> Journal {
+        let mut d = device();
+        d.io.bytes = bytes;
+        Journal::new(d, 16, 10).unwrap()
+    }
+
+    // 0 は準備印、1..SLOT_BYTES は本文、SLOT_BYTES は確定印。
+    fn save(store: &mut Journal, value: u8, stop_after: Option<usize>) {
+        let mut update = Update::new(store, Number(value)).unwrap();
+        for step in 0..=SLOT_BYTES {
+            let now = step as u16 * 3;
+            if step == SLOT_BYTES {
+                assert_eq!(update.advance(store, now), Ok(Progress::Ready));
+                update.commit(store, now).unwrap();
+            } else {
+                assert_eq!(update.advance(store, now), Ok(Progress::Writing));
+            }
+            if store.is_busy() {
+                assert_eq!(store.poll_write(now + 1), Ok(Pending));
+                store.eeprom_mut().io.complete();
+                assert!(store.is_busy());
+                assert!(store.slots().is_none());
+            }
+            // 同値の確認後、または物理完了直後の読戻し検証前にリセットする。
+            if stop_after == Some(step) {
+                return;
+            }
+            if store.is_busy() {
+                assert_eq!(store.poll_write(now + 2), Ok(Ready(())));
+            }
+        }
+        assert_eq!(update.advance(store, (SLOT_BYTES as u16 + 1) * 3), Ok(Progress::Verified));
+    }
+
+    let mut initial = reboot([0xff; CAPACITY]);
+    save(&mut initial, 10, None);
+    save(&mut initial, 20, None);
+    for step in 0..=SLOT_BYTES {
+        let mut store = reboot(initial.eeprom().io.bytes);
+        save(&mut store, 30, Some(step));
+        let mut resumed = reboot(store.eeprom().io.bytes);
+        let slots = resumed.slots().unwrap();
+        let committed = step == SLOT_BYTES;
+        assert_eq!(interrupted(&slots), !committed);
+        let expected = if committed {
+            Record {
+                index: 0,
+                generation: 2,
+                value: Number(30),
+            }
+        } else {
+            Record {
+                index: 1,
+                generation: 1,
+                value: Number(20),
+            }
+        };
+        assert_eq!(load(&slots), Ok(Some(expected)));
+        save(&mut resumed, 40, None);
+        let latest = load::<Number, 2>(&resumed.slots().unwrap()).unwrap().unwrap();
+        assert_eq!(latest.generation, expected.generation + 1);
+        assert_eq!(latest.value, Number(40));
+    }
 }

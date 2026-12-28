@@ -103,6 +103,12 @@ impl<V: Value, const N: usize> Update<V, N> {
 }
 
 /// 任意の [`sunshow_hal::ByteEeprom`] 実装上に循環記録領域をマッピングする汎用 [`Store`] アダプタ。
+///
+/// [`Update::advance`] が [`Progress::Writing`] を返した後と [`Update::commit`] の成功後は
+/// [`Self::is_busy`] を確認する。同値で即時完了なら次へ進む。未検証なら false になるのを
+/// 待たずに [`Self::poll_write`] を呼び、`Pending` の間は次の処理周期で再度ポーリングする。
+/// `Ready(())` で次の [`Update::advance`] に進む。エラー時は更新を破棄し、物理動作の
+/// 終了後に [`Update::new`] で全記録を読み直す。
 pub struct EepromJournalStore<E, const N: usize> {
     eeprom: E,
     base_offset: usize,
