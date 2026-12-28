@@ -44,11 +44,14 @@
 | 操作 | 挙動 |
 | --- | --- |
 | `read_byte(offset)` / `read(offset, dest)` | 全範囲を先に検査する。長さ 0 の場合に限り offset 256 も可。Busy 中と未検証時は読み出さない |
-| `is_busy()` | STATUS の EEBUSY または FBUSY。false でも未検証の書き込みがあり得る |
+| `Mega0Eeprom::is_busy()` | STATUS の EEBUSY または FBUSY。false でも未検証の書き込みがあり得る |
+| `ByteEeprom::is_busy()` / `EepromJournalStore::is_busy()` | ハードウェアの Busy と未検証の書き込みを含む。`poll_write` による読戻し検証が必要 |
 | `start_write_byte(offset, value, now_ms, timeout_ms)` | 同値なら `Ready(())`、物理更新を開始したら `Pending` |
 | `poll_write(now_ms)` | Busy 中は `Pending`。解除後に WRERROR と読み戻しを検査し、成功時だけ `Ready(())` |
 | `write(offset, data, timeout_ms)` | 全体を検査し、借用スライスと所有者を保持する `Write` を返す。期限はバイトごと |
 | `Write::poll(now_ms)` / `position()` | 1 回で最大 1 バイトを開始、検証またはスキップ。未完了の先頭位置を参照できる。エラー時はその位置で停止し、再度呼んでも同じエラーを返す |
+
+[`EepromJournalStore`](../crates/sunshow-journal/src/lib.rs) では `Update::advance` が `Writing` を返した後と `Update::commit` の成功後に、ストアの `is_busy()` を確認する。true なら **false になるのを待たずに** `poll_write(now_ms)` を周期的に呼ぶ。未検証のバイトはポーリングするまで残る。`Ready(())` を受け取るか、同値で最初から false なら、次の `advance` へ進む。確定印の検証後、`advance` が `Verified` を返せば保存完了。
 
 Busy 中のメモリ読み出しは CPU を待たせる。起動直後から両 Busy を確認し、書き込み時は共用バッファの PBC、対象 1 バイトのストア、ERWP の発行のみを短い排他区間に収める。PBC は揮発性バッファだけを消去する（7 クロック）。前の内容との AND や他のバイトの巻き込みを防ぐ。EEPROM で ERWP の消去・書き込み対象になるのはロードしたバイトだけ。各コマンドで CPU.CCP に SPM キー 0x9D を出力し、直後の命令で NVMCTRL.CTRLA に書く。IOREG 用の 0xD8 は使用しない。ERWP の代表値 4 ms は最大時間ではない。発行後は割り込み状態を復元し、他の処理に戻る。
 
@@ -64,6 +67,6 @@ cargo test --locked --offline -p sunshow-avr-mega0 --features eeprom
 cargo test --locked --offline -p sunshow-avr-mega0 --all-features
 ```
 
-- [ADC 8 件](../crates/sunshow-avr-mega0/src/adc/tests.rs) は基準・電源・分周境界、比較器設定の保持、変換開始順、古いフラグ、未回収結果、複数入力、読み出し順、時刻の周回、再開と異常値を模擬した。
-- [EEPROM 9 件](../crates/sunshow-avr-mega0/src/eeprom/tests.rs) は全 256 B とページ境界、範囲外、同値、両 Busy、バッファ異常、書き込み失敗、検証不一致、タイムアウト、途中破棄とリセットを模擬した。
-- 既存 5 件を含め全 22 件がホストで成功。AVR 向けには両機能の個別・同時リンク、逆アセンブルで RESL → RESH と各 CCP → CTRLA の命令順を確認した。実機での入力精度、整定時間、割り込み遅延、保存、電源断、スタック最大使用量は未確認。
+- [ADC 9 件](../crates/sunshow-avr-mega0/src/adc/tests.rs) は基準・電源・分周境界、比較器設定の保持、変換開始順、古いフラグ、未回収結果、複数入力、読み出し順、時刻の周回、再開と異常値を模擬した。
+- [EEPROM 11 件](../crates/sunshow-avr-mega0/src/eeprom/tests.rs) は全 256 B とページ境界、範囲外、同値、両 Busy、バッファ異常、書き込み失敗、検証不一致、タイムアウト、途中破棄とリセットを模擬した。循環記録は準備印・本文・確定印の各バイト境界で再起動し、保存済みの内容だけで最新の確定値を読み出し、次の世代を保存できることを確認した。
+- 既存 5 件を含め全 25 件がホストで成功。AVR 向けには両機能の個別・同時リンク、逆アセンブルで RESL → RESH と各 CCP → CTRLA の命令順を確認した。実機での入力精度、整定時間、割り込み遅延、保存、電源断、スタック最大使用量は未確認。

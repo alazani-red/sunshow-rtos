@@ -72,6 +72,7 @@ impl Mega0Eeprom {
     }
 
     /// ハードウェアの状態のみ。完了判定と検証には [Self::poll_write] を使う。
+    /// [`sunshow_hal::ByteEeprom::is_busy`] は未検証の書き込みも含む。
     pub fn is_busy(&self) -> bool {
         self.io.status() & BUSY != 0
     }
@@ -251,7 +252,8 @@ impl sunshow_hal::ByteEeprom for Mega0Eeprom {
 
     #[inline]
     fn is_busy(&self) -> bool {
-        Mega0Eeprom::is_busy(self)
+        // 物理完了後も poll_write で検証するまでは読み出し・次の書き込みを受け付けない。
+        self.ensure_idle().is_err()
     }
 
     #[inline]

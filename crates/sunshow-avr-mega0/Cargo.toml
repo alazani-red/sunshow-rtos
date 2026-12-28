@@ -14,5 +14,8 @@ eeprom = []
 sunshow-arch = { path = "../sunshow-arch", default-features = false, features = ["avr"] }
 sunshow-hal = { path = "../sunshow-hal" }
 
+[dev-dependencies]
+sunshow-journal = { path = "../sunshow-journal" }
+
 [lints]
 workspace = true

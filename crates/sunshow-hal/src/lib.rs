@@ -709,6 +709,8 @@ pub trait ByteEeprom {
     fn capacity(&self) -> usize;
 
     /// ハードウェアまたは保留中の書き込み処理が進行中かを返す。
+    /// 物理完了後も未検証なら true。`Pending` を受けたら false になるのを待たずに
+    /// [`Self::poll_write`] を呼び、読戻し検証まで進める。
     fn is_busy(&self) -> bool;
 
     /// `offset` から `dest.len()` バイトを読み出す。
