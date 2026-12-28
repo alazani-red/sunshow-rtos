@@ -168,7 +168,7 @@ mod mqtt {
         ] {
             let mut m = Modem::new();
             configure(&mut m.driver, b"user", password).unwrap();
-            m.driver.start(Request::Connect).unwrap();
+            m.start_connect();
             assert_eq!(m.until("AT+QMTCONN="), expected);
             m.reply("OK");
             assert_eq!(m.driver.status().stage, Stage::Login);
@@ -197,8 +197,12 @@ mod mqtt {
             );
             assert_eq!(m.driver.tx_byte(), None);
         }
-        for req in [Request::Connect, Request::ConnectActive] {
-            m.driver.start(req).unwrap();
+        for after_reset in [false, true] {
+            if after_reset {
+                m.driver.start(Request::ConnectActive).unwrap();
+            } else {
+                m.start_connect();
+            }
             assert_eq!(
                 m.until("AT+QMTCONN="),
                 format!(
@@ -214,7 +218,7 @@ mod mqtt {
             m.driver.reset_transport();
         }
         m.configure(b"");
-        m.driver.start(Request::Connect).unwrap();
+        m.start_connect();
         let cmd = m.until("AT+QMTCONN=");
         assert_eq!(cmd, r#"AT+QMTCONN=0,"unit""#);
         m.answer(&cmd);
