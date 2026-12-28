@@ -424,6 +424,9 @@ pub mod bootstrap {
                     ram_kb: board::RAM_KB,
                     tick_hz: board::kernel_config::TICK_HZ,
                 };
+                #[cfg(sunshow_shell_diagnostics)]
+                shell.poll_with_kernel(&INFO, &KERNEL, || controller.state().led_on);
+                #[cfg(not(sunshow_shell_diagnostics))]
                 shell.poll(&INFO, || (KERNEL.now_ticks(), controller.state().led_on));
             }
             KERNEL.sleep_current(500);

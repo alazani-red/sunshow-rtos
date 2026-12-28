@@ -25,6 +25,7 @@ class Memory:
         self.alive = True
         self.writes = []
         self.reply = b"\x01\x00\x39"
+        self.replies = []
         self.link = pickit4._Mailbox(self, Mock())
 
     def memory_read(self, region, addr, size):
@@ -35,6 +36,8 @@ class Memory:
     def memory_write(self, region, addr, data):
         self.writes.append((addr - self.base, data))
         self.mem[addr:addr + len(data)] = data
+        if addr == self.base + 8 and self.replies:
+            self.reply = self.replies.pop(0)
         if addr == self.base + 8 and self.reply:
             self.mem[addr + 1:addr + 3] = data + bytes([len(self.reply)])
             self.mem[addr + 4:addr + 4 + len(self.reply)] = self.reply
@@ -131,7 +134,8 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(shell.main(), 0)
         complete = readline.set_completer.call_args.args[0]
         self.assertEqual(complete("sta", 0), "status")
-        self.assertIsNone(complete("sta", 1))
+        self.assertEqual(complete("sta", 1), "stack")
+        self.assertIsNone(complete("sta", 2))
         session.assert_not_called()
 
     def test_changed_header_stops_before_write(self):
@@ -151,3 +155,57 @@ class ShellTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 dap.hid_transfer(b"\x80\x11\0" + bytes([len(body)]) + body)
         dev.write.assert_not_called()
+
+    def test_diagnostic_summary_and_no_accounted_ticks(self):
+        term = shell.Terminal(self.m.link)
+        body = b"\x06\0" + struct.pack("<QIBBBBIQQ", 100, 1000, 1, 3, 1, 1, 6, 25, 75)
+        self.m.reply = frame(42, body)
+        self.assertEqual(term.command("cpu"),
+                         "cpu=25.0% busy_ticks=25 idle_ticks=75 idle=0.075s")
+        self.m.reply = frame(43, body)
+        self.assertEqual(term.command("fault"),
+                         "faulted=1 contained_total=6")
+        self.m.reply = frame(44, body[:-16] + bytes(16))
+        self.assertIn("led=on tasks=3 timers=1 faulted=1 cpu=n/a",
+                      term.command("status"))
+
+    def test_status_fallback_only_after_verified_rejection(self):
+        term = shell.Terminal(self.m.link)
+        old = b"\5\0" + struct.pack("<QIB", 7, 1000, 1)
+        self.m.replies = [frame(42, b"\6\1"), frame(43, old)]
+        self.assertIn("led=on", term.command("status"))
+        self.assertEqual([data[0] for addr, data in self.m.writes if addr == 12], [6, 5])
+        self.m.reply = frame(43, b"\6\1")
+        with self.assertRaises(ValueError):
+            term.command("status")
+        self.assertEqual(len(self.m.writes), 6)
+
+    def test_task_pages_and_stack_display(self):
+        term = shell.Terminal(self.m.link)
+        task = struct.pack("<BBBBBIIII", 2, 4, 3, 0, 3, 42, 1234, 128, 95)
+        idle = struct.pack("<BBBBBIIII", 4, 1, 255, 1, 0, 1, 0, 0, 0)
+        self.m.replies = [frame(42, b"\7\0\4" + task), frame(43, b"\7\0\0" + idle)]
+        self.assertEqual(term.command("ps").splitlines(), [
+            "id=2 state=faulted priority=3 dispatch=42 ticks=1234 fault=panic",
+            "id=4 (idle) state=running priority=255 dispatch=1 ticks=0",
+        ])
+        self.assertEqual(self.m.writes[0][1][:3], b"\7\1\0")
+        self.assertEqual(self.m.writes[2][1][:3], b"\7\1\4")
+        self.m.reply = frame(44, b"\7\0\0" + task)
+        self.assertEqual(term.command("stack"), "id=2 capacity=128B peak=95B free=33B")
+        self.m.reply = frame(45, b"\7\0\0" + task[:-4] + struct.pack("<I", 140))
+        self.assertIn("free=0B", term.command("stack"))
+
+    def test_invalid_diagnostic_responses(self):
+        row = struct.pack("<BBBBBIIII", 2, 1, 3, 0, 0, 42, 1234, 128, 95)
+        for page in (b"", b"\1", b"\0" + row[:-1], b"\0" + row * 2,
+                     b"\0\4" + row[1:], b"\0\0\5" + row[2:], b"\0\0\4" + row[2:]):
+            with self.subTest(page=page), self.assertRaises(ValueError):
+                m = Memory()
+                m.reply = frame(42, b"\7\0" + page)
+                shell.Terminal(m.link).command("ps")
+        for data in (bytes(36), bytes(35), struct.pack("<QIBBBBIQQ", 0, 1, 0, 0, 0, 1, 0, 0, 0)):
+            with self.assertRaises(ValueError):
+                shell.decode(42, 6, frame(42, b"\6\0" + data))
+        with self.assertRaises(shell.UnsupportedDiagnostics):
+            shell.decode(42, 6, frame(42, b"\6\1"))

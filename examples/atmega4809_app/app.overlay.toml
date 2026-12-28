@@ -11,3 +11,5 @@ min_msp_stack_bytes = 96
 [shell]
 enabled = false
 transport = "updi"
+# ps / stack / cpu / fault と status の詳細表示。シェル有効時のみ追加する。
+diagnostics = false
