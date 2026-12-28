@@ -106,3 +106,107 @@ fn reply_reserves_space_for_crc_and_refuses_truncation() {
         }
     }
 }
+
+fn stage_tasks(m: &mut Mailbox, seq: u8, start: u8) {
+    stage(m, seq, 7);
+    m.data[1] = 1;
+    m.data[2] = start;
+    m.data[31] = crc8(seq, &m.data[..31]);
+}
+
+#[test]
+fn kernel_diagnostics_page_tasks_and_preserve_fault_notifications() {
+    use sunshow_kernel::{
+        __arch::HostArch, FaultKind, KernelCell, Priority, PrivilegeLevel, TaskId, TaskStackInit,
+    };
+    let kernel = KernelCell::<HostArch, 6, 0>::new();
+    let mut stacks = [[sunshow_kernel::STACK_PAINT_CANARY_BYTE; 80]; 5];
+    for (i, stack) in stacks.iter_mut().enumerate() {
+        stack[48] = 0;
+        let limit = stack.as_ptr() as usize;
+        let init = TaskStackInit::new(limit + 64, limit, limit + 80);
+        if i == 4 {
+            kernel.spawn_idle_task(init).unwrap();
+        } else {
+            kernel
+                .spawn_task(Priority(2), PrivilegeLevel::Unprivileged, init)
+                .unwrap();
+        }
+    }
+    kernel.with(|rt| {
+        rt.on_context_switch(0);
+        rt.report_task_fault(TaskId(2), FaultKind::TaskPanic, 0, 0)
+            .unwrap();
+    });
+    kernel.advance_ticks(7);
+    let mut m = Mailbox::EMPTY;
+    // SAFETY: このテスト専用の領域を単一スレッドで交互に利用する。
+    let mut shell = unsafe { Server::attach(&raw mut m) };
+    stage(&mut m, 42, 6);
+    shell.poll_with_kernel(&INFO, &kernel, || true);
+    let response = answer(&m);
+    assert_eq!(response.len(), 38);
+    assert_eq!(&response[..2], &[6, OK]);
+    assert_eq!(&response[2..10], &7u64.to_le_bytes());
+    assert_eq!(&response[10..18], &[232, 3, 0, 0, 1, 5, 0, 1]);
+    assert_eq!(&response[18..22], &1u32.to_le_bytes());
+    assert_eq!(&response[22..30], &7u64.to_le_bytes());
+    assert_eq!(&response[30..], &0u64.to_le_bytes());
+    stage_tasks(&mut m, 43, 0);
+    shell.poll_with_kernel(&INFO, &kernel, || unreachable!());
+    let page = answer(&m);
+    assert_eq!(page.len(), 3 + 4 * 21);
+    assert_eq!(&page[..8], &[7, OK, 4, 0, 1, 2, 0, 0]);
+    assert_eq!(&page[8..12], &1u32.to_le_bytes());
+    assert_eq!(&page[12..16], &7u32.to_le_bytes());
+    assert_eq!(&page[16..20], &80u32.to_le_bytes());
+    assert_eq!(&page[20..24], &32u32.to_le_bytes());
+    assert_eq!(&page[45..50], &[2, 4, 2, 0, 3]);
+    stage_tasks(&mut m, 44, 4);
+    shell.poll_with_kernel(&INFO, &kernel, || unreachable!());
+    assert_eq!(answer(&m).len(), 24);
+    assert_eq!(&answer(&m)[..8], &[7, OK, 0, 4, 0, 255, 1, 0]);
+    assert_eq!(kernel.with(|rt| rt.pending_contained_faults()), 1);
+}
+
+#[test]
+fn diagnostic_commands_are_opt_in_and_validate_requests_before_sampling() {
+    use sunshow_kernel::{__arch::HostArch, PrivilegedKernelCell};
+    let kernel = PrivilegedKernelCell::<HostArch, 2, 1>::new();
+    let mut m = Mailbox::EMPTY;
+    // SAFETY: このテスト専用の領域を単一スレッドで交互に利用する。
+    let mut shell = unsafe { Server::attach(&raw mut m) };
+    for op in [6, 7] {
+        stage(&mut m, op, op);
+        shell.poll(&INFO, || unreachable!());
+        assert_eq!(answer(&m), &[op, INVALID]);
+    }
+    for (seq, offset, bad) in [(8, 1, 0), (9, 2, 2), (10, 30, 1), (11, 31, 1)] {
+        stage_tasks(&mut m, seq, 0);
+        if offset == 31 {
+            m.data[31] ^= bad;
+        } else {
+            m.data[offset] = bad;
+            m.data[31] = crc8(seq, &m.data[..31]);
+        }
+        shell.poll_with_kernel(&INFO, &kernel, || unreachable!());
+        assert_eq!(answer(&m), &[7, INVALID]);
+    }
+    stage(&mut m, 12, 6);
+    m.data[31] ^= 1;
+    shell.poll_with_kernel(&INFO, &kernel, || unreachable!());
+    assert_eq!(answer(&m), &[6, INVALID]);
+    stage_tasks(&mut m, 13, 0);
+    shell.poll_with_kernel(&INFO, &kernel, || unreachable!());
+    assert_eq!(answer(&m), &[7, OK, 0]);
+    stage(&mut m, 14, 6);
+    shell.poll_with_kernel(&INFO, &kernel, || false);
+    assert_eq!(&answer(&m)[..2], &[6, OK]);
+    shell.poll_with_kernel(&INFO, &kernel, || unreachable!());
+    stage(&mut m, 15, 5);
+    shell.poll_with_kernel(&INFO, &kernel, || true);
+    assert_eq!(
+        answer(&m),
+        &[5, OK, 0, 0, 0, 0, 0, 0, 0, 0, 232, 3, 0, 0, 1]
+    );
+}

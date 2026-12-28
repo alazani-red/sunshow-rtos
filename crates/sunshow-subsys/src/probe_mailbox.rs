@@ -4,6 +4,8 @@
 //! [`Server::attach`] し、既存の周期処理から [`Server::poll`] を呼ぶ。
 //! 要求・応答は同じ領域を交互に使う。通信仕様は `docs/avr_updi_shell.md` を参照。
 
+mod diagnostics;
+
 use crate::crc::crc8_smbus as crc8;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{Ordering, compiler_fence};
@@ -81,6 +83,10 @@ impl Server {
     /// 待機せずに最大 1 要求を処理する。時刻と LED の論理点灯指示は
     /// uptime / status の有効な要求が来た場合だけ取得する。
     pub fn poll(&mut self, info: &DeviceInfo<'_>, sample: impl FnOnce() -> (u64, bool)) {
+        self.poll_inner(|reply, seq, req| reply.answer(seq, req, info, sample));
+    }
+
+    fn poll_inner(&mut self, answer: impl FnOnce(&mut Reply, u8, &[u8; REQUEST])) {
         let m = self.mailbox;
         // SAFETY: attach の契約により m は有効で、ターゲット側はこのタスクだけが操作する。
         // ホストは本文を書いてから request を発行し、ack が一致するまで本文を再利用しない。
@@ -96,7 +102,7 @@ impl Server {
             let data = (&raw mut (*m).data).cast::<u8>();
             let req = read_volatile(data.cast::<[u8; REQUEST]>());
             let mut reply = Reply { data, len: 0, crc: seq };
-            reply.answer(seq, &req, info, sample);
+            answer(&mut reply, seq, &req);
             write_volatile(&raw mut (*m).length, reply.len);
             compiler_fence(Ordering::Release);
             write_volatile(ack, seq);
@@ -156,6 +162,11 @@ impl Reply {
             }
             _ => true, // ping
         };
+        self.finish(seq, op, fits);
+    }
+
+    #[inline(always)]
+    fn finish(&mut self, seq: u8, op: u8, fits: bool) {
         if !fits || usize::from(self.len) == RESPONSE {
             self.len = 0;
             self.crc = seq;

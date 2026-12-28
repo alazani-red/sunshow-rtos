@@ -9,7 +9,14 @@ import time
 from pickit4 import MAGIC, MAILBOX_SIZE, MAX_READ, SRAM_END, SRAM_START, session
 
 OPS = {"ping": 1, "version": 2, "board": 3, "uptime": 4, "status": 5}
-COMMANDS = (*OPS, "help", "exit", "quit")
+SUMMARY = 6
+TASKS = 7
+SUMMARY_ROW = struct.Struct("<QIBBBBIQQ")
+TASK_ROW = struct.Struct("<BBBBBIIII")
+STATES = ("ready", "running", "blocked", "sleeping", "faulted")
+FAULTS = ("none", "mpu", "stack-overflow", "panic", "watchdog", "hard", "bus", "usage")
+PAGE_SLOTS = 4
+COMMANDS = (*OPS, "ps", "stack", "cpu", "fault", "help", "exit", "quit")
 HELP = "  ".join(COMMANDS)
 
 
@@ -22,8 +29,9 @@ def crc8(seq, data):
     return crc
 
 
-def request(seq, op):
-    body = bytes([op]) + bytes(30)
+def request(seq, op, start=0):
+    body = (bytes([op, 1, start]) + bytes(28) if op == TASKS
+            else bytes([op]) + bytes(30))
     return body + bytes([crc8(seq, body)])
 
 
@@ -33,10 +41,16 @@ def text(data):
     return data.decode("ascii")
 
 
+class UnsupportedDiagnostics(RuntimeError):
+    """旧版または診断無効のサーバーが拡張要求を明示的に拒否した。"""
+
+
 def decode(seq, op, frame):
     if not 3 <= len(frame) <= 96 or frame[0] != op or crc8(seq, frame[:-1]) != frame[-1]:
         raise ValueError("応答の長さ、操作番号または CRC が不正です")
     result, data = frame[1], frame[2:-1]
+    if result == 1 and not data and op in (SUMMARY, TASKS):
+        raise UnsupportedDiagnostics("診断が未対応です。[shell] の diagnostics = true を確認してください")
     if result and not data and result in (1, 2):
         raise RuntimeError({1: "不正な要求です", 2: "応答が長すぎます"}[result])
     if result:
@@ -54,6 +68,22 @@ def decode(seq, op, frame):
         if hz:
             uptime = f"ticks={ticks} tick_hz={hz} uptime={ticks / hz:.3f}s"
             return uptime if op == 4 else uptime + (" led=on" if data[-1] else " led=off")
+    if op == SUMMARY and len(data) == SUMMARY_ROW.size:
+        ticks, hz, led, count, timers, faulted, contained, busy, idle = SUMMARY_ROW.unpack(data)
+        if hz and led in (0, 1) and faulted <= count:
+            total = busy + idle
+            cpu = f"{100 * busy / total:.1f}%" if total else "n/a"
+            return {
+                "status": (f"ticks={ticks} tick_hz={hz} uptime={ticks / hz:.3f}s "
+                           f"led={'on' if led else 'off'} tasks={count} timers={timers} "
+                           f"faulted={faulted} cpu={cpu}"),
+                "cpu": (f"cpu={cpu} busy_ticks={busy} idle_ticks={idle} "
+                        f"idle={idle / hz:.3f}s"),
+                "fault": f"faulted={faulted} contained_total={contained}",
+            }
+    if op == TASKS and data and len(data) <= 1 + PAGE_SLOTS * TASK_ROW.size:
+        if (len(data) - 1) % TASK_ROW.size == 0:
+            return data[0], list(TASK_ROW.iter_unpack(data[1:]))
     raise ValueError("応答本文が不正です")
 
 
@@ -92,12 +122,50 @@ class Terminal:
         return header[8:11]
 
     def command(self, name):
-        op = OPS[name]
+        if name in ("ps", "stack"):
+            return self.tasks(name)
+        if name in ("cpu", "fault", "status"):
+            try:
+                return self.exchange(SUMMARY)[name]
+            except UnsupportedDiagnostics:
+                # 形式 1 の明示的な拒否だけ旧 status に切り替える。通信異常時は再送しない。
+                if name != "status":
+                    raise
+        return self.exchange(OPS[name])
+
+    def tasks(self, name):
+        start = 0
+        lines = []
+        while True:
+            next_id, rows = self.exchange(TASKS, start)
+            if next_id and next_id != start + PAGE_SLOTS:
+                raise ValueError("不正な次ページのタスク ID です")
+            previous = start - 1
+            for task, state, priority, idle, fault, dispatch, ticks, capacity, peak in rows:
+                if not (previous < task < start + PAGE_SLOTS and state < len(STATES)
+                        and idle in (0, 1) and fault < len(FAULTS) and (state == 4) == bool(fault)):
+                    raise ValueError("不正なタスク情報です")
+                previous = task
+                prefix = f"id={task}" + (" (idle)" if idle else "")
+                if name == "ps":
+                    detail = f" fault={FAULTS[fault]}" if fault else ""
+                    lines.append(f"{prefix} state={STATES[state]} priority={priority} "
+                                 f"dispatch={dispatch} ticks={ticks}{detail}")
+                elif capacity:
+                    lines.append(f"{prefix} capacity={capacity}B peak={peak}B "
+                                 f"free={max(0, capacity - peak)}B")
+                else:
+                    lines.append(f"{prefix} stack=n/a")
+            if not next_id:
+                return "\n".join(lines) or "tasks=0"
+            start = next_id
+
+    def exchange(self, op, start=0):
         if self.header() != self.previous:
             raise RuntimeError("前回の応答からヘッダが変わりました")
         seq = self.previous[1] % 255 + 1
         data = self.base + 12
-        payload = request(seq, op)
+        payload = request(seq, op, start)
         self.link.write(data, payload)
         if self.link.read(data, 32) != payload or self.header() != self.previous:
             raise RuntimeError("要求の照合に失敗したため通知を中止しました")
@@ -113,7 +181,11 @@ class Terminal:
                                  for i in range(0, size, MAX_READ))
                 if self.header() != header:
                     raise RuntimeError("読み取り中に応答が変わりました")
-                reply = decode(seq, op, frame)
+                try:
+                    reply = decode(seq, op, frame)
+                except UnsupportedDiagnostics:
+                    self.previous = header
+                    raise
                 self.previous = header
                 return reply
             time.sleep(0.02)
@@ -164,14 +236,19 @@ def main():
                 break
             if line == "help":
                 print(HELP)
-            elif line not in OPS:
+            elif line not in COMMANDS:
                 print(f"使用可能なコマンド  {HELP}", file=sys.stderr)
                 if not sys.stdin.isatty():
                     return 2
             else:
                 if terminal is None:
                     terminal = Terminal(stack.enter_context(session()))
-                print(terminal.command(line), flush=True)
+                try:
+                    print(terminal.command(line), flush=True)
+                except UnsupportedDiagnostics as exc:
+                    if not sys.stdin.isatty() or args.command:
+                        raise
+                    print(exc, file=sys.stderr)
     return 0
 
 

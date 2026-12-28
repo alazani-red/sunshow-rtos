@@ -636,21 +636,71 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize, F: FaultStorage>
         })
     }
 
+    fn task_snapshot(
+        &self,
+        tcb: &crate::TaskControlBlock,
+        scan_stack: impl Fn(usize, usize) -> usize,
+    ) -> TaskDiagSnapshot {
+        let capacity = if tcb.stack_limit != 0 && tcb.stack_top > tcb.stack_limit {
+            (tcb.stack_top - tcb.stack_limit) as u32
+        } else {
+            0
+        };
+        let current_used = if tcb.stack_ptr != 0 && tcb.stack_top >= tcb.stack_ptr {
+            (tcb.stack_top - tcb.stack_ptr) as u32
+        } else {
+            0
+        };
+        let psp_peak = if tcb.min_stack_ptr != 0 && tcb.stack_top >= tcb.min_stack_ptr {
+            (tcb.stack_top - tcb.min_stack_ptr) as u32
+        } else {
+            current_used
+        };
+        let canary_peak = if tcb.stack_painted && capacity > 0 {
+            scan_stack(tcb.stack_limit, tcb.stack_top) as u32
+        } else {
+            0
+        };
+        let peak_used = if canary_peak >= psp_peak {
+            canary_peak
+        } else {
+            psp_peak
+        };
+
+        #[cfg(feature = "mpu")]
+        let has_mpu_isolation = tcb.mpu_slots.is_some()
+            || (tcb.privilege == PrivilegeLevel::Unprivileged && self.mpu_partition_active);
+        #[cfg(not(feature = "mpu"))]
+        let has_mpu_isolation = false;
+
+        TaskDiagSnapshot {
+            id: tcb.id,
+            base_priority: tcb.base_priority,
+            effective_priority: tcb.priority,
+            privilege: tcb.privilege,
+            has_mpu_isolation,
+            is_idle: Some(tcb.id) == self.idle_task,
+            state: tcb.state,
+            dispatch_count: tcb.dispatch_count,
+            run_ticks: tcb.run_ticks,
+            stack_capacity_bytes: capacity,
+            stack_current_bytes: current_used,
+            stack_peak_bytes: peak_used,
+        }
+    }
+
     fn collect_diagnostics_inner(
         &self,
-        out_tasks: &mut [Option<TaskDiagSnapshot>; MAX_TASKS],
+        out_tasks: &mut [Option<TaskDiagSnapshot>],
         scan_stack: impl Fn(usize, usize) -> usize,
     ) -> (KernelDiagSummary, usize) {
-        *out_tasks = [None; MAX_TASKS];
+        out_tasks.fill(None);
         let mut count = 0usize;
         let mut faulted_count = 0u8;
         let mut busy_ticks = 0u64;
         let mut idle_ticks = 0u64;
 
-        for idx in 0..MAX_TASKS {
-            let Some(tcb) = self.scheduler.task(TaskId(idx as u8)) else {
-                continue;
-            };
+        for tcb in self.scheduler.tasks.iter().flatten() {
             let is_idle = Some(tcb.id) == self.idle_task;
             if matches!(tcb.state, TaskState::Faulted(_)) {
                 faulted_count = faulted_count.saturating_add(1);
@@ -661,55 +711,11 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize, F: FaultStorage>
                 busy_ticks = busy_ticks.saturating_add(tcb.run_ticks as u64);
             }
 
-            let capacity = if tcb.stack_limit != 0 && tcb.stack_top > tcb.stack_limit {
-                (tcb.stack_top - tcb.stack_limit) as u32
-            } else {
-                0
-            };
-            let current_used = if tcb.stack_ptr != 0 && tcb.stack_top >= tcb.stack_ptr {
-                (tcb.stack_top - tcb.stack_ptr) as u32
-            } else {
-                0
-            };
-            let psp_peak = if tcb.min_stack_ptr != 0 && tcb.stack_top >= tcb.min_stack_ptr {
-                (tcb.stack_top - tcb.min_stack_ptr) as u32
-            } else {
-                current_used
-            };
-            let canary_peak = if tcb.stack_painted && capacity > 0 {
-                scan_stack(tcb.stack_limit, tcb.stack_top) as u32
-            } else {
-                0
-            };
-            let peak_used = if canary_peak >= psp_peak {
-                canary_peak
-            } else {
-                psp_peak
-            };
-
-            #[cfg(feature = "mpu")]
-            let has_mpu_isolation = tcb.mpu_slots.is_some()
-                || (tcb.privilege == PrivilegeLevel::Unprivileged && self.mpu_partition_active);
-            #[cfg(not(feature = "mpu"))]
-            let has_mpu_isolation = false;
-
+            // 集計だけを要求された場合はスタックを走査しない。
             if let Some(dst) = out_tasks.get_mut(count) {
-                *dst = Some(TaskDiagSnapshot {
-                    id: tcb.id,
-                    base_priority: tcb.base_priority,
-                    effective_priority: tcb.priority,
-                    privilege: tcb.privilege,
-                    has_mpu_isolation,
-                    is_idle,
-                    state: tcb.state,
-                    dispatch_count: tcb.dispatch_count,
-                    run_ticks: tcb.run_ticks,
-                    stack_capacity_bytes: capacity,
-                    stack_current_bytes: current_used,
-                    stack_peak_bytes: peak_used,
-                });
-                count += 1;
+                *dst = Some(self.task_snapshot(tcb, &scan_stack));
             }
+            count += 1;
         }
 
         let total_accounted = busy_ticks.saturating_add(idle_ticks);
@@ -1784,6 +1790,23 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize, F: FaultStorage>
         }
 
         (elapsed, need_switch, None)
+    }
+
+    /// タスク配列を確保せず、スタックを走査せずに全体の統計だけを集計する。
+    pub fn diagnostics_summary(&self) -> KernelDiagSummary {
+        self.with_runtime(|rt| rt.collect_diagnostics_inner(&mut [], |_, _| 0).0)
+    }
+
+    /// 指定したタスクだけの診断情報を取得する。未登録の ID には `None` を返す。
+    /// スタック走査を含むクリティカルセクションは 1 タスク分に限定する。
+    pub fn task_diagnostics(&self, id: TaskId) -> Option<TaskDiagSnapshot> {
+        self.with_runtime(|rt| {
+            let tcb = rt.scheduler.tasks.get(usize::from(id.0))?.as_ref()?;
+            Some(rt.task_snapshot(tcb, |limit, top| {
+                // SAFETY: task_snapshot は登録済みのペイント済みスタックの有効範囲だけを渡す。
+                unsafe { A::scan_stack_peak_used(limit, top) }
+            }))
+        })
     }
 
     /// カーネル全体の診断サマリおよび全タスクのスタック水位・実行統計スナップショットを一括取得する。

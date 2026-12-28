@@ -2502,6 +2502,12 @@ mod tests {
 
         let mut snaps = [None; 4];
         let (summary, count) = DIAG_KERNEL.collect_diagnostics(&mut snaps);
+        assert_eq!(DIAG_KERNEL.diagnostics_summary(), summary);
+        for snapshot in snaps.iter().flatten() {
+            assert_eq!(DIAG_KERNEL.task_diagnostics(snapshot.id), Some(*snapshot));
+        }
+        assert_eq!(DIAG_KERNEL.task_diagnostics(TaskId(3)), None);
+        assert_eq!(DIAG_KERNEL.task_diagnostics(TaskId(u8::MAX)), None);
         assert_eq!(count, 3);
         assert_eq!(summary.uptime_ticks, 100);
         assert_eq!(summary.busy_ticks, 25);
