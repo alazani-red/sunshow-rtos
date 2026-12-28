@@ -88,6 +88,38 @@ fn sleep_switches_to_idle_and_restores_control_at_the_deadline() {
 }
 
 #[test]
+fn single_timer_wakes_control_on_periodic_tick_and_can_be_reused() {
+    use crate::TaskWakeBinding;
+    use core::pin::pin;
+    use core::task::Poll;
+
+    static KERNEL: PrivilegedKernelCell<HostArch, 2, 1> = PrivilegedKernelCell::new();
+    static WAKE: TaskWakeBinding<HostArch, 2, 1, ()> = TaskWakeBinding::new(&KERNEL);
+
+    let _ = HostArch::take_pended_switch();
+    let control = KERNEL.spawn_task(Priority(1), Privileged, stack(CONTROL)).unwrap();
+    let idle = KERNEL.spawn_idle_task(stack(IDLE)).unwrap();
+    WAKE.bind_task(control);
+    assert_eq!(KERNEL.on_context_switch(0, overflow).unwrap().id, control);
+
+    for _ in 0..2 {
+        WAKE.wake();
+        let mut delay = pin!(KERNEL.delay_ticks(2));
+        assert_eq!(WAKE.poll_if_woken(delay.as_mut()), Some(Poll::Pending));
+        WAKE.wait_until_woken(None);
+        assert!(HostArch::take_pended_switch());
+        assert_eq!(KERNEL.on_context_switch(CONTROL, overflow).unwrap().id, idle);
+        KERNEL.on_tick();
+        assert!(!HostArch::take_pended_switch());
+        assert!(!WAKE.take_woken());
+        KERNEL.on_tick();
+        assert!(HostArch::take_pended_switch());
+        assert_eq!(KERNEL.on_context_switch(IDLE, overflow).unwrap().id, control);
+        assert_eq!(WAKE.poll_if_woken(delay.as_mut()), Some(Poll::Ready(())));
+    }
+}
+
+#[test]
 fn control_overflow_is_fatal_even_when_switching_to_idle() {
     let kernel = running();
     kernel.sleep_current(5);

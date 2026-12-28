@@ -37,6 +37,14 @@
 - **RAM**：最小カーネル構成で **1〜2 KB 以下**
 - 最適化方針：`#![no_std]`、`opt-level = "z"`、Fat LTO、Cargo feature 分割、および `core::fmt`（重い文字列フォーマット処理）の排除により、未使用機能がバイナリに一切残らない設計を徹底する。
 
+`cargo xtask size`（`cargo xtask verify` でも実行）は、ARM の最小構成に ROM 8 KiB、静的 RAM 2 KiB の上限を適用する。
+対象は従来の `minimal_fw`（M0+ / M4F、Shell なし）と、`kernel_cell_fw`（M0+、通常版・特権限定版）。Shell・MPU 付き構成とサンプルアプリは参考値とする。
+
+`kernel_cell_fw` は制御と Idle の 2 タスク（各 256 B）、タイマー 1 枠、周期 tick による 2 tick の非同期待機を共通条件にする。
+障害隔離キューを持たない `PrivilegedKernelCell` の静的 RAM が `KernelCell` 未満であることも検査する。
+M0+ は既存の最小計測と同じ F401RE のリンク設定を使い、ARMv6-M 向けに生成したコードを比較する。
+計測対象はリンク済み ELF の ROM（text + data）と静的 RAM（data + bss）で、実行時のスタック最大使用量は含まない。
+
 ### 2.2 対応マイコンのスケーラビリティ
 | クラス | 代表ターゲット | CPU アーキテクチャ | 主な役割・検証内容 |
 | :--- | :--- | :--- | :--- |

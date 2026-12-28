@@ -410,6 +410,17 @@ fn cmd_size(allow_host_fallback: bool) -> Result<(), String> {
             "minimal_fw",
             &["board-nucleo-f401re"],
         )?;
+        let measure_cell = |feature| {
+            measure_arm_bin_footprint(
+                &root,
+                "thumbv6m-none-eabi",
+                "sunshow-minimal",
+                "kernel_cell_fw",
+                &["board-nucleo-f401re", feature],
+            )
+        };
+        let cell = measure_cell("cell-footprint")?;
+        let privileged = measure_cell("privileged-cell")?;
         let kernel_f401 = measure_arm_bin_footprint(
             &root,
             "thumbv7em-none-eabihf",
@@ -458,6 +469,8 @@ fn cmd_size(allow_host_fallback: bool) -> Result<(), String> {
         );
         let rows = [
             ("Minimal Kernel (Cortex-M0+, thumbv6m)", kernel_m0),
+            ("KernelCell (M0+, 2 tasks, 1 timer)", cell),
+            ("PrivilegedKernelCell (M0+, 2 tasks, 1 timer)", privileged),
             ("Minimal Kernel (F401RE, thumbv7em-hf)", kernel_f401),
             ("Kernel + Shell (F401RE, thumbv7em-hf)", with_shell_f401),
             ("Kernel + Shell + MPU (U5A5, thumbv8m.main)", with_shell_u5),
@@ -494,8 +507,18 @@ fn cmd_size(allow_host_fallback: bool) -> Result<(), String> {
         if logs_dir.is_dir() {
             let _ = fs::write(logs_dir.join("footprint_report.log"), &report);
         }
+        // 同じタスク・スタック・タイマー構成で、障害隔離キューを省く効果を実 ELF 上でも守る。
+        if privileged.ram_bytes() >= cell.ram_bytes() {
+            return Err(format!(
+                "Cortex-M0+ で PrivilegedKernelCell の静的 RAM ({} B) が KernelCell ({} B) 未満になっていません",
+                privileged.ram_bytes(),
+                cell.ram_bytes()
+            ));
+        }
         budget_checks = vec![
             ("Minimal Kernel (Cortex-M0+)", kernel_m0),
+            ("KernelCell (Cortex-M0+)", cell),
+            ("PrivilegedKernelCell (Cortex-M0+)", privileged),
             ("Minimal Kernel (Cortex-M4F)", kernel_f401),
         ];
     } else {
