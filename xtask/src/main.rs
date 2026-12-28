@@ -630,6 +630,17 @@ fn cmd_verify() -> Result<(), String> {
             ],
         ),
         (
+            "sunshow-drivers (bg95-session-only + auth + GNSS)",
+            &[
+                "test",
+                "-p",
+                "sunshow-drivers",
+                "--no-default-features",
+                "--features",
+                "bg95-session-only,bg95-apn-auth,bg95-mqtt-auth,bg95-gnss",
+            ],
+        ),
+        (
             "sunshow-drivers (all-features)",
             &["test", "-p", "sunshow-drivers", "--all-features"],
         ),

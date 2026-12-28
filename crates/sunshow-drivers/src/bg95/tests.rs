@@ -261,15 +261,20 @@ impl Modem {
     }
 
     #[cfg(feature = "bg95-mqtt")]
+    fn start_connect(&mut self) {
+        #[cfg(feature = "bg95-pdp-query")]
+        self.driver.start(Request::Connect).unwrap();
+        #[cfg(not(feature = "bg95-pdp-query"))]
+        self.driver.start_session(Request::ConnectActive).unwrap();
+    }
+
+    #[cfg(feature = "bg95-mqtt")]
     fn connect(&mut self) {
         #[cfg(feature = "bg95-mqtt-check")]
         self.configure(b"lab/probe");
         #[cfg(not(feature = "bg95-mqtt-check"))]
         self.configure(b"");
-        #[cfg(feature = "bg95-pdp-query")]
-        self.driver.start(Request::Connect).unwrap();
-        #[cfg(not(feature = "bg95-pdp-query"))]
-        self.driver.start_session(Request::ConnectActive).unwrap();
+        self.start_connect();
         self.finish();
         let s = self.driver.status();
         assert_eq!(s.error, None);
@@ -615,10 +620,7 @@ fn zombie_connection_without_puback_cannot_pass_check() {
 fn subscription_needs_matching_final_result_not_ok_or_old_notifications() {
     let mut m = Modem::new();
     m.configure(b"");
-    #[cfg(feature = "bg95-pdp-query")]
-    m.driver.start(Request::Connect).unwrap();
-    #[cfg(not(feature = "bg95-pdp-query"))]
-    m.driver.start_session(Request::ConnectActive).unwrap();
+    m.start_connect();
     let id = message_id(&m.until("AT+QMTSUB="));
     m.reply(&format!(
         "OK\r\n+QMTSUB: 0,{},0,0\r\n+QMTSUB: 1,{id},0,0",
@@ -639,10 +641,7 @@ fn subscription_needs_matching_final_result_not_ok_or_old_notifications() {
 fn refused_subscription_never_sets_subscribed() {
     let mut m = Modem::new();
     m.configure(b"");
-    #[cfg(feature = "bg95-pdp-query")]
-    m.driver.start(Request::Connect).unwrap();
-    #[cfg(not(feature = "bg95-pdp-query"))]
-    m.driver.start_session(Request::ConnectActive).unwrap();
+    m.start_connect();
     let id = message_id(&m.until("AT+QMTSUB="));
     m.reply(&format!("OK\r\n+QMTSUB: 0,{id},0,128"));
     m.finish();
@@ -713,7 +712,7 @@ fn no_probe_does_not_publish_or_resubscribe_without_permission() {
 fn explicit_subscription_is_a_round_trip_without_a_probe_publish() {
     let mut m = Modem::new();
     m.configure(b"");
-    m.driver.start(Request::Connect).unwrap();
+    m.start_connect();
     m.finish();
     m.commands.clear();
     m.locate(Priority::Gnss);
@@ -2924,6 +2923,8 @@ fn manual_apn_keeps_its_exact_length_limit_and_wire_format() {
 fn session_connect_cannot_activate_and_diagnostic_qos_zero_still_works() {
     let mut m = Modem::new();
     m.configure(b"");
+    #[cfg(not(feature = "bg95-pdp-query"))]
+    assert_eq!(m.driver.start(Request::Connect), Err(Error::Argument));
     m.driver.start_session(Request::ConnectActive).unwrap();
     m.finish();
     assert!(m.driver.status().subscribed);
