@@ -679,6 +679,15 @@ fn cmd_verify() -> Result<(), String> {
         }
     }
 
+    let py_status = Command::new("python3")
+        .args(["-B", "-m", "unittest", "discover", "-s", "tools/updi"])
+        .current_dir(&root)
+        .status()
+        .map_err(|e| format!("`tools/updi` Python 単体テストの起動に失敗: {e}"))?;
+    if !py_status.success() {
+        return Err("`tools/updi` の Python 単体テストが失敗しました".into());
+    }
+
     println!("=== [4/5] 最小フットプリント (ROM/RAM) バジェット監視 ===");
     cmd_size(true)?;
 

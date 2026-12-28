@@ -417,6 +417,32 @@ mod tests {
     }
 
     #[test]
+    fn collect_expired_handles_zero_capacity_and_a_full_table() {
+        let waker = Waker::noop();
+        let mut disabled = TimerTable::<0>::new();
+        let mut token = None;
+        assert!(disabled.register_or_update(0, &mut token, 1, waker).is_some());
+        assert_eq!(token, None);
+        assert_eq!(disabled.collect_expired(1, &mut []), 0);
+
+        let mut timers = TimerTable::<4>::new();
+        let mut out = [const { None }; 4];
+        for i in 1..=4 {
+            let mut token = None;
+            assert!(timers.register_or_update(0, &mut token, i, waker).is_none());
+            // 登録済みのトークンで全枠を同一の期限に更新する。
+            assert!(timers.register_or_update(0, &mut token, 5, waker).is_none());
+            assert_eq!(token, Some(i as u32));
+        }
+        assert_eq!(timers.collect_expired(4, &mut out), 0);
+        assert!(out.iter().all(Option::is_none));
+        assert_eq!(timers.collect_expired(5, &mut out), 4);
+        assert!(timers.is_empty());
+        assert_eq!(timers.collect_expired(5, &mut out), 0);
+        assert!(out.iter().all(Option::is_some));
+    }
+
+    #[test]
     fn sparse_expirations_wake_once_in_slot_order_outside_critical_section() {
         // ホスト試験専用。コールバックの実行順を十進の各桁に記録する。
         struct Probe {

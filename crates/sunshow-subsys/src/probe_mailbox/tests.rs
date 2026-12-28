@@ -124,7 +124,7 @@ fn kernel_diagnostics_page_tasks_and_preserve_fault_notifications() {
     for (i, stack) in stacks.iter_mut().enumerate() {
         stack[48] = 0;
         let limit = stack.as_ptr() as usize;
-        let init = TaskStackInit::new(limit + 64, limit, limit + 80);
+        let init = TaskStackInit::new_painted(limit + 64, limit, limit + 80);
         if i == 4 {
             kernel.spawn_idle_task(init).unwrap();
         } else {

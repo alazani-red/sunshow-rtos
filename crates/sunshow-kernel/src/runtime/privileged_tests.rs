@@ -225,3 +225,116 @@ fn privileged_kernel_saves_ram_and_supports_unified_apis() {
     assert_eq!(summary.contained_fault_total, 0);
     assert_eq!(summary.tickless_suppressed_ticks, 10);
 }
+
+#[test]
+fn software_stack_canary_detects_transient_overflow_on_privileged_kernel() {
+    let _ = HostArch::take_pended_switch();
+    let kernel = PrivilegedKernelCell::<HostArch, 4, 4>::new();
+    let mut task_buf = [0u8; 256];
+    let mut idle_buf = [0u8; 128];
+    fn dummy_task() -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    let task_init =
+        crate::prepare_arch_task_stack::<HostArch>(&mut task_buf, dummy_task, 0).unwrap();
+    let idle_init =
+        crate::prepare_arch_task_stack::<HostArch>(&mut idle_buf, dummy_task, 0).unwrap();
+    let task_id = kernel.spawn_task(Priority(1), Privileged, task_init).unwrap();
+    let _idle_id = kernel.spawn_idle_task(idle_init).unwrap();
+    assert_eq!(kernel.on_context_switch(0, overflow).unwrap().id, task_id);
+
+    // 正常な下端カナリア状態では退避 SP が正常範囲ならスイッチ成功。
+    assert_eq!(
+        kernel
+            .on_context_switch(task_init.initial_sp, overflow)
+            .unwrap()
+            .id,
+        task_id
+    );
+
+    // 下端カナリアを汚してから SP を正常位置へ戻した場合（一過性オーバーフロー）を O(1) で検知。
+    unsafe {
+        core::ptr::write_volatile(task_init.stack_limit as *mut u8, 0x00);
+    }
+    expect_overflow(&kernel, task_init.initial_sp, task_id);
+}
+
+#[test]
+fn zero_timer_privileged_kernel_saves_ram_and_runs_sleep_and_tickless() {
+    use crate::KernelCell;
+    use core::future::Future;
+    use core::pin::pin;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::task::{Context, Poll, Waker};
+    use std::sync::Arc;
+    use std::task::Wake;
+    use sunshow_arch::TicklessClock;
+
+    assert!(
+        core::mem::size_of::<PrivilegedKernelCell<HostArch, 4, 0>>()
+            < core::mem::size_of::<PrivilegedKernelCell<HostArch, 4, 1>>()
+    );
+
+    struct MockClock(u64);
+    impl TicklessClock for MockClock {
+        fn max_suppress_ticks(&self) -> u64 {
+            100
+        }
+        fn arm_suppress_ticks(&mut self, max_ticks: u64) -> u64 {
+            max_ticks
+        }
+        fn complete_sleep_and_restore(&mut self) -> u64 {
+            self.0
+        }
+    }
+
+    let _ = HostArch::take_pended_switch();
+    let kernel = PrivilegedKernelCell::<HostArch, 4, 0>::new();
+    let work = kernel
+        .spawn_task(Priority(1), Privileged, stack(CONTROL))
+        .unwrap();
+    let idle = kernel.spawn_idle_task(stack(IDLE)).unwrap();
+    assert_eq!(kernel.on_context_switch(0, overflow).unwrap().id, work);
+
+    kernel.sleep_current(5);
+    assert!(HostArch::take_pended_switch());
+    assert_eq!(kernel.on_context_switch(CONTROL, overflow).unwrap().id, idle);
+
+    kernel.on_tick();
+    assert_eq!(kernel.now_ticks(), 1);
+    kernel.advance_ticks(2);
+    assert_eq!(kernel.now_ticks(), 3);
+    assert!(!HostArch::take_pended_switch());
+
+    let mut clock = MockClock(2);
+    assert_eq!(kernel.step_tickless_idle_with(&mut clock, |_| {}), 2);
+    assert_eq!(kernel.now_ticks(), 5);
+    assert!(HostArch::take_pended_switch());
+    assert_eq!(kernel.on_context_switch(IDLE, overflow).unwrap().id, work);
+
+    let mut snaps = [None; 4];
+    let (summary, count) = kernel.collect_diagnostics(&mut snaps);
+    assert_eq!(count, 2);
+    assert_eq!(summary.active_timers, 0);
+    assert_eq!(summary.uptime_ticks, 5);
+    assert_eq!(summary.tickless_suppressed_ticks, 2);
+
+    // `MAX_TIMERS = 0` の `KernelCell` で `DelayFuture` をポーリングしてもパニックせず即時再起床を返すこと。
+    struct CountWaker(AtomicUsize);
+    impl Wake for CountWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let counter = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&counter));
+    let mut cx = Context::from_waker(&waker);
+    let zero_cell = KernelCell::<HostArch, 2, 0>::new();
+    let mut delay = pin!(zero_cell.delay_ticks(3));
+    assert_eq!(delay.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+    zero_cell.advance_ticks(3);
+    assert_eq!(delay.as_mut().poll(&mut cx), Poll::Ready(()));
+}

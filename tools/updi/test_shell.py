@@ -209,3 +209,65 @@ class ShellTests(unittest.TestCase):
                 shell.decode(42, 6, frame(42, b"\6\0" + data))
         with self.assertRaises(shell.UnsupportedDiagnostics):
             shell.decode(42, 6, frame(42, b"\6\1"))
+
+
+class GenericMailboxTests(unittest.TestCase):
+    def test_cortex_m_sram_window_without_pickit4(self):
+        import mailbox
+
+        window = mailbox.MemoryWindow(0x2000_0000, 0x2000_0400, 64)
+        base = window.end - mailbox.MAILBOX_SIZE
+
+        class GenericLink:
+            def __init__(self):
+                self.mem = bytearray(window.end - window.start)
+                rel = base - window.start
+                self.mem[rel:rel + 12] = mailbox.MAGIC + bytes([0, 0, 0, 1])
+                self.bound = None
+                self.reply = frame(1, b"\x01\x00")
+
+            def read(self, addr, size):
+                self.assert_range(addr, size)
+                rel = addr - window.start
+                if addr == base and size == 12:
+                    self.mem[rel + 11] = (self.mem[rel + 11] + 1) % 256
+                return bytes(self.mem[rel:rel + size])
+
+            def bind(self, addr):
+                self.bound = addr
+
+            def write(self, addr, data):
+                rel = addr - window.start
+                self.mem[rel:rel + len(data)] = data
+                if addr == base + 8 and self.reply:
+                    self.mem[rel + 1:rel + 3] = data + bytes([len(self.reply)])
+                    self.mem[rel + 4:rel + 4 + len(self.reply)] = self.reply
+
+            def assert_range(self, addr, size):
+                if not (1 <= size <= window.max_read and window.start <= addr <= window.end - size):
+                    raise ValueError(f"out of range read: {addr:#x} size={size}")
+
+        link = GenericLink()
+        clock = Mock(monotonic=Mock(side_effect=range(500)))
+        term = mailbox.Terminal(link, window, clock=clock)
+        self.assertEqual(link.bound, base)
+        self.assertEqual(term.command("ping"), "PONG")
+
+        summary = b"\x06\0" + struct.pack("<QIBBBBIQQ", 50, 1000, 0, 2, 0, 0, 0, 10, 40)
+        link.reply = frame(2, summary)
+        self.assertEqual(
+            term.command("status"),
+            "ticks=50 tick_hz=1000 uptime=0.050s led=off tasks=2 timers=0 faulted=0 cpu=20.0%",
+        )
+
+        row = struct.pack("<BBBBBIIII", 0, 1, 2, 0, 0, 5, 10, 256, 64)
+        link.reply = frame(3, b"\7\0\0" + row)
+        self.assertEqual(
+            term.command("ps"),
+            "id=0 state=running priority=2 dispatch=5 ticks=10",
+        )
+        link.reply = frame(4, b"\7\0\0" + row)
+        self.assertEqual(
+            term.command("stack"),
+            "id=0 capacity=256B peak=64B free=192B",
+        )

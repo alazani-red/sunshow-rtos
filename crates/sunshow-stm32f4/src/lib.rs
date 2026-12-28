@@ -19,7 +19,7 @@ extern crate std;
 use sunshow_hal::{
     Alternate, AlternateOpenDrain, DigitalInput, DigitalOutput, ExtiEdge, ExtiLineHw, HalError,
     HardwareWatchdog, I2cBus, Input, NonBlockingSerialHw, NorFlash, OutputPushPull, Pin,
-    SerialPort, SpiBus, SpiMode,
+    ResetController, ResetReason, SerialPort, SpiBus, SpiMode,
 };
 
 /// STM32F401 リセット直後の内蔵高速発振器（HSI）クロック周波数（16 MHz）。
@@ -43,6 +43,116 @@ pub struct RccRegs {
     _res2: [u32; 2],     // 0x38..0x3C
     pub apb1enr: u32,    // 0x40
     pub apb2enr: u32,    // 0x44
+    _res3: [u32; 11],    // 0x48..0x70
+    pub csr: u32,        // 0x74 RCC clock control & status register
+}
+
+/// STM32F4 リセット制御（`RCC_CSR` + Cortex-M `SCB->AIRCR`）。
+pub struct F4Reset {
+    rcc: *mut RccRegs,
+    aircr: *mut u32,
+}
+
+impl F4Reset {
+    /// Cortex-M Application Interrupt and Reset Control Register (`SCB->AIRCR`)。
+    pub const SCB_AIRCR_ADDR: usize = 0xE000_ED0C;
+    /// `AIRCR` 書き込みキー（`0x05FA << 16`）。
+    pub const AIRCR_VECTKEY: u32 = 0x05FA << 16;
+    /// `AIRCR.SYSRESETREQ` (bit 2)。
+    pub const AIRCR_SYSRESETREQ: u32 = 1 << 2;
+    /// `AIRCR.PRIGROUP` (`bits[10:8]`) 保持マスク。
+    pub const AIRCR_PRIGROUP_MASK: u32 = 0x7 << 8;
+
+    /// `RCC_CSR.RMVF` (bit 24): リセット要因フラグ一括クリア。
+    pub const CSR_RMVF: u32 = 1 << 24;
+    /// `RCC_CSR.BORRSTF` (bit 25): Brown-out リセット。
+    pub const CSR_BORRSTF: u32 = 1 << 25;
+    /// `RCC_CSR.PINRSTF` (bit 26): 外部 NRST ピンリセット。
+    pub const CSR_PINRSTF: u32 = 1 << 26;
+    /// `RCC_CSR.PORRSTF` (bit 27): POR/PDR リセット。
+    pub const CSR_PORRSTF: u32 = 1 << 27;
+    /// `RCC_CSR.SFTRSTF` (bit 28): ソフトウェアリセット。
+    pub const CSR_SFTRSTF: u32 = 1 << 28;
+    /// `RCC_CSR.IWDGRSTF` (bit 29): 独立ウォッチドッグリセット。
+    pub const CSR_IWDGRSTF: u32 = 1 << 29;
+    /// `RCC_CSR.WWDGRSTF` (bit 30): ウィンドウウォッチドッグリセット。
+    pub const CSR_WWDGRSTF: u32 = 1 << 30;
+    /// `RCC_CSR.LPWRRSTF` (bit 31): 低消費電力管理リセット。
+    pub const CSR_LPWRRSTF: u32 = 1 << 31;
+
+    /// 実機 MMIO アドレスから [`F4Reset`] を構築する。
+    ///
+    /// # Safety
+    /// STM32F4 実機上で呼び出し、`RCC_CSR` および `SCB->AIRCR` へのアクセスを排他管理すること。
+    pub const unsafe fn from_hardware() -> Self {
+        Self {
+            rcc: RccRegs::BASE_ADDR as *mut RccRegs,
+            aircr: Self::SCB_AIRCR_ADDR as *mut u32,
+        }
+    }
+
+    /// テストや注入用に任意ポインタから [`F4Reset`] を構築する。
+    ///
+    /// # Safety
+    /// `rcc` と `aircr` は有効かつ整合したレジスタ記憶域を指していること。
+    pub const unsafe fn from_raw(rcc: *mut RccRegs, aircr: *mut u32) -> Self {
+        Self { rcc, aircr }
+    }
+
+    /// 生の `RCC_CSR` レジスタ値を読み出す。
+    #[inline]
+    pub fn raw_csr(&self) -> u32 {
+        // SAFETY: コンストラクタの契約により `self.rcc` は読み取り可能。
+        unsafe { core::ptr::read_volatile(&raw const (*self.rcc).csr) }
+    }
+}
+
+impl ResetController for F4Reset {
+    fn reset_reason(&self) -> ResetReason {
+        let csr = self.raw_csr();
+        let mut reason = ResetReason::NONE;
+        if (csr & Self::CSR_PORRSTF) != 0 {
+            reason |= ResetReason::POWER_ON;
+        }
+        if (csr & Self::CSR_BORRSTF) != 0 {
+            reason |= ResetReason::BROWN_OUT;
+        }
+        if (csr & Self::CSR_PINRSTF) != 0 {
+            reason |= ResetReason::EXTERNAL_PIN;
+        }
+        if (csr & (Self::CSR_IWDGRSTF | Self::CSR_WWDGRSTF)) != 0 {
+            reason |= ResetReason::WATCHDOG;
+        }
+        if (csr & Self::CSR_SFTRSTF) != 0 {
+            reason |= ResetReason::SOFTWARE;
+        }
+        if (csr & Self::CSR_LPWRRSTF) != 0 {
+            reason |= ResetReason::LOW_POWER;
+        }
+        reason
+    }
+
+    fn clear_reset_reason(&mut self) {
+        // SAFETY: コンストラクタの契約により `RCC_CSR` へ排他的に書き込み可能。下位 LSI ビット等を保持する。
+        unsafe {
+            let cur = core::ptr::read_volatile(&raw const (*self.rcc).csr);
+            core::ptr::write_volatile(&raw mut (*self.rcc).csr, cur | Self::CSR_RMVF);
+        }
+    }
+
+    fn request_software_reset(&mut self) {
+        // SAFETY: `PRIGROUP` を保持したまま `VECTKEY | SYSRESETREQ` を書き込む。
+        unsafe {
+            let cur = core::ptr::read_volatile(self.aircr);
+            let value =
+                Self::AIRCR_VECTKEY | (cur & Self::AIRCR_PRIGROUP_MASK) | Self::AIRCR_SYSRESETREQ;
+            #[cfg(target_arch = "arm")]
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            core::ptr::write_volatile(self.aircr, value);
+            #[cfg(target_arch = "arm")]
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        }
+    }
 }
 
 impl RccRegs {
@@ -1995,6 +2105,7 @@ mod tests {
         assert_eq!(offset_of!(RccRegs, ahb1enr), 0x30);
         assert_eq!(offset_of!(RccRegs, apb1enr), 0x40);
         assert_eq!(offset_of!(RccRegs, apb2enr), 0x44);
+        assert_eq!(offset_of!(RccRegs, csr), 0x74);
 
         assert_eq!(offset_of!(GpioRegs, moder), 0x00);
         assert_eq!(offset_of!(GpioRegs, pupdr), 0x0C);
@@ -2298,5 +2409,41 @@ mod tests {
         let mut out = [0u8; 8];
         flash.read(16_384, &mut out).unwrap();
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn f4_reset_controller_maps_csr_flags_preserves_lsi_and_sets_aircr() {
+        let mut rcc: RccRegs = unsafe { core::mem::zeroed() };
+        let mut aircr: u32 = 0x0000_0500; // PRIGROUP = 5
+        rcc.csr = 0x0000_0003 // LSION | LSIRDY
+            | F4Reset::CSR_BORRSTF
+            | F4Reset::CSR_PINRSTF
+            | F4Reset::CSR_PORRSTF
+            | F4Reset::CSR_SFTRSTF
+            | F4Reset::CSR_IWDGRSTF
+            | F4Reset::CSR_WWDGRSTF
+            | F4Reset::CSR_LPWRRSTF;
+
+        let mut reset = unsafe { F4Reset::from_raw(&raw mut rcc, &raw mut aircr) };
+        let ctl: &mut dyn ResetController = &mut reset;
+        let reason = ctl.reset_reason();
+        assert!(reason.contains(ResetReason::POWER_ON));
+        assert!(reason.contains(ResetReason::BROWN_OUT));
+        assert!(reason.contains(ResetReason::EXTERNAL_PIN));
+        assert!(reason.contains(ResetReason::WATCHDOG));
+        assert!(reason.contains(ResetReason::SOFTWARE));
+        assert!(reason.contains(ResetReason::LOW_POWER));
+        assert!(!reason.contains(ResetReason::DEBUG_PROBE));
+        assert!(!reason.contains(ResetReason::OPTION_BYTE));
+
+        ctl.clear_reset_reason();
+        assert_ne!(rcc.csr & F4Reset::CSR_RMVF, 0);
+        assert_eq!(rcc.csr & 0x0000_0003, 0x0000_0003);
+
+        ctl.request_software_reset();
+        assert_eq!(
+            aircr,
+            F4Reset::AIRCR_VECTKEY | 0x0000_0500 | F4Reset::AIRCR_SYSRESETREQ
+        );
     }
 }

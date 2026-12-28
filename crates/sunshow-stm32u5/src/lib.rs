@@ -18,7 +18,7 @@ extern crate std;
 use sunshow_hal::{
     Alternate, AlternateOpenDrain, DigitalInput, DigitalOutput, ExtiEdge, ExtiLineHw, HalError,
     HardwareWatchdog, I2cBus, Input, NonBlockingSerialHw, NorFlash, OutputPushPull, Pin,
-    SerialPort, SpiBus, SpiMode,
+    ResetController, ResetReason, SerialPort, SpiBus, SpiMode,
 };
 
 /// STM32U5 リセット時のデフォルト MSIS クロック周波数（4 MHz）。
@@ -43,6 +43,120 @@ pub struct U5RccRegs {
     pub ccipr1: u32,     // 0xE0 Peripherals independent clock config 1 (USART2SEL bits[3:2])
     pub ccipr2: u32,     // 0xE4
     pub ccipr3: u32,     // 0xE8 Peripherals independent clock config 3 (LPUART1SEL bits[2:0])
+    _pad3: u32,          // 0xEC
+    pub bdcr: u32,       // 0xF0 Backup domain control register
+    pub csr: u32,        // 0xF4 Control/status register
+}
+
+/// STM32U5 リセット制御（`RCC_CSR` + Cortex-M `SCB->AIRCR`）。
+///
+/// STM32U5（RM0456）では POR/PDR と BOR が `RCC_CSR.BORRSTF` (bit 27) に統合されている。
+pub struct U5Reset {
+    rcc: *mut U5RccRegs,
+    aircr: *mut u32,
+}
+
+impl U5Reset {
+    /// Cortex-M Application Interrupt and Reset Control Register (`SCB->AIRCR`)。
+    pub const SCB_AIRCR_ADDR: usize = 0xE000_ED0C;
+    /// `AIRCR` 書き込みキー（`0x05FA << 16`）。
+    pub const AIRCR_VECTKEY: u32 = 0x05FA << 16;
+    /// `AIRCR.SYSRESETREQ` (bit 2)。
+    pub const AIRCR_SYSRESETREQ: u32 = 1 << 2;
+    /// `AIRCR.PRIGROUP` (`bits[10:8]`) 保持マスク。
+    pub const AIRCR_PRIGROUP_MASK: u32 = 0x7 << 8;
+
+    /// `RCC_CSR.RMVF` (bit 23): リセット要因フラグ一括クリア。
+    pub const CSR_RMVF: u32 = 1 << 23;
+    /// `RCC_CSR.OBLRSTF` (bit 25): オプションバイトローダリセット。
+    pub const CSR_OBLRSTF: u32 = 1 << 25;
+    /// `RCC_CSR.PINRSTF` (bit 26): 外部 NRST ピンリセット。
+    pub const CSR_PINRSTF: u32 = 1 << 26;
+    /// `RCC_CSR.BORRSTF` (bit 27): BOR / POR / PDR 統合リセット。
+    pub const CSR_BORRSTF: u32 = 1 << 27;
+    /// `RCC_CSR.SFTRSTF` (bit 28): ソフトウェアリセット。
+    pub const CSR_SFTRSTF: u32 = 1 << 28;
+    /// `RCC_CSR.IWDGRSTF` (bit 29): 独立ウォッチドッグリセット。
+    pub const CSR_IWDGRSTF: u32 = 1 << 29;
+    /// `RCC_CSR.WWDGRSTF` (bit 30): ウィンドウウォッチドッグリセット。
+    pub const CSR_WWDGRSTF: u32 = 1 << 30;
+    /// `RCC_CSR.LPWRRSTF` (bit 31): 低消費電力管理リセット。
+    pub const CSR_LPWRRSTF: u32 = 1 << 31;
+
+    /// 実機 MMIO アドレスから [`U5Reset`] を構築する。
+    ///
+    /// # Safety
+    /// STM32U5 実機上で呼び出し、`RCC_CSR` および `SCB->AIRCR` へのアクセスを排他管理すること。
+    pub const unsafe fn from_hardware() -> Self {
+        Self {
+            rcc: U5RccRegs::BASE_ADDR as *mut U5RccRegs,
+            aircr: Self::SCB_AIRCR_ADDR as *mut u32,
+        }
+    }
+
+    /// テストや注入用に任意ポインタから [`U5Reset`] を構築する。
+    ///
+    /// # Safety
+    /// `rcc` と `aircr` は有効かつ整合したレジスタ記憶域を指していること。
+    pub const unsafe fn from_raw(rcc: *mut U5RccRegs, aircr: *mut u32) -> Self {
+        Self { rcc, aircr }
+    }
+
+    /// 生の `RCC_CSR` レジスタ値を読み出す。
+    #[inline]
+    pub fn raw_csr(&self) -> u32 {
+        // SAFETY: コンストラクタの契約により `self.rcc` は読み取り可能。
+        unsafe { core::ptr::read_volatile(&raw const (*self.rcc).csr) }
+    }
+}
+
+impl ResetController for U5Reset {
+    fn reset_reason(&self) -> ResetReason {
+        let csr = self.raw_csr();
+        let mut reason = ResetReason::NONE;
+        if (csr & Self::CSR_OBLRSTF) != 0 {
+            reason |= ResetReason::OPTION_BYTE;
+        }
+        if (csr & Self::CSR_PINRSTF) != 0 {
+            reason |= ResetReason::EXTERNAL_PIN;
+        }
+        // STM32U5 では POR/PDR/BOR が BORRSTF に統合されている。
+        if (csr & Self::CSR_BORRSTF) != 0 {
+            reason |= ResetReason::BROWN_OUT;
+        }
+        if (csr & Self::CSR_SFTRSTF) != 0 {
+            reason |= ResetReason::SOFTWARE;
+        }
+        if (csr & (Self::CSR_IWDGRSTF | Self::CSR_WWDGRSTF)) != 0 {
+            reason |= ResetReason::WATCHDOG;
+        }
+        if (csr & Self::CSR_LPWRRSTF) != 0 {
+            reason |= ResetReason::LOW_POWER;
+        }
+        reason
+    }
+
+    fn clear_reset_reason(&mut self) {
+        // SAFETY: コンストラクタの契約により `RCC_CSR` へ排他的に書き込み可能。下位 LSI ビット等を保持する。
+        unsafe {
+            let cur = core::ptr::read_volatile(&raw const (*self.rcc).csr);
+            core::ptr::write_volatile(&raw mut (*self.rcc).csr, cur | Self::CSR_RMVF);
+        }
+    }
+
+    fn request_software_reset(&mut self) {
+        // SAFETY: `PRIGROUP` を保持したまま `VECTKEY | SYSRESETREQ` を書き込む。
+        unsafe {
+            let cur = core::ptr::read_volatile(self.aircr);
+            let value =
+                Self::AIRCR_VECTKEY | (cur & Self::AIRCR_PRIGROUP_MASK) | Self::AIRCR_SYSRESETREQ;
+            #[cfg(target_arch = "arm")]
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+            core::ptr::write_volatile(self.aircr, value);
+            #[cfg(target_arch = "arm")]
+            core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        }
+    }
 }
 
 impl U5RccRegs {
@@ -1935,6 +2049,8 @@ mod tests {
         assert_eq!(offset_of!(U5RccRegs, apb3enr), 0xA8);
         assert_eq!(offset_of!(U5RccRegs, ccipr1), 0xE0);
         assert_eq!(offset_of!(U5RccRegs, ccipr3), 0xE8);
+        assert_eq!(offset_of!(U5RccRegs, bdcr), 0xF0);
+        assert_eq!(offset_of!(U5RccRegs, csr), 0xF4);
 
         assert_eq!(offset_of!(U5PwrRegs, svmcr), 0x10);
 
@@ -2217,6 +2333,42 @@ mod tests {
         assert_eq!(
             flash.write(16_384, &[0x00; 16]),
             Err(HalError::HardwareFault)
+        );
+    }
+
+    #[test]
+    fn u5_reset_controller_maps_csr_flags_preserves_lsi_and_sets_aircr() {
+        let mut rcc: U5RccRegs = unsafe { core::mem::zeroed() };
+        let mut aircr: u32 = 0x0000_0300; // PRIGROUP = 3
+        rcc.csr = 0x0000_0003 // LSION | LSIRDY
+            | U5Reset::CSR_OBLRSTF
+            | U5Reset::CSR_PINRSTF
+            | U5Reset::CSR_BORRSTF
+            | U5Reset::CSR_SFTRSTF
+            | U5Reset::CSR_IWDGRSTF
+            | U5Reset::CSR_WWDGRSTF
+            | U5Reset::CSR_LPWRRSTF;
+
+        let mut reset = unsafe { U5Reset::from_raw(&raw mut rcc, &raw mut aircr) };
+        let ctl: &mut dyn ResetController = &mut reset;
+        let reason = ctl.reset_reason();
+        assert!(reason.contains(ResetReason::OPTION_BYTE));
+        assert!(reason.contains(ResetReason::EXTERNAL_PIN));
+        assert!(reason.contains(ResetReason::BROWN_OUT));
+        assert!(reason.contains(ResetReason::SOFTWARE));
+        assert!(reason.contains(ResetReason::WATCHDOG));
+        assert!(reason.contains(ResetReason::LOW_POWER));
+        assert!(!reason.contains(ResetReason::POWER_ON));
+        assert!(!reason.contains(ResetReason::DEBUG_PROBE));
+
+        ctl.clear_reset_reason();
+        assert_ne!(rcc.csr & U5Reset::CSR_RMVF, 0);
+        assert_eq!(rcc.csr & 0x0000_0003, 0x0000_0003);
+
+        ctl.request_software_reset();
+        assert_eq!(
+            aircr,
+            U5Reset::AIRCR_VECTKEY | 0x0000_0300 | U5Reset::AIRCR_SYSRESETREQ
         );
     }
 }

@@ -4,11 +4,12 @@ import struct
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
+from mailbox import MAGIC, MAILBOX_SIZE, MemoryWindow
+
 SRAM_START = 0x2800
 SRAM_END = 0x4000  # exclusive
 MAX_READ = 40
-MAGIC = b"SUNSH\x01\x20\x60"
-MAILBOX_SIZE = 108
+ATMEGA4809_WINDOW = MemoryWindow(SRAM_START, SRAM_END, MAX_READ)
 
 # CMSIS-DAP の JTAGICE3 ハンドラ番号・命令・引数。接続と切断に必要なものだけを許可。
 _CONTROL = {
@@ -74,6 +75,8 @@ class _Dap:
 
 
 class _Mailbox:
+    window = ATMEGA4809_WINDOW
+
     def __init__(self, protocol, dap):
         self._avr = protocol
         self._dap = dap

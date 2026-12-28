@@ -3260,4 +3260,52 @@ mod tests {
         assert_eq!(elapsed, 0);
         assert_eq!(PEND_CALLS.load(Ordering::SeqCst), 2);
     }
+
+    #[test]
+    fn software_stack_canary_contains_unprivileged_and_halts_privileged() {
+        let kernel = KernelCell::<HostArch, 4, 2>::new();
+        let mut unpriv_buf = [0u8; 256];
+        let mut priv_buf = [0u8; 256];
+        let mut idle_buf = [0u8; 128];
+
+        let unpriv_init =
+            prepare_arch_task_stack::<HostArch>(&mut unpriv_buf, dummy_forever, 0).unwrap();
+        let priv_init =
+            prepare_arch_task_stack::<HostArch>(&mut priv_buf, dummy_forever, 0).unwrap();
+        let idle_init =
+            prepare_arch_task_stack::<HostArch>(&mut idle_buf, dummy_forever, 0).unwrap();
+
+        let unpriv_id = kernel
+            .spawn_task(Priority(1), PrivilegeLevel::Unprivileged, unpriv_init)
+            .unwrap();
+        let priv_id = kernel
+            .spawn_task(Priority(2), PrivilegeLevel::Privileged, priv_init)
+            .unwrap();
+        let _idle_id = kernel.spawn_idle_task(idle_init).unwrap();
+
+        // 非特権タスクの stack_limit カナリアを破壊した状態で正常 SP を返しても隔離停止し、次タスクへ継続。
+        let first = kernel.with(|rt| rt.on_pendsv_ext(0, false));
+        assert!(matches!(first, PendSvOutcome::Dispatched(t) if t.id == unpriv_id));
+        unsafe {
+            core::ptr::write_volatile(unpriv_init.stack_limit as *mut u8, 0x5A);
+        }
+        let next = kernel.with(|rt| rt.on_pendsv_ext(unpriv_init.initial_sp, false));
+        assert!(matches!(next, PendSvOutcome::Dispatched(t) if t.id == priv_id));
+        assert_eq!(
+            kernel.with(|rt| rt.scheduler().task(unpriv_id).unwrap().state),
+            TaskState::Faulted(FaultKind::StackOverflow)
+        );
+        assert!(kernel.with(|rt| rt.take_contained_fault()).is_some());
+
+        // 特権タスクの stack_limit カナリアを破壊した場合は FatalStackOverflow を返す。
+        unsafe {
+            core::ptr::write_volatile(priv_init.stack_limit as *mut u8, 0x00);
+        }
+        let fatal = kernel.with(|rt| rt.on_pendsv_ext(priv_init.initial_sp, false));
+        assert!(matches!(
+            fatal,
+            PendSvOutcome::FatalStackOverflow(rec)
+                if rec.task_id == priv_id.0 && rec.fault_kind == FaultKind::StackOverflow as u8
+        ));
+    }
 }

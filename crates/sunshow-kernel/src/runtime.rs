@@ -751,10 +751,11 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize, F: FaultStorage>
         if F::PRIVILEGED_ONLY && privilege != PrivilegeLevel::Privileged {
             return Err(KernelError::MemoryAccessDenied);
         }
+        let stack = stack.into();
         let id = self
             .scheduler
-            .spawn_task_with_stack(priority, privilege, stack.into())?;
-        let _ = self.scheduler.mark_task_stack_painted(id, true);
+            .spawn_task_with_stack(priority, privilege, stack)?;
+        let _ = self.scheduler.mark_task_stack_painted(id, stack.is_painted());
         Ok(id)
     }
 
@@ -788,8 +789,19 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize, F: FaultStorage>
             && let Some(prev_tcb) = self.scheduler.task(prev_id)
             && !matches!(prev_tcb.state, TaskState::Faulted(_))
         {
-            if prev_tcb.stack_limit != 0 && saved_psp < prev_tcb.stack_limit {
-                return Some(prev_id);
+            if prev_tcb.stack_limit != 0 {
+                if saved_psp < prev_tcb.stack_limit {
+                    return Some(prev_id);
+                }
+                if prev_tcb.stack_painted
+                    && prev_tcb.stack_top > prev_tcb.stack_limit
+                    // SAFETY: `stack_painted == true` は `init_task_stack` 等で実メモリ上の
+                    // `[stack_limit..stack_top)` が `STACK_PAINT_CANARY_BYTE` でペイント済みであることを保証する。
+                    && unsafe { core::ptr::read_volatile(prev_tcb.stack_limit as *const u8) }
+                        != sunshow_arch::STACK_PAINT_CANARY_BYTE
+                {
+                    return Some(prev_id);
+                }
             }
             let _ = self
                 .scheduler
@@ -899,7 +911,7 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
             stack,
             Some(slots),
         )?;
-        let _ = self.scheduler.mark_task_stack_painted(id, true);
+        let _ = self.scheduler.mark_task_stack_painted(id, stack.is_painted());
         Ok(id)
     }
 
@@ -1498,10 +1510,13 @@ impl<const MAX_TASKS: usize, const MAX_TIMERS: usize> KernelRuntime<MAX_TASKS, M
         id: TaskId,
         fresh_stack: impl Into<TaskStackInit>,
     ) -> Result<PreemptDecision, KernelError> {
+        let fresh_stack = fresh_stack.into();
         let dec = self
             .scheduler
-            .restart_faulted_task_with_stack(id, fresh_stack.into())?;
-        let _ = self.scheduler.mark_task_stack_painted(id, true);
+            .restart_faulted_task_with_stack(id, fresh_stack)?;
+        let _ = self
+            .scheduler
+            .mark_task_stack_painted(id, fresh_stack.is_painted());
         Ok(dec)
     }
 }
@@ -1510,6 +1525,13 @@ impl<A: Arch, const M: usize, const MAX_TIMERS: usize, F>
     CriticalCell<A, KernelRuntime<M, MAX_TIMERS, F>>
 {
     fn advance_ticks(&self, elapsed_ticks: u64) {
+        if MAX_TIMERS == 0 {
+            let decision = self.with(|rt| rt.scheduler.advance_ticks(elapsed_ticks));
+            if decision == PreemptDecision::ContextSwitchNeeded {
+                A::pend_context_switch();
+            }
+            return;
+        }
         let (decision, expired) = self.with(|rt| {
             let decision = rt.scheduler.advance_ticks(elapsed_ticks);
             (decision, rt.timers.take_due(rt.scheduler.now_ticks()))
@@ -1776,17 +1798,25 @@ impl<A: Arch, const MAX_TASKS: usize, const MAX_TIMERS: usize, F: FaultStorage>
 
         let mut need_switch = false;
         if elapsed > 0 {
-            let mut expired: [Option<Waker>; MAX_TIMERS] = [const { None }; MAX_TIMERS];
-            let (decision, count) = self.with_runtime(|rt| {
-                rt.record_tickless_sleep(elapsed);
-                rt.advance_ticks_and_collect_timers(elapsed, &mut expired)
-            });
-            for slot in expired.iter_mut().take(count) {
-                if let Some(waker) = slot.take() {
-                    waker.wake();
+            if MAX_TIMERS == 0 {
+                let decision = self.with_runtime(|rt| {
+                    rt.record_tickless_sleep(elapsed);
+                    rt.scheduler_mut().advance_ticks(elapsed)
+                });
+                need_switch = decision == PreemptDecision::ContextSwitchNeeded;
+            } else {
+                let mut expired: [Option<Waker>; MAX_TIMERS] = [const { None }; MAX_TIMERS];
+                let (decision, count) = self.with_runtime(|rt| {
+                    rt.record_tickless_sleep(elapsed);
+                    rt.advance_ticks_and_collect_timers(elapsed, &mut expired)
+                });
+                for slot in expired.iter_mut().take(count) {
+                    if let Some(waker) = slot.take() {
+                        waker.wake();
+                    }
                 }
+                need_switch = decision == PreemptDecision::ContextSwitchNeeded;
             }
-            need_switch = decision == PreemptDecision::ContextSwitchNeeded;
         }
 
         (elapsed, need_switch, None)

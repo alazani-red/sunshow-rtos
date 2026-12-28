@@ -8,7 +8,7 @@
 //! - **I2C**: [`I2cOperation`]、[`I2cBus`]、[`AsyncI2cBus`]
 //! - **Flash / Storage**: [`NorFlash`]、[`AsyncNorFlash`]、[`ByteEeprom`]、ゼロコスト境界保護 [`FlashPartition`]
 //! - **ADC**: 同期単発変換 [`AdcOneShot`]、非ブロッキング変換 [`NonBlockingAdc`]
-//! - **Watchdog & Power**: [`HardwareWatchdog`]、Tickless Idle 用 [`TicklessTimer`]
+//! - **Watchdog & Power & Reset**: [`HardwareWatchdog`]、Tickless Idle 用 [`TicklessTimer`]、[`ResetReason`]、[`ResetController`]
 
 #[cfg(test)]
 extern crate std;
@@ -729,6 +729,97 @@ pub trait ByteEeprom {
     fn poll_write(&mut self, now_ms: u16) -> Result<core::task::Poll<()>, HalError>;
 }
 
+/// アーキテクチャ非依存のリセット要因ビットフラグ。
+///
+/// 1 回のリセットで複数要因が同時記録される場合がある（例: 電源投入時の `POWER_ON | EXTERNAL_PIN`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(transparent)]
+pub struct ResetReason(u16);
+
+impl ResetReason {
+    /// リセット要因なし。
+    pub const NONE: Self = Self(0);
+    /// 電源投入／電源断（POR/PDR）リセット。
+    pub const POWER_ON: Self = Self(1 << 0);
+    /// 電圧低下（BOR）リセット。
+    pub const BROWN_OUT: Self = Self(1 << 1);
+    /// 外部リセットピン（NRST 等）リセット。
+    pub const EXTERNAL_PIN: Self = Self(1 << 2);
+    /// ウォッチドッグ（IWDG / WWDG / WDT）リセット。
+    pub const WATCHDOG: Self = Self(1 << 3);
+    /// ソフトウェア要求によるリセット。
+    pub const SOFTWARE: Self = Self(1 << 4);
+    /// デバッグプローブ（UPDI / SWD 等）経由のリセット。
+    pub const DEBUG_PROBE: Self = Self(1 << 5);
+    /// 低消費電力モード管理違反によるリセット。
+    pub const LOW_POWER: Self = Self(1 << 6);
+    /// オプションバイト再読み込み（OBL）によるリセット。
+    pub const OPTION_BYTE: Self = Self(1 << 7);
+
+    const DEFINED_MASK: u16 = 0x00FF;
+
+    /// 未定義ビットを切り捨てて [`ResetReason`] を生成する。
+    #[inline]
+    pub const fn from_bits_truncate(bits: u16) -> Self {
+        Self(bits & Self::DEFINED_MASK)
+    }
+
+    /// 生ビット表現を返す。
+    #[inline]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// 要因が 1 つも記録されていないかを返す。
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// `other` の全要因ビットが含まれているかを返す。
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// 2 つのリセット要因の論理和を返す。
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl core::ops::BitOr for ResetReason {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        self.union(rhs)
+    }
+}
+
+impl core::ops::BitOrAssign for ResetReason {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// マイコン共通のリセット要因取得・クリア・ソフトウェアリセット要求抽象トレイト。
+pub trait ResetController {
+    /// 未クリアのハードウェアリセット要因を非破壊で取得する。
+    fn reset_reason(&self) -> ResetReason;
+
+    /// ラッチされたハードウェアリセット要因フラグをクリアする。
+    fn clear_reset_reason(&mut self);
+
+    /// ソフトウェアリセットを要求する。
+    ///
+    /// 実機では直後にリセットが発生しうるため、必要な永続化処理は事前に完了させること。
+    /// ホスト模擬テストでレジスタ書き込みを検証できるよう返り値型は `()` とする。
+    fn request_software_reset(&mut self);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,5 +913,28 @@ mod tests {
         assert!(SpiMode::Mode3.cpol_high());
         assert!(SpiMode::Mode3.cpha_second_edge());
         assert!(!SpiMode::Mode0.cpol_high());
+    }
+
+    #[test]
+    fn reset_reason_bitflags_operations() {
+        assert!(ResetReason::NONE.is_empty());
+        assert_eq!(ResetReason::default(), ResetReason::NONE);
+        let truncated = ResetReason::from_bits_truncate(0xFF00 | ResetReason::WATCHDOG.bits());
+        assert_eq!(truncated, ResetReason::WATCHDOG);
+
+        let mut combined = ResetReason::POWER_ON | ResetReason::EXTERNAL_PIN;
+        assert!(!combined.is_empty());
+        assert!(combined.contains(ResetReason::POWER_ON));
+        assert!(combined.contains(ResetReason::EXTERNAL_PIN));
+        assert!(!combined.contains(ResetReason::SOFTWARE));
+
+        combined |= ResetReason::SOFTWARE;
+        assert!(combined.contains(ResetReason::POWER_ON.union(ResetReason::SOFTWARE)));
+        assert_eq!(
+            combined.bits(),
+            ResetReason::POWER_ON.bits()
+                | ResetReason::EXTERNAL_PIN.bits()
+                | ResetReason::SOFTWARE.bits()
+        );
     }
 }

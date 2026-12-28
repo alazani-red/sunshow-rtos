@@ -353,6 +353,8 @@ pub struct TaskStackInit {
     pub stack_limit: usize,
     /// タスクスタックの上端アドレス（スタック容量および使用量算出基準）。
     pub stack_top: usize,
+    /// `[stack_limit..stack_top)` が実メモリ上で [`STACK_PAINT_CANARY_BYTE`] によりペイント済みか。
+    painted: bool,
 }
 
 impl TaskStackInit {
@@ -362,7 +364,33 @@ impl TaskStackInit {
             initial_sp,
             stack_limit,
             stack_top,
+            painted: false,
         }
+    }
+
+    /// `[stack_limit..stack_top)` が実メモリ上で [`STACK_PAINT_CANARY_BYTE`] により
+    /// ペイント済みのタスクスタック構成を生成する。
+    #[inline]
+    pub const fn new_painted(initial_sp: usize, stack_limit: usize, stack_top: usize) -> Self {
+        Self {
+            initial_sp,
+            stack_limit,
+            stack_top,
+            painted: true,
+        }
+    }
+
+    /// ペイント済みフラグを上書きして返す。
+    #[inline]
+    pub const fn with_painted(mut self, painted: bool) -> Self {
+        self.painted = painted;
+        self
+    }
+
+    /// `[stack_limit..stack_top)` が実メモリ上でペイント済みかを返す。
+    #[inline]
+    pub const fn is_painted(&self) -> bool {
+        self.painted
     }
 
     /// 初期フレームサイズ（`stack_top - initial_sp` バイト）を返す。
@@ -391,11 +419,11 @@ impl CortexMStackInit {
     /// アーキテクチャ中立の [`TaskStackInit`] へ変換する。
     #[inline]
     pub const fn into_task_stack(self) -> TaskStackInit {
-        TaskStackInit {
-            initial_sp: self.initial_psp,
-            stack_limit: self.stack_limit,
-            stack_top: self.initial_psp.saturating_add(CORTEX_M_INITIAL_FRAME_BYTES),
-        }
+        TaskStackInit::new_painted(
+            self.initial_psp,
+            self.stack_limit,
+            self.initial_psp.saturating_add(CORTEX_M_INITIAL_FRAME_BYTES),
+        )
     }
 }
 
@@ -875,7 +903,7 @@ impl Arch for HostArch {
         for byte in &mut stack_bytes[frame_start_offset..frame_end_offset] {
             *byte = 0;
         }
-        Ok(TaskStackInit::new(initial_sp, stack_limit, stack_top))
+        Ok(TaskStackInit::new_painted(initial_sp, stack_limit, stack_top))
     }
 }
 
@@ -1148,6 +1176,9 @@ mod tests {
         let mut buf = [0xDDu8; 192];
         let init = HostArch::init_task_stack(&mut buf, 0x1000, 7, 0x2000, 16).unwrap();
         assert_eq!(init.initial_frame_bytes(), HostArch::INITIAL_FRAME_BYTES);
+        assert!(init.is_painted());
+        assert!(!TaskStackInit::new(0x100, 0x80, 0x140).is_painted());
+        assert!(TaskStackInit::new(0x100, 0x80, 0x140).with_painted(true).is_painted());
         assert_eq!(init.initial_sp & 0x7, 0);
         assert_eq!(init.stack_limit & 0x7, 0);
         assert!(init.stack_limit < init.initial_sp);
@@ -1255,6 +1286,8 @@ mod tests {
         assert_eq!(generic.initial_sp & 0x7, 0);
         assert_eq!(generic.stack_limit & 0x7, 0);
         assert_eq!(generic.initial_frame_bytes(), CORTEX_M_INITIAL_FRAME_BYTES);
+        assert!(generic.is_painted());
+        assert!(cushioned.into_task_stack().is_painted());
         // SAFETY: `generic` は `raw_bytes` 内の有効なペイント済み領域を指す。
         let generic_peak =
             unsafe { CortexMArch::scan_stack_peak_used(generic.stack_limit, generic.stack_top) };

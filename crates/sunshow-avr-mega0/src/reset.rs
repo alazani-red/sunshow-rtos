@@ -2,6 +2,7 @@
 
 use core::ptr::{read_volatile, write_volatile};
 use sunshow_arch::avr::write_ccp_protected;
+use sunshow_hal::{ResetController, ResetReason};
 
 use crate::RSTCTRL_BASE;
 
@@ -93,6 +94,40 @@ impl Mega0Reset {
     }
 }
 
+impl ResetController for Mega0Reset {
+    fn reset_reason(&self) -> ResetReason {
+        let flags = self.flags();
+        let mut reason = ResetReason::NONE;
+        if flags.contains(ResetFlags::PORF) {
+            reason |= ResetReason::POWER_ON;
+        }
+        if flags.contains(ResetFlags::BORF) {
+            reason |= ResetReason::BROWN_OUT;
+        }
+        if flags.contains(ResetFlags::EXTRF) {
+            reason |= ResetReason::EXTERNAL_PIN;
+        }
+        if flags.contains(ResetFlags::WDRF) {
+            reason |= ResetReason::WATCHDOG;
+        }
+        if flags.contains(ResetFlags::SWRF) {
+            reason |= ResetReason::SOFTWARE;
+        }
+        if flags.contains(ResetFlags::UPDIRF) {
+            reason |= ResetReason::DEBUG_PROBE;
+        }
+        reason
+    }
+
+    fn clear_reset_reason(&mut self) {
+        self.clear_flags(ResetFlags::ALL);
+    }
+
+    fn request_software_reset(&mut self) {
+        Mega0Reset::request_software_reset(self);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +186,31 @@ mod tests {
         reset.request_software_reset();
         assert_eq!(regs.swrr, 0x01);
         assert_eq!(regs.rstfr, 0x12);
+    }
+
+    #[test]
+    fn reset_controller_trait_maps_flags_clears_and_requests_reset() {
+        let mut regs = RstCtrlRegs {
+            rstfr: 0xC0 | ResetFlags::ALL.bits(),
+            swrr: 0,
+        };
+        let mut reset = Mega0Reset {
+            regs: &raw mut regs,
+        };
+        let ctl: &mut dyn ResetController = &mut reset;
+        let reason = ctl.reset_reason();
+        assert!(reason.contains(ResetReason::POWER_ON));
+        assert!(reason.contains(ResetReason::BROWN_OUT));
+        assert!(reason.contains(ResetReason::EXTERNAL_PIN));
+        assert!(reason.contains(ResetReason::WATCHDOG));
+        assert!(reason.contains(ResetReason::SOFTWARE));
+        assert!(reason.contains(ResetReason::DEBUG_PROBE));
+        assert!(!reason.contains(ResetReason::LOW_POWER));
+        assert!(!reason.contains(ResetReason::OPTION_BYTE));
+
+        ctl.clear_reset_reason();
+        assert_eq!(regs.rstfr, ResetFlags::ALL.bits());
+        ctl.request_software_reset();
+        assert_eq!(regs.swrr, 0x01);
     }
 }

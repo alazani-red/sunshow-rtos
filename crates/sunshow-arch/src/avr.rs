@@ -260,7 +260,7 @@ pub fn init_avr_mega0_stack_with_cushion(
     frame[33] = ((entry_word_addr >> 8) & 0xFF) as u8; // PC_H (RET/RETI が先に pop)
     frame[34] = (entry_word_addr & 0xFF) as u8; // PC_L (RET/RETI が次に pop)
 
-    Ok(TaskStackInit::new(initial_sp, stack_limit, stack_top))
+    Ok(TaskStackInit::new_painted(initial_sp, stack_limit, stack_top))
 }
 
 /// AVR コンテキスト退避済みスタックポインタ（`r31` の 1 バイト下）から復帰予定の 16-bit ワード `PC` を読み取る。
