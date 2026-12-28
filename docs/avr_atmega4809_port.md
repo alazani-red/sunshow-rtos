@@ -53,6 +53,33 @@ ATmega4809（`AVRxt`）には Cortex-M の `PendSV`・特権分離・MPU・ハ�
 > [!TIP]
 > AVR ではハードウェア割り込みが現在実行中タスクのスタックをそのまま消費します。スレッド数は **2〜3 本＋Idle** に抑え、UART・タイマ・センサ待機などの並行 I/O は `sunshow-kernel` の **`async/await` Executor（`TaskWakeBinding::poll_pair_if_woken` 等）** に相乗りさせる設計が最も省 RAM かつ安全です。
 
+### 2.3 リセット要因の取得とソフトウェアリセット
+
+[`Mega0Reset`](../crates/sunshow-avr-mega0/src/reset.rs) は `RSTCTRL` を排他所有します。ブートローダーが要因を消す場合、アプリケーションから読み出せるのは起動時に残っている要因だけです。複数のビットが同時に立つため、最後のリセット要因を一意に特定できるとは限りません。
+
+```rust
+use sunshow_avr_mega0::{Mega0Reset, ResetFlags};
+
+// SAFETY: ATmega4809 の初期化時に一度だけ取得し、他のタスク・ISR からは操作しない。
+let mut reset = unsafe { Mega0Reset::new() };
+let causes = reset.flags();
+if causes.contains(ResetFlags::WDRF) {
+    reset.clear_flags(ResetFlags::WDRF);
+}
+```
+
+- `flags()` は `RSTFR`（`0x0040`）の電源投入 `PORF`、電圧低下 `BORF`、外部 `EXTRF`、ウォッチドッグ `WDRF`、ソフトウェア `SWRF`、UPDI `UPDIRF` の各ビットを読み取ります。
+- `clear_flags()` は指定マスクだけを 1 回書き込みます。1 を書いたビットが消える W1C 方式です。複数の要因は `ResetFlags::PORF | ResetFlags::BORF` のように指定できます。取得した要因をすべて処理した後は `reset.clear_flags(causes)` でその分だけ消せます。
+- `request_software_reset()` は [アーキテクチャ層の保護書き込み](../crates/sunshow-arch/src/avr.rs) を使い、`CPU.CCP = 0xD8` の直後に `SWRR`（`0x0041`）の `SWRE` に 1 を書きます。要因の消去や完了待ちは行いません。必要な保存処理やフラグの整理を先に済ませ、要求後にも実行が続く場合の処理をアプリケーション側で決めてください。
+
+### 2.4 ADC 入力端子と周期タイマの割り込み
+
+`adc` feature では、ボードが所有する `Pin<PORT, NUM, Input>` を `unsafe { adc::configure_input_pin(pin) }` に渡せます。該当ビットの `DIRCLR` で入力に切り替え、`PINnCTRL` の `ISC` を `INPUT_DISABLE`、`PULLUPEN` を 0 にします。対象端子のデジタル入力と割り込み検出は使えなくなります。パッケージ上の AIN 対応確認、ADC チャネル選択、変換開始は呼び出し側で行います。
+
+周期タイマの所有者は `Mega0TcbTick::clear_interrupt_flag()`、所有者を参照できない ISR は [サンプルの TCB0 割り込み](../examples/atmega4809_app/src/lib.rs) と同じく `unsafe { Mega0TcbTick::clear_interrupt_flag_at(regs) }` を使用します。どちらも `INTFLAGS.CAPT` のみを W1C します。クリア操作が競合しないよう、担当する ISR を一つに決めてください。
+
+ホストテストでは模擬レジスタへの書き込み値を検査します。実機のリセット動作や電気的な入力状態の確認には、別途ハードウェア試験が必要です。
+
 ---
 
 ## 3. 実機ビルド＆UPDI 書き込み手順

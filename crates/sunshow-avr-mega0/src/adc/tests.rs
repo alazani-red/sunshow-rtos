@@ -309,3 +309,21 @@ fn non_blocking_adc_trait_drives_single_conversion() {
     assert_eq!(a.poll_conversion(11), Ok(Some(777)));
     let _ = sample_via_trait::<Mega0Adc>;
 }
+
+#[test]
+fn analog_pin_disables_digital_input_and_pullup_only_on_target() {
+    let mut port = PortRegs::zeroed();
+    port.pinctrl = [0x8b; 8]; // INVEN、PULLUPEN、FALLING
+    // SAFETY: ローカルの模擬 PORT を排他使用する。
+    unsafe { configure_input_pin_at(&raw mut port, 7) }.unwrap();
+    assert_eq!(port.dirclr, 0x80);
+    assert_eq!(port.pinctrl[..7], [0x8b; 7]);
+    assert_eq!(port.pinctrl[7], 0x84);
+    assert_eq!(port.intflags, 0);
+
+    // SAFETY: 番号の検証も同一の模擬 PORT で行う。
+    let invalid = unsafe { configure_input_pin_at(&raw mut port, 8) };
+    assert_eq!(invalid, Err(HalError::InvalidConfig));
+    assert_eq!(port.dirclr, 0x80);
+    assert_eq!(port.pinctrl[7], 0x84);
+}

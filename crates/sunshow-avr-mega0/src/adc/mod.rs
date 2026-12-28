@@ -1,15 +1,16 @@
 //! ATmega4809 ADC0。内部基準電圧、外部アナログ入力、10 bit 単発変換専用。
-//! PORT の設定と信号源に応じたサンプリング時間の決定は呼び出し側が担う。
+//! 入力端子の選択と信号源に応じたサンプリング時間の決定は呼び出し側が担う。
 
 mod registers;
 #[cfg(test)]
 mod tests;
 
 use crate::deadline::Deadline;
+use crate::{PINCTRL_ISC_MASK, PINCTRL_PULLUPEN, PortRegs, port_base_addr};
 use registers::Reg::*;
 #[cfg(not(test))]
 use registers::Registers;
-use sunshow_hal::HalError;
+use sunshow_hal::{HalError, Input, Pin};
 #[cfg(test)]
 use tests::Registers;
 
@@ -86,6 +87,36 @@ impl Config {
         }
         Ok(cap | self.prescaler as u8) // REFSEL = INTERNAL
     }
+}
+
+/// 選択した AIN 端子を入力にし、デジタル入力バッファとプルアップを無効にする。
+/// ADC0 の入力チャネルは変更しない。
+///
+/// # Safety
+/// ATmega4809 のパッケージと配線に合う AIN 端子を渡し、他の機能と共用しないこと。
+pub unsafe fn configure_input_pin<const PORT: char, const NUM: u8>(
+    _pin: Pin<PORT, NUM, Input>,
+) -> Result<(), HalError> {
+    let base = port_base_addr(PORT).ok_or(HalError::InvalidConfig)?;
+    // SAFETY: 呼び出し側が対象端子を所有し、PORT に対応する MMIO へ結線する。
+    unsafe { configure_input_pin_at(base as *mut PortRegs, NUM) }
+}
+
+/// # Safety
+/// `regs` は有効な PORT レジスタを指し、対象端子を排他所有すること。
+unsafe fn configure_input_pin_at(regs: *mut PortRegs, num: u8) -> Result<(), HalError> {
+    const ISC_INPUT_DISABLE: u8 = 0x04;
+    if num > 7 {
+        return Err(HalError::InvalidConfig);
+    }
+    // SAFETY: num は 0..=7。DIRCLR と対象 PINnCTRL の ISC / PULLUPEN だけを更新する。
+    unsafe {
+        core::ptr::write_volatile(&raw mut (*regs).dirclr, 1 << num);
+        let ctrl = &raw mut (*regs).pinctrl[num as usize];
+        let keep = core::ptr::read_volatile(ctrl) & !(PINCTRL_ISC_MASK | PINCTRL_PULLUPEN);
+        core::ptr::write_volatile(ctrl, keep | ISC_INPUT_DISABLE);
+    }
+    Ok(())
 }
 
 /// ADC0 の排他的な所有者。割り込み、イベント、連続変換は使用しない。
