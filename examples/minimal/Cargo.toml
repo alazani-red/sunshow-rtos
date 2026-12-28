@@ -5,12 +5,20 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
+default-run = "minimal_fw"
 description = "Minimal sunshow-rtos firmware target demonstrating TOML+Overlay codegen, hybrid scheduler, and footprint budget"
 
 [[bin]]
 name = "minimal_fw"
 path = "src/bin/minimal_fw.rs"
 required-features = ["bare-metal"]
+test = false
+bench = false
+
+[[bin]]
+name = "kernel_cell_fw"
+path = "src/bin/kernel_cell_fw.rs"
+required-features = ["bare-metal", "cell-footprint"]
 test = false
 bench = false
 
@@ -25,6 +33,9 @@ board-nucleo-u5a5zj-q = [
 ]
 shell = []
 bare-metal = []
+# xtask size 専用。通常版と特権限定版で同じ処理をリンクする。
+cell-footprint = []
+privileged-cell = ["cell-footprint"]
 
 [dependencies]
 sunshow-arch = { path = "../../crates/sunshow-arch" }
