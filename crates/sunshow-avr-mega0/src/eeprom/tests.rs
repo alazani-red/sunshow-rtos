@@ -249,3 +249,26 @@ fn reset_during_programming_does_not_resume_or_trust_unverified_bytes() {
     assert_eq!(&reboot.io.bytes[63..66], &[1, 0x91, 0xff]);
     assert_eq!(reboot.io.starts, 0);
 }
+
+#[test]
+fn byte_eeprom_trait_read_write_and_error_mapping() {
+    use sunshow_hal::{ByteEeprom, HalError};
+
+    let mut d = device();
+    assert_eq!(ByteEeprom::capacity(&d), CAPACITY);
+    assert!(!ByteEeprom::is_busy(&d));
+    assert_eq!(
+        ByteEeprom::start_write_byte(&mut d, CAPACITY, 0x12, 0, 8),
+        Err(HalError::InvalidConfig)
+    );
+    assert_eq!(
+        ByteEeprom::start_write_byte(&mut d, 4, 0x5A, 0, 8),
+        Ok(Pending)
+    );
+    assert!(ByteEeprom::is_busy(&d));
+    d.io.complete();
+    assert_eq!(ByteEeprom::poll_write(&mut d, 2), Ok(Ready(())));
+    let mut out = [0u8; 1];
+    ByteEeprom::read(&d, 4, &mut out).unwrap();
+    assert_eq!(out, [0x5A]);
+}

@@ -284,7 +284,7 @@ impl Command {
             Register => b"+CEREG?",
             Attach => b"+CGATT?",
             Signal => b"+CSQ",
-            #[cfg(bg95_pdp_query)]
+            #[cfg(feature = "bg95-pdp-query")]
             Pdp => b"+QIACT?",
             Activate => b"+QIACT=1",
             Deactivate => b"+QIDEACT=1",
@@ -396,7 +396,7 @@ mod tests {
         let profile = Profile::new();
         let mut tx = Command::new();
         for (stage, enabled) in [
-            (Pdp, true),
+            (Pdp, cfg!(feature = "bg95-pdp-query")),
             (Locate, cfg!(feature = "bg95-gnss")),
             (
                 XtraRead,

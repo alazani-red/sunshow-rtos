@@ -6,7 +6,8 @@
 //! - **UART / Serial**: [`SerialPort`]、ISR 直結用非ブロッキング [`NonBlockingSerialHw`]、[`AsyncSerialRead`] / [`AsyncSerialWrite`]
 //! - **SPI**: [`SpiMode`]、[`SpiOperation`]、[`SpiBus`]、CS 自動制御付き [`SpiDevice`] / [`AsyncSpiDevice`]
 //! - **I2C**: [`I2cOperation`]、[`I2cBus`]、[`AsyncI2cBus`]
-//! - **Flash / Storage**: [`NorFlash`]、[`AsyncNorFlash`]、ゼロコスト境界保護 [`FlashPartition`]
+//! - **Flash / Storage**: [`NorFlash`]、[`AsyncNorFlash`]、[`ByteEeprom`]、ゼロコスト境界保護 [`FlashPartition`]
+//! - **ADC**: 同期単発変換 [`AdcOneShot`]、非ブロッキング変換 [`NonBlockingAdc`]
 //! - **Watchdog & Power**: [`HardwareWatchdog`]、Tickless Idle 用 [`TicklessTimer`]
 
 #[cfg(test)]
@@ -670,6 +671,60 @@ impl<F: AsyncNorFlash> AsyncNorFlash for FlashPartition<'_, F> {
         }
         self.flash.write(abs, bytes).await
     }
+}
+
+/// 同期単発変換を行う汎用 ADC 抽象トレイト。
+pub trait AdcOneShot {
+    type Channel: Copy;
+
+    /// 指定チャネルの単発変換を実行し、生の量子化値を返す。
+    fn read_raw(&mut self, channel: Self::Channel) -> Result<u16, HalError>;
+
+    /// 変換結果の分解能（ビット数、例: 10 / 12）を返す。
+    fn resolution_bits(&self) -> u8;
+}
+
+/// 時刻ベース・非ブロッキング単発変換を行う汎用 ADC 抽象トレイト（AVR / Cortex-M / RISC-V 共通）。
+pub trait NonBlockingAdc {
+    type Channel: Copy;
+
+    /// 指定チャネルの単発変換を開始する（`now_ms` 基準、`timeout_ms` 期限）。
+    fn start_conversion(
+        &mut self,
+        channel: Self::Channel,
+        now_ms: u16,
+        timeout_ms: u16,
+    ) -> Result<(), HalError>;
+
+    /// 進行中の単発変換をポーリングし、完了時は `Ok(Some(raw))`、未完了時は `Ok(None)` を返す。
+    fn poll_conversion(&mut self, now_ms: u16) -> Result<Option<u16>, HalError>;
+
+    /// 変換結果の分解能（ビット数、例: 10 / 12）を返す。
+    fn resolution_bits(&self) -> u8;
+}
+
+/// 1 バイト単位の非同期更新・検証読み戻しに対応する内蔵／外付け EEPROM 抽象トレイト。
+pub trait ByteEeprom {
+    /// 利用可能な総バイト容量を返す。
+    fn capacity(&self) -> usize;
+
+    /// ハードウェアまたは保留中の書き込み処理が進行中かを返す。
+    fn is_busy(&self) -> bool;
+
+    /// `offset` から `dest.len()` バイトを読み出す。
+    fn read(&self, offset: usize, dest: &mut [u8]) -> Result<(), HalError>;
+
+    /// 1 バイト更新を開始する。既に同値なら `Ok(Poll::Ready(()))`、更新開始時は `Ok(Poll::Pending)` を返す。
+    fn start_write_byte(
+        &mut self,
+        offset: usize,
+        value: u8,
+        now_ms: u16,
+        timeout_ms: u16,
+    ) -> Result<core::task::Poll<()>, HalError>;
+
+    /// 進行中の 1 バイト更新をポーリングし、完了および読み戻し検証に成功したら `Ok(Poll::Ready(()))` を返す。
+    fn poll_write(&mut self, now_ms: u16) -> Result<core::task::Poll<()>, HalError>;
 }
 
 #[cfg(test)]

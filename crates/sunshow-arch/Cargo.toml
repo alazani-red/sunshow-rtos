@@ -12,6 +12,8 @@ cortex-m = []
 avr = []
 mpu = ["cortex-m"]
 std-test = []
+# 未対応ベアメタルターゲットでのクロスコンパイル検査専用。実機運用では使用禁止。
+unsafe-noop-critical = []
 
 [lints]
 workspace = true

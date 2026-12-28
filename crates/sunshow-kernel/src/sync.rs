@@ -6,7 +6,7 @@
 //! - ウェイタスロット満杯時も最低優先度スロットを Spurious Wake 退去させることで Lost-Wakeup を数学的にゼロ保証
 //! - `Future` の途中キャンセル（`Drop`）時に起床バトンを次の待機者へ自動転送する Cancellation Safety を完備
 
-use crate::runtime::KernelCell;
+use crate::runtime::{FaultInbox, FaultStorage, KernelCell};
 use crate::timer::DEFAULT_MAX_TIMERS;
 use crate::{FixedChannel, KernelError, Priority, TaskId};
 use core::cell::UnsafeCell;
@@ -760,8 +760,9 @@ pub struct PriorityMutex<
     const MAX_TASKS: usize = 8,
     const MAX_WAITERS: usize = 4,
     const MAX_TIMERS: usize = DEFAULT_MAX_TIMERS,
+    FS: FaultStorage + 'static = FaultInbox<MAX_TASKS>,
 > {
-    kernel: Option<&'static KernelCell<A, MAX_TASKS, MAX_TIMERS>>,
+    kernel: Option<&'static KernelCell<A, MAX_TASKS, MAX_TIMERS, FS>>,
     meta: UnsafeCell<MutexMeta<MAX_WAITERS>>,
     data: UnsafeCell<T>,
 }
@@ -773,7 +774,8 @@ unsafe impl<
     const MAX_TASKS: usize,
     const MAX_WAITERS: usize,
     const MAX_TIMERS: usize,
-> Sync for PriorityMutex<A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS>
+    FS: FaultStorage + 'static,
+> Sync for PriorityMutex<A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS>
 {
 }
 unsafe impl<
@@ -782,7 +784,8 @@ unsafe impl<
     const MAX_TASKS: usize,
     const MAX_WAITERS: usize,
     const MAX_TIMERS: usize,
-> Send for PriorityMutex<A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS>
+    FS: FaultStorage + 'static,
+> Send for PriorityMutex<A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS>
 {
 }
 
@@ -792,7 +795,8 @@ impl<
     const MAX_TASKS: usize,
     const MAX_WAITERS: usize,
     const MAX_TIMERS: usize,
-> PriorityMutex<A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS>
+    FS: FaultStorage + 'static,
+> PriorityMutex<A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS>
 {
     /// カーネル非連動のスタンドアロン非同期排他ロックとして初期化する。
     pub const fn new(value: T) -> Self {
@@ -809,7 +813,7 @@ impl<
 
     /// [`KernelCell`] と連携し、ロック競合時に OS スケジューラの優先度継承（Priority Inheritance）を自動発動するインスタンスを生成する。
     pub const fn with_kernel(
-        kernel: &'static KernelCell<A, MAX_TASKS, MAX_TIMERS>,
+        kernel: &'static KernelCell<A, MAX_TASKS, MAX_TIMERS, FS>,
         value: T,
     ) -> Self {
         Self {
@@ -841,7 +845,8 @@ impl<
     /// 現在実行中タスクとして非ブロッキングでロック獲得を試みる。
     pub fn try_lock(
         &self,
-    ) -> Result<PriorityMutexGuard<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS>, KernelError> {
+    ) -> Result<PriorityMutexGuard<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS>, KernelError>
+    {
         let caller = self.kernel.and_then(|k| k.active_task());
         self.try_lock_for(caller)
     }
@@ -850,7 +855,8 @@ impl<
     pub fn try_lock_for(
         &self,
         caller: Option<TaskId>,
-    ) -> Result<PriorityMutexGuard<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS>, KernelError> {
+    ) -> Result<PriorityMutexGuard<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS>, KernelError>
+    {
         let (acquired, initial_ceiling) = A::with_critical(|| {
             // SAFETY: クリティカルセクション内で `meta` を排他検査・更新する。
             let meta = unsafe { &mut *self.meta.get() };
@@ -874,7 +880,7 @@ impl<
     }
 
     /// ロックが解放されるまで `.await` で待機し、競合中はオーナーへ優先度を自動継承させる `Future` を返す。
-    pub fn lock(&self) -> MutexLockFuture<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS> {
+    pub fn lock(&self) -> MutexLockFuture<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS> {
         MutexLockFuture {
             mutex: self,
             explicit_caller: None,
@@ -887,7 +893,7 @@ impl<
     pub fn lock_for(
         &self,
         caller: TaskId,
-    ) -> MutexLockFuture<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS> {
+    ) -> MutexLockFuture<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS> {
         MutexLockFuture {
             mutex: self,
             explicit_caller: Some(caller),
@@ -934,8 +940,9 @@ pub struct PriorityMutexGuard<
     const MAX_TASKS: usize = 8,
     const MAX_WAITERS: usize = 4,
     const MAX_TIMERS: usize = DEFAULT_MAX_TIMERS,
+    FS: FaultStorage + 'static = FaultInbox<MAX_TASKS>,
 > {
-    mutex: &'a PriorityMutex<A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS>,
+    mutex: &'a PriorityMutex<A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS>,
 }
 
 impl<
@@ -944,7 +951,8 @@ impl<
     const MAX_TASKS: usize,
     const MAX_WAITERS: usize,
     const MAX_TIMERS: usize,
-> Deref for PriorityMutexGuard<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS>
+    FS: FaultStorage + 'static,
+> Deref for PriorityMutexGuard<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS>
 {
     type Target = T;
 
@@ -961,7 +969,8 @@ impl<
     const MAX_TASKS: usize,
     const MAX_WAITERS: usize,
     const MAX_TIMERS: usize,
-> DerefMut for PriorityMutexGuard<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS>
+    FS: FaultStorage + 'static,
+> DerefMut for PriorityMutexGuard<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS>
 {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
@@ -976,7 +985,8 @@ impl<
     const MAX_TASKS: usize,
     const MAX_WAITERS: usize,
     const MAX_TIMERS: usize,
-> Drop for PriorityMutexGuard<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS>
+    FS: FaultStorage + 'static,
+> Drop for PriorityMutexGuard<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS>
 {
     fn drop(&mut self) {
         let (prev_owner, next_waker) = A::with_critical(|| {
@@ -1006,8 +1016,9 @@ pub struct MutexLockFuture<
     const MAX_TASKS: usize = 8,
     const MAX_WAITERS: usize = 4,
     const MAX_TIMERS: usize = DEFAULT_MAX_TIMERS,
+    FS: FaultStorage + 'static = FaultInbox<MAX_TASKS>,
 > {
-    mutex: &'a PriorityMutex<A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS>,
+    mutex: &'a PriorityMutex<A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS>,
     explicit_caller: Option<TaskId>,
     wait_token: Option<u32>,
     acquired: bool,
@@ -1020,9 +1031,10 @@ impl<
     const MAX_TASKS: usize,
     const MAX_WAITERS: usize,
     const MAX_TIMERS: usize,
-> Future for MutexLockFuture<'a, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS>
+    FS: FaultStorage + 'static,
+> Future for MutexLockFuture<'a, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS>
 {
-    type Output = PriorityMutexGuard<'a, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS>;
+    type Output = PriorityMutexGuard<'a, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
@@ -1082,7 +1094,8 @@ impl<
     const MAX_TASKS: usize,
     const MAX_WAITERS: usize,
     const MAX_TIMERS: usize,
-> Drop for MutexLockFuture<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS>
+    FS: FaultStorage + 'static,
+> Drop for MutexLockFuture<'_, A, T, MAX_TASKS, MAX_WAITERS, MAX_TIMERS, FS>
 {
     fn drop(&mut self) {
         if self.acquired {

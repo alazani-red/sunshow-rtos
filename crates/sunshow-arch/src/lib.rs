@@ -30,7 +30,8 @@ use core::sync::atomic::Ordering;
 ///
 /// - ARM Cortex-M（`target_arch = "arm"` かつ `cortex-m` feature 有効）：`CortexMArch::with_critical`
 /// - 8-bit AVR（`target_arch = "avr"` かつ `avr` feature 有効）：`AvrArch::with_critical`
-/// - その他のターゲット／ホストテスト環境：[`HostArch::with_critical`]
+/// - ホスト OS / テスト環境（または明示的に `unsafe-noop-critical` を有効化した検査ビルド）：[`HostArch::with_critical`]
+/// - 対応するアーキテクチャ feature を欠くベアメタル（`target_os = "none"`）ではコンパイルエラーとする。
 #[inline]
 pub fn with_target_critical<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(all(target_arch = "arm", feature = "cortex-m"))]
@@ -40,6 +41,19 @@ pub fn with_target_critical<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(all(target_arch = "avr", feature = "avr"))]
     {
         avr::AvrArch::with_critical(f)
+    }
+    #[cfg(all(
+        target_os = "none",
+        not(any(
+            all(target_arch = "arm", feature = "cortex-m"),
+            all(target_arch = "avr", feature = "avr"),
+            feature = "unsafe-noop-critical"
+        ))
+    ))]
+    {
+        compile_error!(
+            "sunshow-arch: bare-metal target (`target_os = \"none\"`) requires a matching critical-section feature (e.g. `cortex-m` or `avr`); silent no-op fallback is forbidden (use `unsafe-noop-critical` only for bring-up checks)."
+        );
     }
     #[cfg(not(any(
         all(target_arch = "arm", feature = "cortex-m"),
@@ -590,12 +604,19 @@ pub trait Arch {
     /// ARMv7-M / ARMv8-M で通常クリティカルセクションに `BASEPRI` を使用する場合でも、
     /// `BASEPRI` でマスクされた割り込みは `WFI` 起床イベントを生成しないアーキテクチャ仕様があるため、
     /// `WFI` 前後では `PRIMASK` によるマスク（起床イベント有効・ISR 実行保留）を用いる。
+    ///
+    /// ハードウェアによる遅延コンテキストスイッチ（`PendSV`）を持たないアーキテクチャでは、
+    /// この区間内に発行された [`Arch::pend_context_switch`] を [`Arch::exit_wfi_critical`] での
+    /// アンマスク後まで遅延させ、割り込み禁止状態での同期タスク切替を防がなければならない。
     #[inline]
     fn enter_wfi_critical() -> Self::InterruptState {
         Self::enter_critical()
     }
 
     /// [`Arch::enter_wfi_critical`] で保存した割り込みマスク状態を復元する。
+    ///
+    /// 遅延コンテキストスイッチ機構を持たないアーキテクチャでは、保存状態の復元（アンマスク）後に
+    /// 区間内で保留されたコンテキストスイッチ要求を発火させること。
     #[inline]
     fn exit_wfi_critical(state: Self::InterruptState) {
         Self::exit_critical(state);
@@ -606,6 +627,13 @@ pub trait Arch {
 
     /// 次の割り込みが発生するまで CPU を省電力待機（WFI / sleep 等）させる。
     fn wait_for_interrupt();
+
+    /// [`Arch::enter_wfi_critical`] によるクリティカルセクション内で割り込み取りこぼしなしに
+    /// 省電力待機（WFI / sleep 等）を 1 回実行し、復帰後もクリティカルセクション状態を維持して戻る。
+    #[inline]
+    fn wait_for_interrupt_in_critical() {
+        Self::wait_for_interrupt();
+    }
 
     /// 現在 CPU が非特権 Thread モード（`IPSR == 0` かつ `CONTROL.nPRIV == 1`）で実行中かを返す。
     #[inline]

@@ -138,6 +138,7 @@ impl AvrSwitchState {
 /// `AvrArch::pend_context_switch()` から呼び出されるターゲット固有ディスパッチ状態。
 struct GlobalAvrSwitchCell {
     state: core::cell::UnsafeCell<AvrSwitchState>,
+    wfi_depth: core::cell::UnsafeCell<u8>,
     yield_hook: core::cell::UnsafeCell<Option<fn()>>,
 }
 
@@ -146,6 +147,7 @@ unsafe impl Sync for GlobalAvrSwitchCell {}
 
 static GLOBAL_AVR_SWITCH: GlobalAvrSwitchCell = GlobalAvrSwitchCell {
     state: core::cell::UnsafeCell::new(AvrSwitchState::new()),
+    wfi_depth: core::cell::UnsafeCell::new(0),
     yield_hook: core::cell::UnsafeCell::new(None),
 };
 
@@ -332,11 +334,48 @@ impl Arch for AvrArch {
     }
 
     #[inline]
+    fn enter_wfi_critical() -> Self::InterruptState {
+        let saved_sreg = Self::enter_critical();
+        // SAFETY: 割り込みマスク済みクリティカルセクション内で排他アクセスする。
+        unsafe {
+            let depth = GLOBAL_AVR_SWITCH.wfi_depth.get();
+            *depth = (*depth).saturating_add(1);
+        }
+        saved_sreg
+    }
+
+    #[inline]
+    fn exit_wfi_critical(saved_sreg: Self::InterruptState) {
+        let deferred_hook = Self::with_critical(|| {
+            // SAFETY: クリティカルセクション内で深度減算と保留スイッチ要求の取り出しを行う。
+            unsafe {
+                let depth = GLOBAL_AVR_SWITCH.wfi_depth.get();
+                *depth = (*depth).saturating_sub(1);
+                let st = &mut *GLOBAL_AVR_SWITCH.state.get();
+                if *depth == 0 && st.isr_depth == 0 && st.switch_pending {
+                    st.switch_pending = false;
+                    *GLOBAL_AVR_SWITCH.yield_hook.get()
+                } else {
+                    None
+                }
+            }
+        });
+        Self::exit_critical(saved_sreg);
+        if let Some(yield_fn) = deferred_hook {
+            yield_fn();
+        }
+    }
+
+    #[inline]
     fn pend_context_switch() {
         let immediate_hook = Self::with_critical(|| {
             // SAFETY: クリティカルセクション内で状態遷移と登録済みフックを取得する。
             unsafe {
-                if (*GLOBAL_AVR_SWITCH.state.get()).request_switch() {
+                let st = &mut *GLOBAL_AVR_SWITCH.state.get();
+                if *GLOBAL_AVR_SWITCH.wfi_depth.get() > 0 {
+                    st.switch_pending = true;
+                    None
+                } else if st.request_switch() {
                     *GLOBAL_AVR_SWITCH.yield_hook.get()
                 } else {
                     None
@@ -355,6 +394,22 @@ impl Arch for AvrArch {
             // SAFETY: `sleep` 命令は次の割り込み発生まで CPU コアを省電力待機させる。
             unsafe {
                 core::arch::asm!("sleep", options(nomem, nostack, preserves_flags));
+            }
+        }
+        #[cfg(not(target_arch = "avr"))]
+        {
+            core::hint::spin_loop();
+        }
+    }
+
+    #[inline]
+    fn wait_for_interrupt_in_critical() {
+        #[cfg(target_arch = "avr")]
+        {
+            // SAFETY: AVR では `sei` の直後 1 命令（`sleep`）は割り込み挿入前に原子的に実行される。
+            // 復帰直後に `cli` で再度割り込みを遮断し、呼び出し元のクリティカルセクション状態を維持する。
+            unsafe {
+                core::arch::asm!("sei", "sleep", "cli", options(nomem, nostack));
             }
         }
         #[cfg(not(target_arch = "avr"))]
@@ -691,5 +746,36 @@ mod tests {
         assert!(!st.exit_isr_should_switch()); // まだ深度 1
         assert!(st.exit_isr_should_switch()); // 深度 0 到達で発火！
         assert!(!st.switch_pending);
+    }
+
+    #[test]
+    fn avr_wfi_critical_defers_pend_switch_until_after_exit() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static YIELD_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn test_yield() {
+            YIELD_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        YIELD_CALLS.store(0, Ordering::SeqCst);
+        set_avr_yield_hook(Some(test_yield));
+
+        let saved = AvrArch::enter_wfi_critical();
+        AvrArch::pend_context_switch();
+        assert!(avr_is_switch_pending());
+        assert_eq!(YIELD_CALLS.load(Ordering::SeqCst), 0);
+
+        // ネスト中もまだ遅延されること
+        let nested = AvrArch::enter_wfi_critical();
+        AvrArch::pend_context_switch();
+        AvrArch::exit_wfi_critical(nested);
+        assert!(avr_is_switch_pending());
+        assert_eq!(YIELD_CALLS.load(Ordering::SeqCst), 0);
+
+        // 最外周の exit_wfi_critical 後に 1 回だけ実行されること
+        AvrArch::exit_wfi_critical(saved);
+        assert!(!avr_is_switch_pending());
+        assert_eq!(YIELD_CALLS.load(Ordering::SeqCst), 1);
+
+        set_avr_yield_hook(None);
     }
 }

@@ -192,3 +192,27 @@ impl Mega0Adc {
         Ok(None)
     }
 }
+
+impl sunshow_hal::NonBlockingAdc for Mega0Adc {
+    type Channel = u8;
+
+    #[inline]
+    fn start_conversion(
+        &mut self,
+        channel: Self::Channel,
+        now_ms: u16,
+        timeout_ms: u16,
+    ) -> Result<(), HalError> {
+        self.start(channel, now_ms, timeout_ms)
+    }
+
+    #[inline]
+    fn poll_conversion(&mut self, now_ms: u16) -> Result<Option<u16>, HalError> {
+        self.poll(now_ms)
+    }
+
+    #[inline]
+    fn resolution_bits(&self) -> u8 {
+        10
+    }
+}

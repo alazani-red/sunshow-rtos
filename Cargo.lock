@@ -44,6 +44,9 @@ version = "0.5.0+0"
 [[package]]
 name = "sunshow-journal"
 version = "0.5.0+0"
+dependencies = [
+ "sunshow-hal",
+]
 
 [[package]]
 name = "sunshow-kernel"

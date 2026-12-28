@@ -246,7 +246,7 @@ pub struct Status {
     pub registration_urc: Option<u8>,
     pub attached: Option<bool>,
     pub csq: Option<u8>,
-    #[cfg(bg95_pdp_query)]
+    #[cfg(feature = "bg95-pdp-query")]
     pub pdp: Option<bool>,
     pub priority: Option<u8>,
     pub radio: Option<u8>,
@@ -288,7 +288,7 @@ impl Status {
             registration_urc: None,
             attached: None,
             csq: None,
-            #[cfg(bg95_pdp_query)]
+            #[cfg(feature = "bg95-pdp-query")]
             pdp: None,
             priority: None,
             radio: None,
@@ -325,9 +325,9 @@ enum Job {
     Fix,
     #[cfg(feature = "bg95-gnss")]
     Restore,
-    #[cfg(all(bg95_pdp_query, feature = "bg95-mqtt"))]
+    #[cfg(all(feature = "bg95-pdp-query", feature = "bg95-mqtt"))]
     Connect,
-    #[cfg(all(bg95_pdp_query, feature = "bg95-mqtt"))]
+    #[cfg(all(feature = "bg95-pdp-query", feature = "bg95-mqtt"))]
     ConnectChecked,
     ConnectActive,
     #[cfg(feature = "bg95-mqtt-check")]
@@ -382,9 +382,9 @@ struct Engine {
     peer_closed: bool,
     #[cfg(feature = "bg95-mqtt-check")]
     recovery: bool,
-    #[cfg(bg95_pdp_query)]
+    #[cfg(feature = "bg95-pdp-query")]
     reactivated: bool,
-    #[cfg(bg95_pdp_query)]
+    #[cfg(feature = "bg95-pdp-query")]
     deactivated: bool,
     #[cfg(feature = "bg95-mqtt-check")]
     reported: bool,
@@ -478,9 +478,9 @@ impl Driver {
                 peer_closed: false,
                 #[cfg(feature = "bg95-mqtt-check")]
                 recovery: false,
-                #[cfg(bg95_pdp_query)]
+                #[cfg(feature = "bg95-pdp-query")]
                 reactivated: false,
-                #[cfg(bg95_pdp_query)]
+                #[cfg(feature = "bg95-pdp-query")]
                 deactivated: false,
                 #[cfg(feature = "bg95-mqtt-check")]
                 reported: false,
@@ -520,7 +520,7 @@ impl Driver {
         &self.engine.s
     }
 
-    #[cfg(bg95_pdp_query)]
+    #[cfg(feature = "bg95-pdp-query")]
     /// CID 1 の失効通知が未解消のまま、同じ CID に有効な IPv4 が表示されている。
     /// 照会の完了・成否は別に確認する。読み出しても失効記録は消えない。
     pub fn pdp_conflict(&self) -> bool {
@@ -663,7 +663,7 @@ impl Driver {
             }
             #[cfg(feature = "bg95-gnss")]
             Mode if MANUAL => (Job::Mode, Stage::Running),
-            #[cfg(bg95_pdp_query)]
+            #[cfg(feature = "bg95-pdp-query")]
             Pdp => (Job::Single, Stage::Pdp),
             Activate | Deactivate => {
                 let stage = match request {
@@ -716,17 +716,17 @@ impl Driver {
             }
             #[cfg(feature = "bg95-mqtt")]
             Connect | ConnectActive
-                if ((cfg!(bg95_pdp_query) && MANUAL) || matches!(request, ConnectActive))
+                if ((cfg!(feature = "bg95-pdp-query") && MANUAL) || matches!(request, ConnectActive))
                     && e.cfg.port != 0 && !e.wanted && !e.session =>
             {
                 e.wanted = true;
-                #[cfg(bg95_pdp_query)]
+                #[cfg(feature = "bg95-pdp-query")]
                 let job = match request {
                     Connect => Job::Connect,
                     _ if MANUAL => Job::ConnectChecked,
                     _ => Job::ConnectActive,
                 };
-                #[cfg(not(bg95_pdp_query))]
+                #[cfg(not(feature = "bg95-pdp-query"))]
                 let job = Job::ConnectActive;
                 (job, Stage::Register)
             }
@@ -973,5 +973,56 @@ impl Driver {
         }
         e.unread = false;
         Some((e.topic.get(), e.payload.get()))
+    }
+
+    /// 任意の [`sunshow_hal::NonBlockingSerialHw`] 実装と接続し、受信取り込み・状態機械進行・送信を 1 回駆動する。
+    ///
+    /// 返り値は `(rx_bytes, tx_bytes)` の処理バイト数。回線エラー（オーバーラン／フレーミング／パリティ）時は
+    /// [`Self::rx_fault`] へ通知して異常状態を確実に伝播する。
+    pub fn pump_nonblocking_serial<S: sunshow_hal::NonBlockingSerialHw>(
+        &mut self,
+        serial: &mut S,
+        now_ms: u32,
+        max_rx_bytes: usize,
+        max_tx_bytes: usize,
+    ) -> (usize, usize) {
+        let mut rx_count = 0usize;
+        for _ in 0..max_rx_bytes {
+            match serial.try_read_byte() {
+                Ok(Some(byte)) => {
+                    self.rx_byte(byte);
+                    rx_count += 1;
+                }
+                Ok(None) => break,
+                Err(
+                    sunshow_hal::HalError::Overrun
+                    | sunshow_hal::HalError::Framing
+                    | sunshow_hal::HalError::Parity
+                    | sunshow_hal::HalError::HardwareFault,
+                ) => {
+                    self.rx_fault();
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+
+        self.poll(now_ms);
+
+        let mut tx_count = 0usize;
+        for _ in 0..max_tx_bytes {
+            let Some(byte) = self.tx_byte() else {
+                break;
+            };
+            match serial.try_write_byte(byte) {
+                Ok(true) => {
+                    self.tx_sent();
+                    tx_count += 1;
+                }
+                Ok(false) | Err(sunshow_hal::HalError::BusBusy) => break,
+                Err(_) => break,
+            }
+        }
+        (rx_count, tx_count)
     }
 }

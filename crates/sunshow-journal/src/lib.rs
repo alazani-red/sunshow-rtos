@@ -102,5 +102,89 @@ impl<V: Value, const N: usize> Update<V, N> {
     }
 }
 
+/// 任意の [`sunshow_hal::ByteEeprom`] 実装上に循環記録領域をマッピングする汎用 [`Store`] アダプタ。
+pub struct EepromJournalStore<E, const N: usize> {
+    eeprom: E,
+    base_offset: usize,
+    write_timeout_ms: u16,
+}
+
+impl<E: sunshow_hal::ByteEeprom, const N: usize> EepromJournalStore<E, N> {
+    /// `base_offset` から `N * record::SLOT_BYTES` バイトが `eeprom.capacity()` 内に収まることを検証して生成する。
+    pub fn new(
+        eeprom: E,
+        base_offset: usize,
+        write_timeout_ms: u16,
+    ) -> Result<Self, sunshow_hal::HalError> {
+        let total_bytes = N
+            .checked_mul(record::SLOT_BYTES)
+            .ok_or(sunshow_hal::HalError::InvalidConfig)?;
+        let end = base_offset
+            .checked_add(total_bytes)
+            .ok_or(sunshow_hal::HalError::InvalidConfig)?;
+        if write_timeout_ms == 0 || end > eeprom.capacity() {
+            return Err(sunshow_hal::HalError::InvalidConfig);
+        }
+        Ok(Self {
+            eeprom,
+            base_offset,
+            write_timeout_ms,
+        })
+    }
+
+    /// 進行中の 1 バイト更新完了をポーリングする。
+    #[inline]
+    pub fn poll_write(&mut self, now_ms: u16) -> Result<core::task::Poll<()>, sunshow_hal::HalError> {
+        self.eeprom.poll_write(now_ms)
+    }
+
+    /// 書き込み中または保留中の未検証バイトがあるかを返す。
+    #[inline]
+    pub fn is_busy(&self) -> bool {
+        self.eeprom.is_busy()
+    }
+
+    #[inline]
+    pub fn eeprom(&self) -> &E {
+        &self.eeprom
+    }
+
+    #[inline]
+    pub fn eeprom_mut(&mut self) -> &mut E {
+        &mut self.eeprom
+    }
+}
+
+impl<E: sunshow_hal::ByteEeprom, const N: usize> Store<N> for EepromJournalStore<E, N> {
+    fn slots(&self) -> Option<[Slot; N]> {
+        let mut out = [[0u8; record::SLOT_BYTES]; N];
+        for (idx, slot) in out.iter_mut().enumerate() {
+            let offset = self
+                .base_offset
+                .checked_add(idx.checked_mul(record::SLOT_BYTES)?)?;
+            self.eeprom.read(offset, slot).ok()?;
+        }
+        Some(out)
+    }
+
+    fn write(&mut self, index: usize, offset: usize, value: u8, now_ms: u16) -> bool {
+        if index >= N || offset >= record::SLOT_BYTES {
+            return false;
+        }
+        let Some(slot_base) = index
+            .checked_mul(record::SLOT_BYTES)
+            .and_then(|rel| self.base_offset.checked_add(rel))
+        else {
+            return false;
+        };
+        let Some(addr) = slot_base.checked_add(offset) else {
+            return false;
+        };
+        self.eeprom
+            .start_write_byte(addr, value, now_ms, self.write_timeout_ms)
+            .is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests;

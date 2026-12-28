@@ -14,10 +14,11 @@ pub mod crc;
 pub mod diag;
 pub mod io;
 pub mod ota;
+pub mod probe_mailbox;
 pub mod storage;
 pub mod updi;
 
-pub use crc::{Crc32Hasher, crc32_ieee};
+pub use crc::{Crc32Hasher, crc8_smbus, crc16_ccitt_false, crc32_ieee};
 pub use diag::{write_kernel_diagnostics, write_u64_dec};
 pub use io::{
     AsyncUartPort, InterruptEdgeNotifier, InterruptEdgePin, InterruptUartPipe, SharedI2cBus,

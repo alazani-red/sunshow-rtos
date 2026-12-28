@@ -79,6 +79,41 @@ pub const fn crc32_ieee(bytes: &[u8]) -> u32 {
     Crc32Hasher::new().update_const(bytes).finalize()
 }
 
+/// CRC-8/SMBUS（多項式 `0x07`、MSB 先頭、最終 XOR なし）を計算する（`const` 文脈対応）。
+///
+/// デバッグプローブ・メールボックス等の小容量フレーム検証に共用する。
+#[inline]
+pub const fn crc8_smbus(mut crc: u8, bytes: &[u8]) -> u8 {
+    let mut i = 0;
+    while i < bytes.len() {
+        crc ^= bytes[i];
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc << 1) ^ if (crc & 0x80) != 0 { 0x07 } else { 0 };
+            bit += 1;
+        }
+        i += 1;
+    }
+    crc
+}
+
+/// CRC-16/CCITT-FALSE（初期値 `0xFFFF`、多項式 `0x1021`、MSB 先頭、最終 XOR なし）を計算する（`const` 文脈対応）。
+#[inline]
+pub const fn crc16_ccitt_false(bytes: &[u8]) -> u16 {
+    let mut crc = 0xFFFF_u16;
+    let mut i = 0;
+    while i < bytes.len() {
+        crc ^= (bytes[i] as u16) << 8;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc << 1) ^ if (crc & 0x8000) != 0 { 0x1021 } else { 0 };
+            bit += 1;
+        }
+        i += 1;
+    }
+    crc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,5 +131,13 @@ mod tests {
         hasher.update(b"4567");
         hasher.update(b"89");
         assert_eq!(hasher.finalize(), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn crc8_and_crc16_standard_check_vectors() {
+        assert_eq!(crc8_smbus(0, b""), 0x00);
+        assert_eq!(crc8_smbus(0, b"123456789"), 0xF4);
+        assert_eq!(crc16_ccitt_false(b""), 0xFFFF);
+        assert_eq!(crc16_ccitt_false(b"123456789"), 0x29B1);
     }
 }

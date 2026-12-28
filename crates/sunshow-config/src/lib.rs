@@ -245,6 +245,13 @@ impl TargetArchFamily {
     }
 }
 
+/// 診断シェル／テレメトリ用トランスポート種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellTransport {
+    /// デバッグプローブ（SWD / JTAG / UPDI 等）から共有 SRAM を介してアクセスするメールボックス。
+    ProbeMailbox,
+}
+
 /// バリデーション完了後の構造化ボード＆OS設定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedBoardSummary {
@@ -257,6 +264,7 @@ pub struct ValidatedBoardSummary {
     pub ram_kb: u32,
     pub boot_partition: Option<String>,
     pub boot_header_bytes: u32,
+    pub shell_transport: Option<ShellTransport>,
     pub kernel: KernelSpec,
     pub watchdog: WatchdogSpec,
     pub gpios: Vec<GpioSpec>,
@@ -340,7 +348,7 @@ impl RawConfig {
         self.validate_with_shell().map(|(board, _)| board)
     }
 
-    // シェルの有無はアプリのコンパイル条件。公開ボード型に必須フィールドを追加しない。
+    // シェルの詳細（互換 `cfg` 出力判定を含む）も同時に返却する内部検証ルート。
     fn validate_with_shell(&self) -> Result<(ValidatedBoardSummary, bool), ConfigError> {
         let board_sec = self.sections.get("board").ok_or_else(|| ConfigError::MissingField {
             section: "board".into(),
@@ -353,7 +361,7 @@ impl RawConfig {
             .cloned()
             .unwrap_or_else(|| "unknown".into());
         let arch_family = TargetArchFamily::from_arch_str(&arch);
-        let updi_shell = self.updi_shell_enabled(&mcu, &arch)?;
+        let (shell_transport, emit_updi_compat_cfg) = self.parse_shell_transport(&mcu, &arch)?;
         let flash_origin = parse_opt_hex_addr(board_sec, "board", "flash_origin", "0x08000000")?;
         let flash_origin_u32 = parse_u32_dec_or_hex("board", "flash_origin", &flash_origin)?;
         let flash_kb = parse_opt_u32(board_sec, "board", "flash_kb", 64)?;
@@ -836,6 +844,7 @@ impl RawConfig {
             ram_kb,
             boot_partition,
             boot_header_bytes,
+            shell_transport,
             kernel,
             watchdog,
             gpios,
@@ -845,12 +854,16 @@ impl RawConfig {
             partitions,
             assigned_pins: pin_owners,
         };
-        Ok((board, updi_shell))
+        Ok((board, emit_updi_compat_cfg))
     }
 
-    fn updi_shell_enabled(&self, mcu: &str, arch: &str) -> Result<bool, ConfigError> {
+    fn parse_shell_transport(
+        &self,
+        mcu: &str,
+        arch: &str,
+    ) -> Result<(Option<ShellTransport>, bool), ConfigError> {
         let Some(shell) = self.sections.get("shell") else {
-            return Ok(false);
+            return Ok((None, false));
         };
         for key in shell.keys() {
             if !matches!(key.as_str(), "enabled" | "transport") {
@@ -862,20 +875,34 @@ impl RawConfig {
             }
         }
         let enabled = parse_opt_bool(shell, "shell", "enabled", false)?;
+        let is_avr_mega0 = arch.eq_ignore_ascii_case("avr-mega0");
+        let mut parsed_transport = None;
+        let mut emit_updi_compat = false;
         if enabled || shell.contains_key("transport") {
             let transport = get_required(shell, "shell", "transport")?;
-            if transport != "updi"
-                || !mcu.eq_ignore_ascii_case("ATmega4809")
-                || !arch.eq_ignore_ascii_case("avr-mega0")
-            {
-                return Err(ConfigError::InvalidValue {
-                    section: "shell".into(),
-                    key: "transport".into(),
-                    value: format!("{transport} (mcu={mcu}, arch={arch})"),
-                });
+            match transport {
+                "probe-mailbox" => {
+                    parsed_transport = Some(ShellTransport::ProbeMailbox);
+                    emit_updi_compat = enabled && is_avr_mega0;
+                }
+                "updi" if is_avr_mega0 => {
+                    parsed_transport = Some(ShellTransport::ProbeMailbox);
+                    emit_updi_compat = enabled;
+                }
+                _ => {
+                    return Err(ConfigError::InvalidValue {
+                        section: "shell".into(),
+                        key: "transport".into(),
+                        value: format!("{transport} (mcu={mcu}, arch={arch})"),
+                    });
+                }
             }
         }
-        Ok(enabled)
+        if enabled {
+            Ok((parsed_transport, emit_updi_compat))
+        } else {
+            Ok((None, false))
+        }
     }
 }
 
@@ -930,6 +957,14 @@ impl ValidatedBoardSummary {
             out,
             "    pub const MIN_MSP_STACK_BYTES: usize = {};",
             self.kernel.min_msp_stack_bytes
+        );
+        let _ = writeln!(out, "}}\n");
+
+        let _ = writeln!(out, "pub mod shell_config {{");
+        let _ = writeln!(
+            out,
+            "    pub const PROBE_MAILBOX_ENABLED: bool = {};",
+            matches!(self.shell_transport, Some(ShellTransport::ProbeMailbox))
         );
         let _ = writeln!(out, "}}\n");
 
@@ -1496,8 +1531,9 @@ pub fn builtin_board_toml(board_name: &str) -> Option<&'static str> {
 ///   アプリパッケージからの相対 TOML パス（例: `"custom_board.toml"`）。
 /// - `overlay_rel_path`: 上書き合成する Overlay TOML の相対パス（例: `Some("app.overlay.toml")`、不要なら `None`）。
 ///
-/// ATmega4809 では、合成後の `[shell]` で `enabled = true` と `transport = "updi"`
-/// を指定すると、呼出元アプリの `cfg(sunshow_updi_shell)` が有効になる。既定は無効。
+/// 合成後の `[shell]` で `enabled = true` と `transport = "probe-mailbox"`（または
+/// `avr-mega0` 互換エイリアス `transport = "updi"`）を指定すると、呼出元アプリの
+/// `cfg(sunshow_probe_mailbox_shell)`（互換対象では `cfg(sunshow_updi_shell)` も）が有効になる。既定は無効。
 pub fn build_firmware_config(board_or_path: &str, overlay_rel_path: Option<&str>) {
     use std::env;
     use std::fs;
@@ -1537,11 +1573,15 @@ pub fn build_firmware_config(board_or_path: &str, overlay_rel_path: Option<&str>
         cfg.apply_overlay(&overlay);
     }
 
-    let (validated, updi_shell) = cfg
+    let (validated, emit_updi_compat) = cfg
         .validate_with_shell()
         .unwrap_or_else(|e| panic!("sunshow-config board validation failed: {e}"));
+    println!("cargo:rustc-check-cfg=cfg(sunshow_probe_mailbox_shell)");
     println!("cargo:rustc-check-cfg=cfg(sunshow_updi_shell)");
-    if updi_shell {
+    if matches!(validated.shell_transport, Some(ShellTransport::ProbeMailbox)) {
+        println!("cargo:rustc-cfg=sunshow_probe_mailbox_shell");
+    }
+    if emit_updi_compat {
         println!("cargo:rustc-cfg=sunshow_updi_shell");
     }
 
@@ -1840,7 +1880,42 @@ baudrate = 115200
             cfg.apply_overlay(&RawConfig::parse_toml(&format!("[shell]\n{settings}")).unwrap());
             let (merged, enabled) = cfg.validate_with_shell().unwrap();
             assert_eq!(enabled, expected);
-            assert_eq!(merged, board);
+            assert_eq!(
+                merged.shell_transport,
+                expected.then_some(ShellTransport::ProbeMailbox)
+            );
+            let mut expected_board = board.clone();
+            expected_board.shell_transport = expected.then_some(ShellTransport::ProbeMailbox);
+            assert_eq!(merged, expected_board);
+        }
+    }
+
+    #[test]
+    fn probe_mailbox_shell_works_across_architectures() {
+        for board_name in [
+            "nucleo_f401re",
+            "nucleo_u5a5zj_q",
+            "atmega4809_curiosity_nano",
+        ] {
+            let base = builtin_board_toml(board_name).unwrap();
+            let mut cfg = RawConfig::parse_toml(base).unwrap();
+            cfg.apply_overlay(
+                &RawConfig::parse_toml("[shell]\nenabled = true\ntransport = \"probe-mailbox\"")
+                    .unwrap(),
+            );
+            let (validated, emit_updi_compat) = cfg.validate_with_shell().unwrap();
+            assert_eq!(
+                validated.shell_transport,
+                Some(ShellTransport::ProbeMailbox),
+                "{board_name}"
+            );
+            assert_eq!(
+                emit_updi_compat,
+                board_name == "atmega4809_curiosity_nano",
+                "{board_name}"
+            );
+            let code = validated.generate_rust_code();
+            assert!(code.contains("pub const PROBE_MAILBOX_ENABLED: bool = true;"));
         }
     }
 
@@ -1859,7 +1934,6 @@ baudrate = 115200
             ("[shell]\nenabled = yes", "enabled"),
             ("[shell]\nenabeld = false", "enabeld"),
             ("[shell]\nenabled = false\ntransport = \"udpi\"", "transport"),
-            ("[board]\nmcu = \"ATmega4808\"", "transport"),
             ("[board]\narch = \"avr\"", "transport"),
         ] {
             let mut invalid = cfg.clone();

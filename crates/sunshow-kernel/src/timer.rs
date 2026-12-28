@@ -6,7 +6,7 @@
 //! - [`TimerTable`] 飽和時も期限切れ回収および最遠タイマの Spurious Wake 退去により、最短起床時刻（`next_due_tick`）の正確性と Lost-Wakeup ゼロを同時保証
 
 use crate::KernelError;
-use crate::runtime::KernelCell;
+use crate::runtime::{FaultInbox, FaultStorage, KernelCell};
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
@@ -221,17 +221,23 @@ pub struct DelayFuture<
     A: Arch + 'static,
     const MAX_TASKS: usize,
     const MAX_TIMERS: usize = DEFAULT_MAX_TIMERS,
+    FS: FaultStorage + 'static = FaultInbox<MAX_TASKS>,
 > {
-    kernel: &'a KernelCell<A, MAX_TASKS, MAX_TIMERS>,
+    kernel: &'a KernelCell<A, MAX_TASKS, MAX_TIMERS, FS>,
     deadline: DelayDeadline,
     timer_token: Option<u32>,
 }
 
-impl<'a, A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
-    DelayFuture<'a, A, MAX_TASKS, MAX_TIMERS>
+impl<
+    'a,
+    A: Arch + 'static,
+    const MAX_TASKS: usize,
+    const MAX_TIMERS: usize,
+    FS: FaultStorage + 'static,
+> DelayFuture<'a, A, MAX_TASKS, MAX_TIMERS, FS>
 {
     pub(crate) const fn new_relative(
-        kernel: &'a KernelCell<A, MAX_TASKS, MAX_TIMERS>,
+        kernel: &'a KernelCell<A, MAX_TASKS, MAX_TIMERS, FS>,
         duration_ticks: u64,
     ) -> Self {
         Self {
@@ -242,7 +248,7 @@ impl<'a, A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
     }
 
     pub(crate) const fn new_absolute(
-        kernel: &'a KernelCell<A, MAX_TASKS, MAX_TIMERS>,
+        kernel: &'a KernelCell<A, MAX_TASKS, MAX_TIMERS, FS>,
         deadline_tick: u64,
     ) -> Self {
         Self {
@@ -261,14 +267,18 @@ impl<'a, A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize>
     }
 }
 
-impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize> Future
-    for DelayFuture<'_, A, MAX_TASKS, MAX_TIMERS>
+impl<
+    A: Arch + 'static,
+    const MAX_TASKS: usize,
+    const MAX_TIMERS: usize,
+    FS: FaultStorage + 'static,
+> Future for DelayFuture<'_, A, MAX_TASKS, MAX_TIMERS, FS>
 {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
-        let (outcome, evicted) = this.kernel.with(|rt| {
+        let (outcome, evicted) = this.kernel.with_runtime(|rt| {
             let now = rt.now_ticks();
             let target = match this.deadline {
                 DelayDeadline::Completed => return (Poll::Ready(()), None),
@@ -304,8 +314,12 @@ impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize> Future
     }
 }
 
-impl<A: Arch + 'static, const MAX_TASKS: usize, const MAX_TIMERS: usize> Drop
-    for DelayFuture<'_, A, MAX_TASKS, MAX_TIMERS>
+impl<
+    A: Arch + 'static,
+    const MAX_TASKS: usize,
+    const MAX_TIMERS: usize,
+    FS: FaultStorage + 'static,
+> Drop for DelayFuture<'_, A, MAX_TASKS, MAX_TIMERS, FS>
 {
     fn drop(&mut self) {
         if let Some(tok) = self.timer_token.take() {
@@ -324,13 +338,19 @@ pub struct TimeoutFuture<
     F: Future,
     const MAX_TASKS: usize,
     const MAX_TIMERS: usize = DEFAULT_MAX_TIMERS,
+    FS: FaultStorage + 'static = FaultInbox<MAX_TASKS>,
 > {
     future: F,
-    delay: DelayFuture<'a, A, MAX_TASKS, MAX_TIMERS>,
+    delay: DelayFuture<'a, A, MAX_TASKS, MAX_TIMERS, FS>,
 }
 
-impl<A: Arch + 'static, F: Future, const MAX_TASKS: usize, const MAX_TIMERS: usize> Future
-    for TimeoutFuture<'_, A, F, MAX_TASKS, MAX_TIMERS>
+impl<
+    A: Arch + 'static,
+    F: Future,
+    const MAX_TASKS: usize,
+    const MAX_TIMERS: usize,
+    FS: FaultStorage + 'static,
+> Future for TimeoutFuture<'_, A, F, MAX_TASKS, MAX_TIMERS, FS>
 {
     type Output = Result<F::Output, KernelError>;
 
@@ -365,11 +385,12 @@ pub const fn with_timeout<
     F: Future,
     const MAX_TASKS: usize,
     const MAX_TIMERS: usize,
+    FS: FaultStorage + 'static,
 >(
-    kernel: &'a KernelCell<A, MAX_TASKS, MAX_TIMERS>,
+    kernel: &'a KernelCell<A, MAX_TASKS, MAX_TIMERS, FS>,
     future: F,
     timeout_ticks: u64,
-) -> TimeoutFuture<'a, A, F, MAX_TASKS, MAX_TIMERS> {
+) -> TimeoutFuture<'a, A, F, MAX_TASKS, MAX_TIMERS, FS> {
     TimeoutFuture {
         future,
         delay: DelayFuture::new_relative(kernel, timeout_ticks),

@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - dev
     tags:
       - "v*"
   pull_request:
@@ -47,6 +48,18 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: cargo check --workspace --all-targets
+
+      - name: Check core feature matrix (-D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo check -p sunshow-arch --no-default-features --all-targets
+          cargo check -p sunshow-arch --features avr --all-targets
+          cargo check -p sunshow-kernel --no-default-features --all-targets
+          cargo check -p sunshow-kernel --features cortex-m,mpu,syscall,fpu --all-targets
+          cargo check -p sunshow-drivers --no-default-features --all-targets
+          cargo check -p sunshow-drivers --no-default-features --features bg95-session-only --all-targets
+          cargo check -p sunshow-drivers --all-features --all-targets
 
       - name: Check API documentation (rustdoc -D warnings)
         env:

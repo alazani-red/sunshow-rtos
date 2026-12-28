@@ -308,8 +308,8 @@ pub mod bootstrap {
     };
     #[cfg(all(feature = "bare-metal", not(test)))]
     use sunshow_kernel::{Priority, PrivilegeLevel};
-    #[cfg(sunshow_updi_shell)]
-    use sunshow_subsys::updi::{DeviceInfo, Mailbox, Server};
+    #[cfg(any(sunshow_probe_mailbox_shell, sunshow_updi_shell))]
+    use sunshow_subsys::probe_mailbox::{DeviceInfo, Mailbox, Server};
 
     pub const MAX_TASKS: usize = board::kernel_config::MAX_TASKS;
     pub const MAX_TIMERS: usize = board::kernel_config::MAX_TIMERS;
@@ -404,7 +404,7 @@ pub mod bootstrap {
         }
         .unwrap_or_else(|_| fatal_fault_halt(CrashRecord::empty()));
 
-        #[cfg(sunshow_updi_shell)]
+        #[cfg(any(sunshow_probe_mailbox_shell, sunshow_updi_shell))]
         let mut shell = {
             static mut MAILBOX: Mailbox = Mailbox::EMPTY;
             // SAFETY: 起動時に制御タスクが一度だけ公開し、ISR・他タスクは触れない。
@@ -414,7 +414,7 @@ pub mod bootstrap {
         loop {
             let _ = controller.step_heartbeat();
             wdt.feed();
-            #[cfg(sunshow_updi_shell)]
+            #[cfg(any(sunshow_probe_mailbox_shell, sunshow_updi_shell))]
             {
                 const INFO: DeviceInfo<'static> = DeviceInfo {
                     version: crate::OS_VERSION,
@@ -433,7 +433,8 @@ pub mod bootstrap {
     /// UPDI 診断時は通常の Idle、それ以外は設定に従い RTC 連動の Tickless Idle を使う。
     pub fn avr_idle_entry() -> ! {
         // 診断時は TCB0 を動かしたまま RTC の経過分も加算しないよう、通常の Idle を使う。
-        if board::kernel_config::TICKLESS_IDLE && !cfg!(sunshow_updi_shell)
+        if board::kernel_config::TICKLESS_IDLE
+            && !cfg!(any(sunshow_probe_mailbox_shell, sunshow_updi_shell))
             // SAFETY: 起動後に Idle タスクだけが ATmega4809 の RTC を初期化する。
             && let Ok(rtc_clock) = unsafe {
                 Mega0RtcTickless::init_int1k_at(sunshow_avr_mega0::RTC_BASE as *mut _)

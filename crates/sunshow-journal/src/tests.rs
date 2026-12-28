@@ -189,3 +189,76 @@ fn read_write_and_verification_errors_are_distinct() {
     assert_eq!(update.advance(&mut mem, 0), Err(Error::Verify));
     assert_eq!(update.commit(&mut mem, 0), Err(Error::NotReady));
 }
+
+#[test]
+fn eeprom_journal_store_bridges_byte_eeprom_trait() {
+    use core::task::Poll;
+    use sunshow_hal::{ByteEeprom, HalError};
+
+    struct MockEeprom {
+        bytes: [u8; 64],
+    }
+    impl ByteEeprom for MockEeprom {
+        fn capacity(&self) -> usize {
+            self.bytes.len()
+        }
+        fn is_busy(&self) -> bool {
+            false
+        }
+        fn read(&self, offset: usize, dest: &mut [u8]) -> Result<(), HalError> {
+            let end = offset.checked_add(dest.len()).ok_or(HalError::InvalidConfig)?;
+            let src = self.bytes.get(offset..end).ok_or(HalError::InvalidConfig)?;
+            dest.copy_from_slice(src);
+            Ok(())
+        }
+        fn start_write_byte(
+            &mut self,
+            offset: usize,
+            value: u8,
+            _now_ms: u16,
+            timeout_ms: u16,
+        ) -> Result<Poll<()>, HalError> {
+            if timeout_ms == 0 {
+                return Err(HalError::InvalidConfig);
+            }
+            let slot = self.bytes.get_mut(offset).ok_or(HalError::InvalidConfig)?;
+            *slot = value;
+            Ok(Poll::Ready(()))
+        }
+        fn poll_write(&mut self, _now_ms: u16) -> Result<Poll<()>, HalError> {
+            Ok(Poll::Ready(()))
+        }
+    }
+
+    // 容量超過とタイムアウト 0 を拒否
+    assert_eq!(
+        EepromJournalStore::<MockEeprom, 4>::new(MockEeprom { bytes: [0xff; 64] }, 40, 10).err(),
+        Some(HalError::InvalidConfig)
+    );
+    assert_eq!(
+        EepromJournalStore::<MockEeprom, 4>::new(MockEeprom { bytes: [0xff; 64] }, 16, 0).err(),
+        Some(HalError::InvalidConfig)
+    );
+
+    let mut store =
+        EepromJournalStore::<MockEeprom, 4>::new(MockEeprom { bytes: [0xff; 64] }, 16, 10).unwrap();
+    let mut update = Update::new(&store, Number(21)).unwrap();
+    loop {
+        match update.advance(&mut store, 1).unwrap() {
+            Progress::Writing => {}
+            Progress::Ready => break,
+            Progress::Verified => panic!("unexpected Verified before commit"),
+        }
+    }
+    update.commit(&mut store, 2).unwrap();
+    assert_eq!(update.advance(&mut store, 3), Ok(Progress::Verified));
+    assert_eq!(
+        load::<Number, 4>(&store.slots().unwrap())
+            .unwrap()
+            .unwrap()
+            .value,
+        Number(21)
+    );
+    // base_offset より前の領域は未汚染
+    assert!(store.eeprom().bytes[..16].iter().all(|&b| b == 0xff));
+}

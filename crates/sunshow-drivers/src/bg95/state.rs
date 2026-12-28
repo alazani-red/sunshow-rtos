@@ -90,7 +90,7 @@ impl Engine {
 
     #[cfg(feature = "bg95-mqtt")]
     fn connecting(&self) -> bool {
-        #[cfg(bg95_pdp_query)]
+        #[cfg(feature = "bg95-pdp-query")]
         if matches!(self.job, Job::Connect | Job::ConnectChecked) {
             return true;
         }
@@ -216,7 +216,7 @@ impl Engine {
                 self.wanted = false;
                 self.s.resume = Resume::None;
                 self.unread = false;
-                #[cfg(bg95_pdp_query)]
+                #[cfg(feature = "bg95-pdp-query")]
                 {
                     self.s.pdp = None;
                 }
@@ -230,7 +230,7 @@ impl Engine {
             }
             #[cfg(feature = "bg95-gnss")]
             Locate => self.location = None,
-            #[cfg(bg95_pdp_query)]
+            #[cfg(feature = "bg95-pdp-query")]
             Pdp | Activate => self.s.pdp = None,
             #[cfg(feature = "bg95-gnss")]
             PriorityRead | Verify => {
@@ -342,7 +342,7 @@ impl Engine {
         self.s.resume = Resume::Pending;
         self.s.connected = false;
         self.resume_deadline = self.now.wrapping_add(RESUME_MS);
-        #[cfg(bg95_pdp_query)]
+        #[cfg(feature = "bg95-pdp-query")]
         {
             self.reactivated = false;
         }
@@ -543,7 +543,7 @@ impl Engine {
             Attach
                 if matches!(self.s.registration, Some(1 | 5)) && self.s.attached == Some(true) =>
             {
-                #[cfg(bg95_pdp_query)]
+                #[cfg(feature = "bg95-pdp-query")]
                 if self.job != Job::ConnectActive {
                     return self.next(Pdp);
                 }
@@ -630,7 +630,7 @@ impl Engine {
             #[cfg(feature = "bg95-gnss")]
             Verify => self.issue(Verify, 500, &[]),
             RadioOff | RadioOn | Deactivate => {
-                #[cfg(bg95_pdp_query)]
+                #[cfg(feature = "bg95-pdp-query")]
                 {
                     self.deactivated = false;
                     if self.s.stage != RadioOn {
@@ -643,13 +643,13 @@ impl Engine {
                 if self.s.stage != Deactivate {
                     self.s.rf = Some(if self.s.stage == RadioOn { 1 } else { 4 });
                 }
-                #[cfg(bg95_pdp_query)]
+                #[cfg(feature = "bg95-pdp-query")]
                 if !matches!(self.job, Job::Single | Job::SessionPdp) {
                     return self.next(Activate);
                 }
                 self.finish(None);
             }
-            #[cfg(bg95_pdp_query)]
+            #[cfg(feature = "bg95-pdp-query")]
             Activate => {
                 self.deactivated = false;
                 if self.job == Job::SessionPdp {
@@ -659,7 +659,7 @@ impl Engine {
                     self.next(Pdp);
                 }
             }
-            #[cfg(bg95_pdp_query)]
+            #[cfg(feature = "bg95-pdp-query")]
             Pdp => {
                 if self.s.pdp.is_none() {
                     self.s.pdp = Some(false);
@@ -792,7 +792,7 @@ impl Engine {
                 self.s.attached = None;
                 self.s.registration = None;
                 self.s.registration_urc = None;
-                #[cfg(bg95_pdp_query)]
+                #[cfg(feature = "bg95-pdp-query")]
                 {
                     self.s.pdp = None;
                 }
@@ -801,7 +801,7 @@ impl Engine {
                 self.s.fix_error = Some(Error::Reset);
                 self.s.paused = false;
                 self.unread = false;
-                #[cfg(bg95_pdp_query)]
+                #[cfg(feature = "bg95-pdp-query")]
                 {
                     self.deactivated = false;
                 }
@@ -868,7 +868,7 @@ impl Engine {
                 }
                 // QMTSTAT: 0,2 は MQTT PING の失敗。PDP や別の IP 操作の失敗とは限らない。
                 if matches!(line, Line::PdpLost(1)) {
-                    #[cfg(bg95_pdp_query)]
+                    #[cfg(feature = "bg95-pdp-query")]
                     {
                         self.s.pdp = Some(false);
                         self.deactivated = true;
@@ -998,7 +998,7 @@ impl Engine {
             (Register, Line::Registration(n)) => self.s.registration = Some(n),
             (Attach, Line::Attached(v)) => self.s.attached = Some(v),
             (Signal, Line::Csq(n)) => self.s.csq = Some(n),
-            #[cfg(bg95_pdp_query)]
+            #[cfg(feature = "bg95-pdp-query")]
             (Pdp, Line::Pdp(1, active)) => self.s.pdp = Some(active),
             #[cfg(feature = "bg95-gnss")]
             (PriorityRead | Verify, Line::Priority(p, r)) => {

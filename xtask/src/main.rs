@@ -607,6 +607,44 @@ fn cmd_verify() -> Result<(), String> {
         }
     }
 
+    // 主要フィーチャマトリクス回帰テスト（AVR Arch / HAL ADC+EEPROM / BG95 各プロファイル）
+    let matrix_cmds: &[(&str, &[&str])] = &[
+        ("sunshow-arch (avr)", &["test", "-p", "sunshow-arch", "--features", "avr"]),
+        (
+            "sunshow-avr-mega0 (all-features)",
+            &["test", "-p", "sunshow-avr-mega0", "--all-features"],
+        ),
+        (
+            "sunshow-drivers (no-default-features)",
+            &["test", "-p", "sunshow-drivers", "--no-default-features"],
+        ),
+        (
+            "sunshow-drivers (bg95-session-only)",
+            &[
+                "test",
+                "-p",
+                "sunshow-drivers",
+                "--no-default-features",
+                "--features",
+                "bg95-session-only",
+            ],
+        ),
+        (
+            "sunshow-drivers (all-features)",
+            &["test", "-p", "sunshow-drivers", "--all-features"],
+        ),
+    ];
+    for (label, args) in matrix_cmds {
+        let status = Command::new("cargo")
+            .args(*args)
+            .current_dir(&root)
+            .status()
+            .map_err(|e| format!("`{label}` のテスト起動に失敗: {e}"))?;
+        if !status.success() {
+            return Err(format!("`{label}` のフィーチャマトリクス検証が失敗しました"));
+        }
+    }
+
     println!("=== [4/5] 最小フットプリント (ROM/RAM) バジェット監視 ===");
     cmd_size(true)?;
 
@@ -726,6 +764,7 @@ fn cmd_check_embedded() -> Result<(), String> {
     verify_template_impl(true)?;
 
     // RISC-V (CAS 命令非搭載 riscv32imc) ターゲットが導入済みであれば、非 Cortex-M コアクレート群も追加検証する
+    // （RISC-V 実 `Arch` 実装前のクロスコンパイル確認のため `unsafe-noop-critical` を明示指定）
     let riscv_target = "riscv32imc-unknown-none-elf";
     if is_rust_target_installed(&root, riscv_target) {
         println!("=== クロスターゲット検証 (非 Cortex-M / CAS 非搭載): {riscv_target} ===");
@@ -742,6 +781,8 @@ fn cmd_check_embedded() -> Result<(), String> {
             "check",
             "--release",
             "--no-default-features",
+            "--features",
+            "sunshow-arch/unsafe-noop-critical",
             "--target",
             riscv_target,
         ]);

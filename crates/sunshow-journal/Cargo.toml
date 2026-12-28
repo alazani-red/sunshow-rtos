@@ -6,5 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 description = "Allocation-free rotating EEPROM records with byte-at-a-time updates"
 
+[dependencies]
+sunshow-hal = { path = "../sunshow-hal" }
+
 [lints]
 workspace = true

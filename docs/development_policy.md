@@ -87,8 +87,8 @@ flowchart TD
 - **統合同期プリミティブと優先度継承（`TaskWakeBinding` / `WaitQueue` 連動）**：
   - 優先度順起床（同優先度は FIFO）・`Future` 途中キャンセル時のバトンパス（Cancellation Safety）・ウェイタ満杯時の最低優先度 Spurious Wake 退去（Lost-Wakeup ゼロ保証）を備えた共通 `WaitQueue` を基盤とする。
   - 双方向バックプレッシャ（`send().await` / `recv().await`）対応の `AsyncChannel`、マルチウェイタ `AsyncSignal`、および OS スケジューラの優先度継承（Priority Inheritance：`base_priority` と実効 `priority` の自動昇格・復元、フォルト停止タスクからの `force_unlock_faulted_task` 救出）と直結した `PriorityMutex` により、優先度逆転（Priority Inversion）を防止しつつ共有バスや状態を型安全に調停する。
-- **非同期タイマとハードウェア連動 Tickless Idle 省電力制御**：カーネル時刻と統合された `no-alloc` `TimerTable` により、同一タスク内での複数並行 `delay_ticks` / 定周期 `sleep_until` / 任意の非同期処理へのデッドライン付与 `with_timeout` を提供し、スレッドスリープと非同期タイマ双方から次の最短起床残りティック数（`next_wake_ticks`）を算出する。さらに `TicklessClock` 抽象および Cortex-M 24-bit `SysTickTickless`（サブティック端数補償・`ICSR.PENDSTCLR` 二重加算防止付き）と連動した `KernelCell::step_tickless_idle` により、不要な周期割り込みを動的抑制して `WFI` 省電力滞在時間を最大化する。
-- **ゼロスピン割り込み駆動 HAL と優先度継承付き共有バス調停**：`sunshow-hal`（`embedded-hal` v1.0 / `embedded-hal-async` セマンティクス互換の同期・非同期 UART / SPI / I2C / EXTI エッジ待機 / `HardwareWatchdog`）と `sunshow-subsys::io`（TX 空き割り込み自動マスク付き `InterruptUartPipe` / `AsyncUartPort`、エラー時 CS 自動デアサート保証＆優先度継承付きの `SharedSpiDevice` / `SharedI2cBus`）を組み合わせ、ビジーポーリングを排した並行デバイス I/O と MCU 非依存ドライバ（`sunshow-drivers` の I2C 温度センサ / JEDEC SPI NOR Flash 等）を実現する。
+- **非同期タイマとハードウェア連動 Tickless Idle 省電力制御**：カーネル時刻と統合された `no-alloc` `TimerTable` により、同一タスク内での複数並行 `delay_ticks` / 定周期 `sleep_until` / 任意の非同期処理へのデッドライン付与 `with_timeout` を提供し、スレッドスリープと非同期タイマ双方から次の最短起床残りティック数（`next_wake_ticks`）を算出する。さらに `TicklessClock` 抽象および Cortex-M 24-bit `SysTickTickless`（サブティック端数補償・`ICSR.PENDSTCLR` 二重加算防止付き）と連動した `KernelCell::step_tickless_idle`（`Arch::wait_for_interrupt_in_critical` によるクリティカル内原子的スリープ＋アンマスク後の `pend_context_switch` 実行）により、不要な周期割り込みを動的抑制して `WFI` 省電力滞在時間を最大化する。
+- **ゼロスピン割り込み駆動 HAL と優先度継承付き共有バス調停**：`sunshow-hal`（`embedded-hal` v1.0 / `embedded-hal-async` セマンティクス互換の同期・非同期 UART / SPI / I2C / EXTI エッジ待機 / `AdcOneShot`・`NonBlockingAdc` / `ByteEeprom` / `HardwareWatchdog`）と `sunshow-subsys::io`（TX 空き割り込み自動マスク付き `InterruptUartPipe` / `AsyncUartPort`、エラー時 CS 自動デアサート保証＆優先度継承付きの `SharedSpiDevice` / `SharedI2cBus`）、およびデバッグプローブ経由のアーキテクチャ中立な診断メールボックス（`sunshow-subsys::probe_mailbox`）を組み合わせ、ビジーポーリングを排した並行デバイス I/O と MCU 非依存ドライバ（`sunshow-drivers` の I2C 温度センサ / JEDEC SPI NOR Flash / セルラーモデム等）を実現する。
 
 ### 3.2 選択的 MPU メモリ隔離（段階的セキュリティ保護）
 - **基本領域（ゼロコスト安全）**：安全な Rust（`unsafe` 禁止）で記述される通常の特権タスク・ドライバは、コンパイラの所有権・借用チェックによってメモリ安全性を保証し、`MPU_CTRL.PRIVDEFENA = 1` によりコンテキストスイッチ時の MPU レジスタ書き換えコストゼロで高速に動作させる。
@@ -162,7 +162,7 @@ flowchart TD
   - 割り込みを遮断し、アプリケーション登録の **緊急フェイルセーフフック（アクチュエータ出力等の安全側 OFF 処理）** を即座に実行する。
   - `core::fmt` を使わず **数バイトのバイナリクラッシュレコード（タスク ID・Fault 種別・PC アドレス等）** を `.uninit` RAM 等へ保存した上でクリーンリセットを行い、再起動後に原因を回収可能にする（極小構成では即時リセット＋最小コード記録に縮退可能）。
 
-整数レジスタ退避で特権タスクだけを動かす場合は、構成時に `PrivilegedKernelCell` を選べる。通常の `KernelCell` と下限検査・次タスク選択・時刻処理を共用し、非特権登録は `MemoryAccessDenied` で拒否する。隔離通知キュー・件数を持たず、下限違反では次タスクを選ばずに `fn(TaskId) -> !` を呼ぶ。割り込み停止・安全出力・最小記録とリセットはフックが担う。退避後の検査は既に起きたメモリ破壊を防げない。隔離、システムコール、詳細記録が必要なら従来のハンドルを使う。
+整数レジスタ退避で特権タスクだけを動かす場合は、構成時に `PrivilegedKernelCell`（`KernelCell<A, M, T, ()>` の型エイリアス）を選べる。通常の `KernelCell` と同じ公開 API（`TaskWakeBinding`・`PriorityMutex`・`DelayFuture`・`step_tickless_idle`・`collect_diagnostics`）を共用しつつ、障害隔離キュー（`FaultInbox`）を確保しないことで RAM を削減し、非特権登録は `MemoryAccessDenied` で拒否する。下限違反では次タスクを選ばずに `fn(TaskId) -> !` を呼ぶ。割り込み停止・安全出力・最小記録とリセットはフックが担う。退避後の検査は既に起きたメモリ破壊を防げない。隔離、システムコール、詳細記録が必要なら従来のハンドルを使う。
 
 ### 7.3 ハング（固まり・デッドロック）に対する 3 段防御
 1. **プリエンプション＆タイムスライス**：低・中優先度タスクが無限ループに陥っても、高優先度タスクおよび同優先度の他タスクの実行を阻害しない。
@@ -233,6 +233,9 @@ flowchart TD
    - **秘密情報の厳格な除外**：秘密鍵や `.env` 等の機密情報はコミットせず、必要な場合はテンプレートファイルのみを Git 追跡対象とします。
 3. **コミットメッセージ形式**：
    - `feat:`、`fix(<scope>):`、`docs:`、`refactor:`、`test:`、`release:` などのプレフィックスを用いた明確な日本語コミットメッセージで変更意図を記録します。
+4. **ブランチ運用・統治原則**：
+   - OS 共通クレート（`sunshow-arch` / `sunshow-kernel` / `sunshow-hal` / `sunshow-subsys` / `sunshow-journal` / `sunshow-drivers` / `sunshow-config`）の変更および `VERSION` の採番は `dev` → `main` の統合フローで管理する。
+   - ターゲット別作業ブランチ（`port/*`）には原則として当該ターゲット固有の移植・検証変更のみを配置し、汎用機能の長期滞留や逆転を避ける。
 
 ---
 

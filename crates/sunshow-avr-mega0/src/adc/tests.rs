@@ -284,3 +284,28 @@ fn prescaler_encoding_and_supply_speed_limits() {
         Err(HalError::InvalidConfig)
     );
 }
+
+#[test]
+fn non_blocking_adc_trait_drives_single_conversion() {
+    use sunshow_hal::NonBlockingAdc;
+
+    fn sample_via_trait<A: NonBlockingAdc<Channel = u8>>(adc: &mut A) -> u16 {
+        assert_eq!(adc.resolution_bits(), 10);
+        adc.start_conversion(3, 10, 5).unwrap();
+        adc.poll_conversion(11).unwrap().unwrap()
+    }
+
+    let mut a = adc();
+    a.enable();
+    a.start_conversion(3, 10, 5).unwrap();
+    assert_eq!(a.poll_conversion(10), Ok(None));
+    a.io.complete(512);
+    assert_eq!(a.poll_conversion(11), Ok(Some(512)));
+    assert_eq!(a.resolution_bits(), 10);
+
+    // ジェネリック関数経由での利用確認（再開始＋即時完了）
+    a.start_conversion(3, 10, 5).unwrap();
+    a.io.complete(777);
+    assert_eq!(a.poll_conversion(11), Ok(Some(777)));
+    let _ = sample_via_trait::<Mega0Adc>;
+}

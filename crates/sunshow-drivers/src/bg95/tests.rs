@@ -266,7 +266,10 @@ impl Modem {
         self.configure(b"lab/probe");
         #[cfg(not(feature = "bg95-mqtt-check"))]
         self.configure(b"");
+        #[cfg(feature = "bg95-pdp-query")]
         self.driver.start(Request::Connect).unwrap();
+        #[cfg(not(feature = "bg95-pdp-query"))]
+        self.driver.start_session(Request::ConnectActive).unwrap();
         self.finish();
         let s = self.driver.status();
         assert_eq!(s.error, None);
@@ -612,7 +615,10 @@ fn zombie_connection_without_puback_cannot_pass_check() {
 fn subscription_needs_matching_final_result_not_ok_or_old_notifications() {
     let mut m = Modem::new();
     m.configure(b"");
+    #[cfg(feature = "bg95-pdp-query")]
     m.driver.start(Request::Connect).unwrap();
+    #[cfg(not(feature = "bg95-pdp-query"))]
+    m.driver.start_session(Request::ConnectActive).unwrap();
     let id = message_id(&m.until("AT+QMTSUB="));
     m.reply(&format!(
         "OK\r\n+QMTSUB: 0,{},0,0\r\n+QMTSUB: 1,{id},0,0",
@@ -633,7 +639,10 @@ fn subscription_needs_matching_final_result_not_ok_or_old_notifications() {
 fn refused_subscription_never_sets_subscribed() {
     let mut m = Modem::new();
     m.configure(b"");
+    #[cfg(feature = "bg95-pdp-query")]
     m.driver.start(Request::Connect).unwrap();
+    #[cfg(not(feature = "bg95-pdp-query"))]
+    m.driver.start_session(Request::ConnectActive).unwrap();
     let id = message_id(&m.until("AT+QMTSUB="));
     m.reply(&format!("OK\r\n+QMTSUB: 0,{id},0,128"));
     m.finish();
@@ -1008,7 +1017,7 @@ fn timed_out_diagnostic_resyncs_without_reusing_an_untagged_reply() {
     m.driver.start(ping).unwrap();
 }
 
-#[cfg(feature = "bg95-mqtt")]
+#[cfg(all(feature = "bg95-mqtt", feature = "bg95-pdp-query"))]
 #[test]
 fn connect_active_never_activates_a_missing_context() {
     let mut m = Modem::new();
@@ -1026,7 +1035,7 @@ fn connect_active_never_activates_a_missing_context() {
     assert_eq!(m.count("AT+QIACT="), 0);
 }
 
-#[cfg(feature = "bg95-mqtt")]
+#[cfg(all(feature = "bg95-mqtt", feature = "bg95-pdp-query"))]
 #[test]
 fn pdp_loss_rejects_reuse_until_explicit_reactivation() {
     let mut m = Modem::new();
@@ -1073,7 +1082,7 @@ fn retries_and_transport_failures_are_not_broker_rejections() {
     assert_eq!(m.driver.status().error, Some(Error::Offline));
 }
 
-#[cfg(feature = "bg95-mqtt")]
+#[cfg(all(feature = "bg95-mqtt", feature = "bg95-pdp-query"))]
 #[test]
 fn abort_mid_open_completes_only_the_current_line_and_resyncs() {
     let mut m = Modem::new();
@@ -1323,6 +1332,7 @@ fn malformed_close_before_terminal_fences_late_ok_before_pdp_release() {
     assert_eq!(m.next().as_deref(), Some("AT+QIDEACT=1"));
     m.reply("OK");
     assert_eq!(m.driver.status().error, None);
+    #[cfg(feature = "bg95-pdp-query")]
     assert_eq!(m.driver.status().pdp, Some(false));
 }
 
@@ -1536,17 +1546,20 @@ fn apn_and_context_loss_remain_available_without_optional_features() {
     m.reply("OK");
     assert_eq!(m.next(), None);
     assert_eq!(m.driver.status().error, None);
-    m.driver.start(Request::Pdp).unwrap();
-    m.finish();
-    assert_eq!(m.driver.status().pdp, Some(true));
-    m.reply(r#"+QIURC: "pdpdeact",2"#);
-    assert_eq!(m.driver.status().pdp, Some(true));
-    m.reply(r#"+QIURC: "pdpdeact",1"#);
-    assert_eq!(m.driver.status().pdp, Some(false));
-    assert_eq!(m.next(), None);
+    #[cfg(feature = "bg95-pdp-query")]
+    {
+        m.driver.start(Request::Pdp).unwrap();
+        m.finish();
+        assert_eq!(m.driver.status().pdp, Some(true));
+        m.reply(r#"+QIURC: "pdpdeact",2"#);
+        assert_eq!(m.driver.status().pdp, Some(true));
+        m.reply(r#"+QIURC: "pdpdeact",1"#);
+        assert_eq!(m.driver.status().pdp, Some(false));
+        assert_eq!(m.next(), None);
+    }
 }
 
-#[cfg(feature = "bg95-mqtt")]
+#[cfg(all(feature = "bg95-mqtt", feature = "bg95-pdp-query"))]
 #[test]
 fn a_matching_loss_still_blocks_connect_active_after_fresh_queries() {
     let mut m = Modem::new();
@@ -1641,7 +1654,7 @@ fn loss_during_session_activation_invalidates_old_results() {
     assert_eq!(m.next().as_deref(), Some("AT+CFUN?"));
 }
 
-#[cfg(bg95_pdp_query)]
+#[cfg(feature = "bg95-pdp-query")]
 #[test]
 fn pdp_conflict_requires_both_the_matching_loss_and_a_visible_ip() {
     let mut m = Modem::new();
@@ -1688,6 +1701,7 @@ fn radio_and_pdp_restore_do_not_need_mqtt() {
     assert_eq!(m.next().unwrap(), "AT+QIACT=1");
     m.reply("OK");
     m.finish();
+    #[cfg(feature = "bg95-pdp-query")]
     assert_eq!(m.driver.status().pdp, Some(true));
     assert_eq!(m.driver.status().error, None);
     assert_eq!(m.count("AT+QMT"), 0);
@@ -2932,4 +2946,59 @@ fn session_connect_cannot_activate_and_diagnostic_qos_zero_still_works() {
     assert!(!m.driver.busy());
     assert!(m.driver.status().subscribed);
     assert_eq!(m.driver.status().error, None);
+}
+
+#[test]
+fn pump_nonblocking_serial_bridges_hal_uart_and_reports_line_faults() {
+    use std::collections::VecDeque;
+    use sunshow_hal::{HalError, NonBlockingSerialHw};
+
+    struct MockUart {
+        rx: VecDeque<Result<u8, HalError>>,
+        tx: Vec<u8>,
+    }
+    impl NonBlockingSerialHw for MockUart {
+        fn try_read_byte(&mut self) -> Result<Option<u8>, HalError> {
+            match self.rx.pop_front() {
+                Some(Ok(b)) => Ok(Some(b)),
+                Some(Err(e)) => Err(e),
+                None => Ok(None),
+            }
+        }
+        fn try_write_byte(&mut self, byte: u8) -> Result<bool, HalError> {
+            self.tx.push(byte);
+            Ok(true)
+        }
+        fn is_tx_complete(&self) -> bool {
+            true
+        }
+        fn set_rx_interrupt(&mut self, _enabled: bool) {}
+        fn set_tx_empty_interrupt(&mut self, _enabled: bool) {}
+    }
+
+    let mut driver = Driver::new();
+    let mut uart = MockUart {
+        rx: VecDeque::new(),
+        tx: Vec::new(),
+    };
+
+    driver.start(Request::At).unwrap();
+    let (rx_n, tx_n) = driver.pump_nonblocking_serial(&mut uart, 0, 16, 16);
+    assert_eq!(rx_n, 0);
+    assert_eq!(tx_n, 3);
+    assert_eq!(uart.tx, b"AT\r");
+
+    for &b in b"OK\r\n" {
+        uart.rx.push_back(Ok(b));
+    }
+    let (rx_n, tx_n) = driver.pump_nonblocking_serial(&mut uart, 5, 16, 16);
+    assert_eq!(rx_n, 4);
+    assert_eq!(tx_n, 0);
+    assert!(!driver.busy());
+    assert_eq!(driver.status().error, None);
+
+    // ハードウェア Overrun エラーが rx_fault() へ伝播すること
+    uart.rx.push_back(Err(HalError::Overrun));
+    let _ = driver.pump_nonblocking_serial(&mut uart, 10, 16, 16);
+    assert_eq!(driver.status().error, Some(Error::Rx));
 }

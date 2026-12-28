@@ -227,3 +227,52 @@ impl Write<'_> {
         }
     }
 }
+
+impl Error {
+    /// 汎用 HAL エラー（[`sunshow_hal::HalError`]）へ変換する。
+    #[inline]
+    pub const fn into_hal_error(self) -> sunshow_hal::HalError {
+        match self {
+            Self::OutOfRange | Self::InvalidTimeout | Self::NoWrite => {
+                sunshow_hal::HalError::InvalidConfig
+            }
+            Self::Busy => sunshow_hal::HalError::BusBusy,
+            Self::Write | Self::Verify => sunshow_hal::HalError::HardwareFault,
+            Self::Timeout => sunshow_hal::HalError::Timeout,
+        }
+    }
+}
+
+impl sunshow_hal::ByteEeprom for Mega0Eeprom {
+    #[inline]
+    fn capacity(&self) -> usize {
+        CAPACITY
+    }
+
+    #[inline]
+    fn is_busy(&self) -> bool {
+        Mega0Eeprom::is_busy(self)
+    }
+
+    #[inline]
+    fn read(&self, offset: usize, dest: &mut [u8]) -> Result<(), sunshow_hal::HalError> {
+        Mega0Eeprom::read(self, offset, dest).map_err(Error::into_hal_error)
+    }
+
+    #[inline]
+    fn start_write_byte(
+        &mut self,
+        offset: usize,
+        value: u8,
+        now_ms: u16,
+        timeout_ms: u16,
+    ) -> Result<Poll<()>, sunshow_hal::HalError> {
+        Mega0Eeprom::start_write_byte(self, offset, value, now_ms, timeout_ms)
+            .map_err(Error::into_hal_error)
+    }
+
+    #[inline]
+    fn poll_write(&mut self, now_ms: u16) -> Result<Poll<()>, sunshow_hal::HalError> {
+        Mega0Eeprom::poll_write(self, now_ms).map_err(Error::into_hal_error)
+    }
+}

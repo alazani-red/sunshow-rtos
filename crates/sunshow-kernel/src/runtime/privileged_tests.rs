@@ -102,3 +102,94 @@ fn idle_overflow_is_fatal_even_when_control_is_ready() {
     kernel.on_tick();
     expect_overflow(&kernel, IDLE - 1, TaskId(1));
 }
+
+#[test]
+fn privileged_kernel_saves_ram_and_supports_unified_apis() {
+    use crate::{KernelCell, PriorityMutex, TaskWakeBinding};
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll};
+    use sunshow_arch::TicklessClock;
+
+    assert!(
+        core::mem::size_of::<PrivilegedKernelCell<HostArch, 4, 4>>()
+            < core::mem::size_of::<KernelCell<HostArch, 4, 4>>()
+    );
+
+    static PRIV_KERNEL: PrivilegedKernelCell<HostArch, 4, 4> = PrivilegedKernelCell::new();
+    static PRIV_WAKE: TaskWakeBinding<HostArch, 4, 4, ()> = TaskWakeBinding::new(&PRIV_KERNEL);
+    static PRIV_MUTEX: PriorityMutex<HostArch, u32, 4, 2, 4, ()> =
+        PriorityMutex::with_kernel(&PRIV_KERNEL, 42);
+
+    struct MockClock(u64);
+    impl TicklessClock for MockClock {
+        fn max_suppress_ticks(&self) -> u64 {
+            100
+        }
+        fn arm_suppress_ticks(&mut self, max_ticks: u64) -> u64 {
+            max_ticks
+        }
+        fn complete_sleep_and_restore(&mut self) -> u64 {
+            self.0
+        }
+    }
+
+    let _ = HostArch::take_pended_switch();
+    PRIV_KERNEL.reset();
+    let mut s_low = [0u8; 256];
+    let mut s_high = [0u8; 256];
+    let mut s_idle = [0u8; 128];
+    fn dummy_task() -> ! {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    let low_init = crate::prepare_arch_task_stack::<HostArch>(&mut s_low, dummy_task, 0).unwrap();
+    let high_init = crate::prepare_arch_task_stack::<HostArch>(&mut s_high, dummy_task, 0).unwrap();
+    let idle_init = crate::prepare_arch_task_stack::<HostArch>(&mut s_idle, dummy_task, 0).unwrap();
+    let low = PRIV_KERNEL
+        .spawn_task(Priority(5), Privileged, low_init)
+        .unwrap();
+    let high = PRIV_KERNEL
+        .spawn_task(Priority(1), Privileged, high_init)
+        .unwrap();
+    let _idle = PRIV_KERNEL.spawn_idle_task(idle_init).unwrap();
+    PRIV_WAKE.bind_task(low);
+
+    // 優先度継承: low が保持中に high が待機すると low の実効優先度が high (1) に昇格し、解放で復元
+    assert_eq!(PRIV_KERNEL.on_context_switch(0, overflow).unwrap().id, high);
+    {
+        let _guard = PRIV_MUTEX.try_lock_for(Some(low)).unwrap();
+        let waker = PRIV_WAKE.as_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut wait = pin!(PRIV_MUTEX.lock_for(high));
+        assert!(matches!(wait.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(PRIV_KERNEL.task_effective_priority(low), Some(Priority(1)));
+        assert_eq!(PRIV_KERNEL.task_base_priority(low), Some(Priority(5)));
+    }
+    assert_eq!(PRIV_KERNEL.task_effective_priority(low), Some(Priority(5)));
+
+    // DelayFuture + step_tickless_idle_with + TaskWakeBinding
+    let mut delay = pin!(PRIV_KERNEL.delay_ticks(10));
+    let _ = PRIV_WAKE.take_woken();
+    let waker = PRIV_WAKE.as_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert_eq!(delay.as_mut().poll(&mut cx), Poll::Pending);
+    PRIV_KERNEL.block_current();
+    let _ = PRIV_KERNEL.on_context_switch(high_init.initial_sp, overflow);
+    PRIV_WAKE.bind_task(low);
+    PRIV_KERNEL.block_current();
+    let _ = PRIV_KERNEL.on_context_switch(low_init.initial_sp, overflow);
+    let mut clock = MockClock(10);
+    let elapsed = PRIV_KERNEL.step_tickless_idle_with(&mut clock, |_| {});
+    assert_eq!(elapsed, 10);
+    assert_eq!(delay.as_mut().poll(&mut cx), Poll::Ready(()));
+
+    // collect_diagnostics
+    let mut snaps = [None; 4];
+    let (summary, count) = PRIV_KERNEL.collect_diagnostics(&mut snaps);
+    assert_eq!(count, 3);
+    assert_eq!(summary.uptime_ticks, 10);
+    assert_eq!(summary.contained_fault_total, 0);
+    assert_eq!(summary.tickless_suppressed_ticks, 10);
+}

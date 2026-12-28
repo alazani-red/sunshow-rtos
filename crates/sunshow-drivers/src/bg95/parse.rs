@@ -48,7 +48,7 @@ pub enum Line<'a> {
     Ufs(u32, u32),
     /// UFS の xtra.bin の大きさ、単位はバイト。
     UfsFile(u32),
-    #[cfg(bg95_pdp_query)]
+    #[cfg(feature = "bg95-pdp-query")]
     /// コンテキスト番号と、PDP が有効かつ IPv4 の割当を確認できたか。
     Pdp(u8, bool),
     PdpLost(u8),
@@ -479,7 +479,7 @@ response_names! {
     Qgps => b"+QGPS",
     #[cfg(feature = "bg95-gnss")]
     Qgpsloc => b"+QGPSLOC",
-    #[cfg(bg95_pdp_query)]
+    #[cfg(feature = "bg95-pdp-query")]
     Qiact => b"+QIACT",
     #[cfg(feature = "bg95-ping")]
     Qping => b"+QPING",
@@ -583,7 +583,7 @@ fn response<'a>(name: Tag, mut f: Fields<'a>) -> Option<Line<'a>> {
         Tag::Qgps => Line::Gnss(f.flag()?),
         #[cfg(feature = "bg95-gnss")]
         Tag::Qgpsloc => Line::Location(location(&mut f)?),
-        #[cfg(bg95_pdp_query)]
+        #[cfg(feature = "bg95-pdp-query")]
         Tag::Qiact => {
             let id = f.byte()?;
             let active = f.flag()?;
@@ -803,6 +803,7 @@ mod tests {
         assert_eq!(parse(b"+CSQ: 0,0"), Csq(0));
         assert_eq!(parse(b"+CSQ:31, 7"), Csq(31));
         assert_eq!(parse(b"+CSQ: 99,99"), Csq(99));
+        #[cfg(feature = "bg95-pdp-query")]
         assert_eq!(parse(b"+QIACT: 2,0,1"), Pdp(2, false));
         assert_eq!(parse(b"+QIURC: \"pdpdeact\",1"), PdpLost(1));
         assert_eq!(parse(b"+QIURC: \"recv\",1"), Other);
@@ -850,6 +851,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "bg95-pdp-query")]
     #[test]
     fn pdp_needs_active_context_and_assigned_address() {
         for text in [
@@ -1089,6 +1091,11 @@ mod tests {
             "+CSQ: 98,99",
             "+CSQ: 1,8",
             "+CSQ: 4294967296,0",
+        ] {
+            assert_eq!(parse(text.as_bytes()), Malformed, "{text}");
+        }
+        #[cfg(feature = "bg95-pdp-query")]
+        for text in [
             "+QIACT: 1,1",
             "+QIACT: 1,1,1,\"192.0.2\"",
             "+QIACT: 1,1,1,\"192.0.2.256\"",

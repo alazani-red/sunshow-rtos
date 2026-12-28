@@ -30,9 +30,9 @@ pub use ipc::{
 #[cfg(all(feature = "syscall", not(target_arch = "avr")))]
 pub use ipc::syscall_wait_until_flag;
 pub use runtime::{
-    ContainedFaultNotice, CriticalCell, DispatchedTask, FatalFaultHook, FaultResolution,
-    KernelCell, KernelRuntime, PendSvOutcome, PrivilegedKernelCell, TaskEntryFn, TaskWakeBinding,
-    idle_task_entry, prepare_arch_task_stack,
+    ContainedFaultNotice, CriticalCell, DispatchedTask, FatalFaultHook, FaultInbox,
+    FaultResolution, FaultStorage, KernelCell, KernelRuntime, PendSvOutcome, PrivilegedKernelCell,
+    TaskEntryFn, TaskWakeBinding, idle_task_entry, prepare_arch_task_stack,
 };
 #[cfg(feature = "cortex-m")]
 pub use runtime::{
@@ -3150,5 +3150,96 @@ mod tests {
         // 6. MPU / Syscall 無効化時は KernelCell の不要な 64B アライメント強制が解除されること
         #[cfg(not(feature = "syscall"))]
         assert!(core::mem::align_of::<KernelCell<HostArch, 4, 4>>() < 64);
+    }
+
+    #[test]
+    fn tickless_idle_uses_in_critical_wait_and_pends_switch_after_unmask() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use sunshow_arch::TicklessClock;
+
+        static IN_WFI_CRITICAL: AtomicBool = AtomicBool::new(false);
+        static WAIT_IN_CRIT_CALLED: AtomicUsize = AtomicUsize::new(0);
+        static WAIT_PLAIN_CALLED: AtomicUsize = AtomicUsize::new(0);
+        static PEND_CALLED_OUTSIDE: AtomicBool = AtomicBool::new(false);
+        static PEND_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        struct StrictWfiArch;
+
+        impl Arch for StrictWfiArch {
+            type InterruptState = bool;
+            fn enter_critical() -> bool {
+                false
+            }
+            fn exit_critical(_: bool) {}
+            fn enter_wfi_critical() -> bool {
+                let prev = IN_WFI_CRITICAL.swap(true, Ordering::SeqCst);
+                prev
+            }
+            fn exit_wfi_critical(prev: bool) {
+                IN_WFI_CRITICAL.store(prev, Ordering::SeqCst);
+            }
+            fn wait_for_interrupt() {
+                WAIT_PLAIN_CALLED.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wait_for_interrupt_in_critical() {
+                assert!(IN_WFI_CRITICAL.load(Ordering::SeqCst));
+                WAIT_IN_CRIT_CALLED.fetch_add(1, Ordering::SeqCst);
+            }
+            fn pend_context_switch() {
+                PEND_CALLS.fetch_add(1, Ordering::SeqCst);
+                PEND_CALLED_OUTSIDE.store(!IN_WFI_CRITICAL.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
+            fn supports_mpu() -> bool {
+                false
+            }
+            fn configure_mpu(
+                _: &[sunshow_arch::MpuRegion],
+            ) -> Result<(), sunshow_arch::ArchError> {
+                Ok(())
+            }
+        }
+
+        struct MockClock(u64);
+        impl TicklessClock for MockClock {
+            fn max_suppress_ticks(&self) -> u64 {
+                100
+            }
+            fn arm_suppress_ticks(&mut self, max_ticks: u64) -> u64 {
+                max_ticks
+            }
+            fn complete_sleep_and_restore(&mut self) -> u64 {
+                self.0
+            }
+        }
+
+        IN_WFI_CRITICAL.store(false, Ordering::SeqCst);
+        WAIT_IN_CRIT_CALLED.store(0, Ordering::SeqCst);
+        WAIT_PLAIN_CALLED.store(0, Ordering::SeqCst);
+        PEND_CALLED_OUTSIDE.store(false, Ordering::SeqCst);
+        PEND_CALLS.store(0, Ordering::SeqCst);
+
+        static STRICT_KERNEL: KernelCell<StrictWfiArch, 4, 4> = KernelCell::new();
+        STRICT_KERNEL.reset();
+        let mut s_work = [0u8; 256];
+        let mut s_idle = [0u8; 128];
+        let sp_work = prepare_arch_task_stack::<HostArch>(&mut s_work, dummy_forever, 0).unwrap();
+        let sp_idle = prepare_arch_task_stack::<HostArch>(&mut s_idle, dummy_forever, 0).unwrap();
+        let work_id = STRICT_KERNEL
+            .spawn_task(Priority(1), PrivilegeLevel::Privileged, sp_work)
+            .unwrap();
+        let _idle_id = STRICT_KERNEL.spawn_idle_task(sp_idle).unwrap();
+        assert_eq!(STRICT_KERNEL.with(|rt| rt.on_pendsv(0)).unwrap().id, work_id);
+        STRICT_KERNEL.sleep_current(5);
+        let _ = STRICT_KERNEL.with(|rt| rt.on_pendsv(sp_work.initial_sp));
+        PEND_CALLS.store(0, Ordering::SeqCst);
+        PEND_CALLED_OUTSIDE.store(false, Ordering::SeqCst);
+
+        let mut clock = MockClock(5);
+        let elapsed = STRICT_KERNEL.step_tickless_idle(&mut clock);
+        assert_eq!(elapsed, 5);
+        assert_eq!(WAIT_IN_CRIT_CALLED.load(Ordering::SeqCst), 1);
+        assert_eq!(WAIT_PLAIN_CALLED.load(Ordering::SeqCst), 0);
+        assert_eq!(PEND_CALLS.load(Ordering::SeqCst), 1);
+        assert!(PEND_CALLED_OUTSIDE.load(Ordering::SeqCst));
     }
 }
