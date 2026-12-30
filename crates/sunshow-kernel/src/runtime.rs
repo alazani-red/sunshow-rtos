@@ -2393,6 +2393,31 @@ impl<
         Some(future.poll(&mut cx))
     }
 
+    /// 起床通知が届いている場合のみ `Future` を 1 ステップ `poll` し、
+    /// 未完了ならアトミックに自タスクを待機させる（特権・非特権・`PrivilegedKernelCell` 共通）。
+    pub fn step_or_wait<F: Future>(
+        &'static self,
+        future: Pin<&mut F>,
+        timeout_ticks: Option<u64>,
+    ) -> Poll<F::Output> {
+        if let Some(Poll::Ready(out)) = self.poll_if_woken(future) {
+            return Poll::Ready(out);
+        }
+        self.wait_until_woken(timeout_ticks);
+        Poll::Pending
+    }
+
+    /// `Future` が完了するまで [`Self::step_or_wait`] を繰り返す統一ブロッキング実行ヘルパ。
+    pub fn block_on<F: Future>(&'static self, future: F) -> F::Output {
+        self.woken.store(true, Ordering::Release);
+        let mut future = core::pin::pin!(future);
+        loop {
+            if let Poll::Ready(out) = self.step_or_wait(future.as_mut(), None) {
+                return out;
+            }
+        }
+    }
+
     /// 2 つの独立した `Future` を単一タスクスタック上で相乗りポーリングする。
     pub fn poll_pair_if_woken<F1: Future, F2: Future>(
         &'static self,

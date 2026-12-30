@@ -10,12 +10,24 @@ MAILBOX_SIZE = 108
 OPS = {"ping": 1, "version": 2, "board": 3, "uptime": 4, "status": 5}
 SUMMARY = 6
 TASKS = 7
+BOOT = 8
 SUMMARY_ROW = struct.Struct("<QIBBBBIQQ")
 TASK_ROW = struct.Struct("<BBBBBIIII")
+BOOT_ROW = struct.Struct("<HBBBIIII")
+RESET_BITS = (
+    (1 << 0, "POR"),
+    (1 << 1, "BOR"),
+    (1 << 2, "PIN"),
+    (1 << 3, "WDT"),
+    (1 << 4, "SW"),
+    (1 << 5, "DBG"),
+    (1 << 6, "LPWR"),
+    (1 << 7, "OBL"),
+)
 STATES = ("ready", "running", "blocked", "sleeping", "faulted")
 FAULTS = ("none", "mpu", "stack-overflow", "panic", "watchdog", "hard", "bus", "usage")
 PAGE_SLOTS = 4
-COMMANDS = (*OPS, "ps", "stack", "cpu", "fault", "help", "exit", "quit")
+COMMANDS = (*OPS, "ps", "stack", "cpu", "fault", "boot", "help", "exit", "quit")
 HELP = "  ".join(COMMANDS)
 
 
@@ -65,7 +77,7 @@ def decode(seq, op, frame):
     if not 3 <= len(frame) <= 96 or frame[0] != op or crc8(seq, frame[:-1]) != frame[-1]:
         raise ValueError("応答の長さ、操作番号または CRC が不正です")
     result, data = frame[1], frame[2:-1]
-    if result == 1 and not data and op in (SUMMARY, TASKS):
+    if result == 1 and not data and op in (SUMMARY, TASKS, BOOT):
         raise UnsupportedDiagnostics("診断が未対応です。[shell] の diagnostics = true を確認してください")
     if result and not data and result in (1, 2):
         raise RuntimeError({1: "不正な要求です", 2: "応答が長すぎます"}[result])
@@ -100,6 +112,19 @@ def decode(seq, op, frame):
     if op == TASKS and data and len(data) <= 1 + PAGE_SLOTS * TASK_ROW.size:
         if (len(data) - 1) % TASK_ROW.size == 0:
             return data[0], list(TASK_ROW.iter_unpack(data[1:]))
+    if op == BOOT and len(data) == BOOT_ROW.size:
+        reason_bits, has_crash, task_id, fault_kind, pc, lr, addr, cfsr = BOOT_ROW.unpack(data)
+        if has_crash in (0, 1) and fault_kind < len(FAULTS):
+            if has_crash == 0 and any((task_id, fault_kind, pc, lr, addr, cfsr)):
+                raise ValueError("クラッシュなし応答に非ゼロの詳細が含まれています")
+            if has_crash == 1 and fault_kind == 0:
+                raise ValueError("クラッシュあり応答の fault_kind が不正です")
+            names = [label for mask, label in RESET_BITS if reason_bits & mask]
+            reason_str = "|".join(names) if names else "NONE"
+            if has_crash == 0:
+                return f"reset={reason_str} crash=none"
+            return (f"reset={reason_str} crash=id={task_id}({FAULTS[fault_kind]}) "
+                    f"pc=0x{pc:08x} lr=0x{lr:08x} addr=0x{addr:08x} cfsr=0x{cfsr:08x}")
     raise ValueError("応答本文が不正です")
 
 
@@ -152,6 +177,8 @@ class Terminal:
     def command(self, name):
         if name in ("ps", "stack"):
             return self.tasks(name)
+        if name == "boot":
+            return self.exchange(BOOT)
         if name in ("cpu", "fault", "status"):
             try:
                 return self.exchange(SUMMARY)[name]

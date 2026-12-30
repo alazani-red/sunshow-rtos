@@ -271,3 +271,36 @@ class GenericMailboxTests(unittest.TestCase):
             term.command("stack"),
             "id=0 capacity=256B peak=64B free=192B",
         )
+
+    def test_boot_command_formatting_and_validation(self):
+        m = Memory()
+        clock = Mock(monotonic=Mock(side_effect=range(500)))
+        with patch.object(shell, "time", clock):
+            term = shell.Terminal(m.link)
+            clean = b"\x08\0" + struct.pack("<HBBBIIII", 0x05, 0, 0, 0, 0, 0, 0, 0)
+            m.reply = frame(42, clean)
+            self.assertEqual(term.command("boot"), "reset=POR|PIN crash=none")
+
+            dirty = b"\x08\0" + struct.pack(
+                "<HBBBIIII", 0x08, 1, 2, 6, 0x08001234, 0x08005678, 0x2000abcd, 0x00008200
+            )
+            m.reply = frame(43, dirty)
+            self.assertEqual(
+                term.command("boot"),
+                "reset=WDT crash=id=2(bus) pc=0x08001234 lr=0x08005678 addr=0x2000abcd cfsr=0x00008200",
+            )
+
+        none_reason = b"\x08\0" + struct.pack("<HBBBIIII", 0, 0, 0, 0, 0, 0, 0, 0)
+        self.assertEqual(shell.decode(1, 8, frame(1, none_reason)), "reset=NONE crash=none")
+
+        with self.assertRaises(shell.UnsupportedDiagnostics):
+            shell.decode(42, 8, frame(42, b"\x08\1"))
+        for bad in (
+            b"\x08\0" + bytes(20),
+            b"\x08\0" + struct.pack("<HBBBIIII", 0, 2, 0, 0, 0, 0, 0, 0),
+            b"\x08\0" + struct.pack("<HBBBIIII", 0, 0, 1, 0, 0, 0, 0, 0),
+            b"\x08\0" + struct.pack("<HBBBIIII", 0, 1, 1, 0, 0, 0, 0, 0),
+            b"\x08\0" + struct.pack("<HBBBIIII", 0, 1, 1, 8, 0, 0, 0, 0),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                shell.decode(42, 8, frame(42, bad))

@@ -10,6 +10,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod futures;
 #[cfg(feature = "syscall")]
 pub mod ipc;
 pub mod runtime;
@@ -19,6 +20,7 @@ pub mod timer;
 #[doc(hidden)]
 pub use sunshow_arch as __arch;
 
+pub use futures::{Either, Join2, Select2, join2, select2};
 #[cfg(feature = "syscall")]
 pub use ipc::{
     DEFAULT_MAX_IPC_ENDPOINTS, IpcHandle, IpcRecvFuture, IpcSendFuture, IpcSignalWaitFuture,

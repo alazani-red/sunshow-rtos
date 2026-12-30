@@ -19,7 +19,10 @@ pub mod storage;
 pub mod updi;
 
 pub use crc::{Crc32Hasher, crc8_smbus, crc16_ccitt_false, crc32_ieee};
-pub use diag::{write_kernel_diagnostics, write_u64_dec};
+pub use diag::{
+    BootDiagnostics, write_boot_diagnostics, write_kernel_diagnostics, write_reset_reason,
+    write_u64_dec,
+};
 pub use io::{
     AsyncUartPort, InterruptEdgeNotifier, InterruptEdgePin, InterruptUartPipe, SharedI2cBus,
     SharedSpiDevice,

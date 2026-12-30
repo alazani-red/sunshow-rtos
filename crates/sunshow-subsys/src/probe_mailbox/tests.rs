@@ -210,3 +210,57 @@ fn diagnostic_commands_are_opt_in_and_validate_requests_before_sampling() {
         &[5, OK, 0, 0, 0, 0, 0, 0, 0, 0, 232, 3, 0, 0, 1]
     );
 }
+
+#[test]
+fn boot_diagnostics_mailbox_reports_reset_and_crash_and_rejects_when_disabled() {
+    use crate::diag::BootDiagnostics;
+    use sunshow_hal::ResetReason;
+    use sunshow_kernel::{__arch::HostArch, CrashRecord, FaultKind, PrivilegedKernelCell, TaskId};
+
+    let kernel = PrivilegedKernelCell::<HostArch, 2, 1>::new();
+    let mut m = Mailbox::EMPTY;
+    // SAFETY: このテスト専用の領域を単一スレッドで交互に利用する。
+    let mut shell = unsafe { Server::attach(&raw mut m) };
+
+    // poll_with_kernel では op=8 (BOOT) を明示的に INVALID で拒否する。
+    stage(&mut m, 1, 8);
+    shell.poll_with_kernel(&INFO, &kernel, || unreachable!());
+    assert_eq!(answer(&m), &[8, INVALID]);
+
+    // クラッシュなし
+    let clean = BootDiagnostics::new(ResetReason::POWER_ON | ResetReason::EXTERNAL_PIN, None);
+    stage(&mut m, 2, 8);
+    shell.poll_with_kernel_and_boot(&INFO, &kernel, &clean, || unreachable!());
+    let resp = answer(&m);
+    assert_eq!(resp.len(), 2 + 21);
+    assert_eq!(&resp[..2], &[8, OK]);
+    assert_eq!(
+        &resp[2..4],
+        &(ResetReason::POWER_ON | ResetReason::EXTERNAL_PIN)
+            .bits()
+            .to_le_bytes()
+    );
+    assert!(resp[4..].iter().all(|&b| b == 0));
+
+    // クラッシュあり
+    let crash = CrashRecord::with_details(
+        TaskId(2),
+        FaultKind::BusFault,
+        0x0800_1234,
+        0x0800_5678,
+        0x2000_ABCD,
+        0x0000_8200,
+    );
+    let dirty = BootDiagnostics::new(ResetReason::WATCHDOG, Some(crash));
+    stage(&mut m, 3, 8);
+    shell.poll_with_kernel_and_boot(&INFO, &kernel, &dirty, || unreachable!());
+    let resp = answer(&m);
+    assert_eq!(resp.len(), 2 + 21);
+    assert_eq!(&resp[..2], &[8, OK]);
+    assert_eq!(&resp[2..4], &ResetReason::WATCHDOG.bits().to_le_bytes());
+    assert_eq!(&resp[4..7], &[1, 2, FaultKind::BusFault as u8]);
+    assert_eq!(&resp[7..11], &0x0800_1234u32.to_le_bytes());
+    assert_eq!(&resp[11..15], &0x0800_5678u32.to_le_bytes());
+    assert_eq!(&resp[15..19], &0x2000_ABCDu32.to_le_bytes());
+    assert_eq!(&resp[19..23], &0x0000_8200u32.to_le_bytes());
+}

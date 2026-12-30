@@ -7,6 +7,8 @@ import time
 
 import mailbox
 from mailbox import (
+    BOOT,
+    BOOT_ROW,
     COMMANDS,
     FAULTS,
     HELP,
@@ -28,6 +30,8 @@ from mailbox import (
 from pickit4 import ATMEGA4809_WINDOW, MAX_READ, SRAM_END, SRAM_START, session
 
 __all__ = [
+    "BOOT",
+    "BOOT_ROW",
     "COMMANDS",
     "FAULTS",
     "HELP",
