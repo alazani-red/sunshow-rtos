@@ -3,7 +3,7 @@
 **[English (README.md)](README.md)** | 日本語
 
 [![CI](https://github.com/alazani-red/sunshow-rtos/actions/workflows/ci.yml/badge.svg)](https://github.com/alazani-red/sunshow-rtos/actions/workflows/ci.yml)
-[![Status: Pre-1.0 (v0.1.0 Alpha)](https://img.shields.io/badge/status-pre--1.0%20(v0.1.0%20alpha)-yellow.svg)](#開発ステータス)
+[![Status: Pre-1.0 (v0.x Alpha)](https://img.shields.io/badge/status-pre--1.0%20(v0.x%20alpha)-yellow.svg)](#開発ステータス)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#ライセンス)
 [![Rust: 1.85+ (2024)](https://img.shields.io/badge/rust-1.85%2B%20(2024)-orange.svg)](Cargo.toml)
 
@@ -18,9 +18,9 @@ ARM Cortex-M0+ クラスの小容量マイコン（最小構成目標：ROM 6〜
 ## 開発ステータス
 
 > [!WARNING]
-> **開発途上（Pre-1.0 / `v0.1.x` Alpha）— バージョン 1.0 未到達**
+> **開発途上（Pre-1.0 / `v0.x` Alpha）— バージョン 1.0 未到達**
 >
-> `sunshow-rtos` は現在 `v1.0.0` に到達していない**初期開発段階（`v0.1.x`）**にあります。ご利用・ご検討にあたってはあらかじめ以下の点にご留意ください。
+> `sunshow-rtos` は現在 `v1.0.0` に到達していない**初期開発段階（`v0.x`）**にあります。ご利用・ご検討にあたってはあらかじめ以下の点にご留意ください。
 > - **破壊的変更の可能性（API・仕様の未固定）**：`v1.0.0` 到達までは設計の洗練と機能拡充を優先するため、カーネル／ドライバの公開 API、HAL トレイト、`SVCall` 境界、`board.toml` 設定スキーマ、および Flash ストレージ／OTA メタデータ形式に**後方互換性のない破壊的変更**が予告なく入る可能性があります。
 > - **量産・高信頼用途に関する注意喚起**：ホスト単体テスト、QEMU Cortex-M33 ハードウェアフォルト注入 E2E テスト、および NUCLEO 実機検証を継続していますが、現時点では**第三者機関によるセキュリティ監査、機能安全認証、および長期フィールド稼働実績は完了していません**。評価・試作・技術検証・コントリビュートは大歓迎ですが、商用量産製品やミッションクリティカル／安全クリティカルな機器へのそのままの本番投入は推奨しておらず、採用する場合は利用者自身の責任において十分な独自検証を行ってください。
 
@@ -29,11 +29,11 @@ ARM Cortex-M0+ クラスの小容量マイコン（最小構成目標：ROM 6〜
 ## 主な特徴
 
 - [ATmega4809 の UPDI 診断シェル](docs/avr_updi_shell.md) — PICkit 4 と 108 B の共有 SRAM で稼働中の機器を診断する。専用 UART は不要。`app.overlay.toml` で有効化。
-- **ハイブリッド実行モデル＆優先度継承付き統合同期**：極小の優先度付きプリエンプティブ・カーネル（ARMv7-M / v8-M では `BASEPRI = 0x80` マスクにより `0x00..=0x7F` のゼロ遅延ハードウェア割り込み帯を無遮断維持）を土台に、各タスク内で省 RAM な `async/await` Executor を実行可能。優先度順・キャンセル安全な `WaitQueue`、双方向バックプレッシャ対応 `AsyncChannel`（`send().await` / `recv().await`）、マルチウェイタ `AsyncSignal`、複数ロック保持対応の優先度継承＆フォルトタスク救出連動 `PriorityMutex`、非同期 `TimerTable`（`delay_ticks`, `sleep_until`, `with_timeout`）、および真の `O(1)` `FixedSlab` を統合。
-- **段階的セキュリティ保護（複数タスク動的 PMSAv8 MPU・システムコール IPC・Lazy FPU）**：信頼済み特権タスクは MPU 切替コストゼロで高速動作させつつ、複数の非特権境界タスクには `PendSV` エイリアスレジスタ切替による独立 `PMSAv8` MPU リージョン（`Region 4..7`）＋ `PSPLIM` スタック下限保護を適用。信頼済みカーネル内 `Waker` を用いた `svc #0` 非特権 `TypedIpcChannel` / `TypedIpcSignal` ＆非同期タイマ、オンデマンド Lazy FPU（`S16..S31`）退避、および `SVCall` / 例外 `PSP` 境界検証（Confused Deputy 防御）を完備。
+- **ハイブリッド実行モデル＆優先度継承付き統合同期**：極小の優先度付きプリエンプティブ・カーネル（ARMv7-M / v8-M では `BASEPRI = 0x80` マスクにより `0x00..=0x7F` のゼロ遅延ハードウェア割り込み帯を無遮断維持）を土台に、各タスク内で省 RAM な `async/await` Executor を実行可能。優先度順・キャンセル安全な `WaitQueue`、双方向バックプレッシャ対応 `AsyncChannel`（`send().await` / `recv().await`）、マルチウェイタ `AsyncSignal`、複数ロック保持対応の優先度継承＆フォルトタスク救出連動 `PriorityMutex`、非同期 `TimerTable`（`delay_ticks`, `sleep_until`, `with_timeout`、ゼロタイマ構成 `MAX_TIMERS = 0` 最適化）、`no-alloc` 非同期コンビネータ（`select2` / `join2` / `TaskWakeBinding::step_or_wait` / `block_on`）、および真の `O(1)` `FixedSlab` を統合。
+- **段階的セキュリティ保護（複数タスク動的 PMSAv8 MPU・システムコール IPC・Lazy FPU・スタックカナリア）**：信頼済み特権タスクは MPU 切替コストゼロで高速動作させつつ、複数の非特権境界タスクには `PendSV` エイリアスレジスタ切替による独立 `PMSAv8` MPU リージョン（`Region 4..7`）＋ `PSPLIM` スタック下限保護を適用。非 PSPLIM ターゲット（Cortex-M0+/M4・AVR 等）でも `TaskStackInit::new_painted` 連動の O(1) ソフトウェア・スタックカナリア監視で一過性オーバーフローを検知。信頼済みカーネル内 `Waker` を用いた `svc #0` 非特権 `TypedIpcChannel` / `TypedIpcSignal` ＆非同期タイマ、オンデマンド Lazy FPU（`S16..S31`）退避、および `SVCall` / 例外 `PSP` 境界検証（Confused Deputy 防御）を完備。
 - **ゼロスピン非同期 HAL・Tickless Idle 省電力・内蔵/外部ドライバ**：起床競合フリー＆サブティック端数補償付き `SysTickTickless`（`WFI` 省電力待機）、割り込み駆動 `AsyncUartPort` ＆ `InterruptEdgePin`（EXTI）、優先度継承＆エラー時 CS 自動復帰保証付きの `SharedSpiDevice` / `SharedI2cBus`、STM32F4 / STM32U5 レジスタレベル GPIO・EXTI・UART・SPI・I2C・IWDG・内蔵 `NorFlash` ドライバ（STM32U5 128-bit ECC Quad-Word / 8 KB デュアルバンク、STM32F4 セクタ消去）、および汎用外部デバイスドライバ（`Lm75TempSensor`、協調イールド＆256B ページ分割付き `JedecSpiFlash` / `JedecFlashVolume`）を提供。
 - **電源断安全 Flash ストレージ・署名検証フック付き OTA・ブートローダ遷移**：境界保護 `FlashPartition`、わずか 64B ROM のニブルテーブル方式 IEEE `CRC-32`、16B ECC 内蔵 Flash 完全互換の電源断安全 KV ストア `NvsStore`（自動 GC コンパクション付き）＆循環追記リングログ `FlashRingLog`、`OtaSlotManager`（ダウングレード拒否、ストリーミング書込、Flash リードバック CRC-32 全検証＋`OtaSignatureVerifier` 暗号署名検証フック、1 回限りテストブート、自動ロールバック）、および Cortex-M ブートローダ用 `validate_boot_vector_table` / `relocate_vtor_and_jump` を搭載。
-- **宣言的ボード構成（TOML ＋ Overlay）・リンカ保護＆ランタイム `ps` 診断**：外部ツール・外部クレート依存ゼロで GPIO（`gpio_config` プル抵抗・極性・EXTI 定数生成）・UART・SPI・I2C（オープンドレイン強制）・Watchdog・`status = "disabled"`・Flash `[partition.*]` 重複／容量検査・OTA スロット用 `memory.x` 再配置（`boot_partition`）・例外用 MSP スタック余白リンク時 `ASSERT` を一括生成。さらに CRC-32 検証付き `.uninit` `CrashRecord` と `core::fmt` 不使用の `ps` 診断基盤を標準搭載。
+- **宣言的ボード構成（TOML ＋ Overlay）・リンカ保護＆起動／ランタイム診断**：外部ツール・外部クレート依存ゼロで GPIO（`gpio_config` プル抵抗・極性・EXTI 定数生成）・UART・SPI・I2C（オープンドレイン強制）・Watchdog・`status = "disabled"`・Flash `[partition.*]` 重複／容量検査・OTA スロット用 `memory.x` 再配置（`boot_partition`）・例外用 MSP スタック余白リンク時 `ASSERT` を一括生成。さらに共通 `ResetController` / `ResetReason`（ATmega4809・STM32F4・STM32U5）・CRC-32 検証付き `.uninit` `CrashRecord`・`BootDiagnostics`（`boot` コマンド）・`core::fmt` 不使用の `ps` 診断基盤とプローブ非依存 `probe_mailbox` を標準搭載。
 
 ---
 
@@ -82,25 +82,30 @@ sunshow-rtos/
 ├── docs/                      # 設計書・仕様書・検証ドキュメント
 ├── logs/                      # テスト・計測・実行ログ出力先（ローカル保持）
 ├── boards/                    # OS 標準の汎用評価ボード定義 (製品固有基板は含めない)
+│   ├── atmega4809_curiosity_nano/ # ATmega4809 Curiosity Nano (AVR megaAVR 0-series)
 │   ├── nucleo_f401re/         # NUCLEO-F401RE (STM32F401RE / Cortex-M4F)
 │   ├── nucleo_f446re/         # NUCLEO-F446RE (STM32F446RE / Cortex-M4F)
 │   ├── nucleo_u5a5zj_q/       # NUCLEO-U5A5ZJ-Q (STM32U5A5 / Cortex-M33F)
 │   └── qemu_mps2_an505/       # QEMU Arm MPS2+ AN505 (Cortex-M33F + PMSAv8 MPU)
 ├── crates/                    # 汎用 OS コア・汎用ドライバ群 (特定製品知識ゼロ・外部クレート依存ゼロ)
-│   ├── sunshow-arch/          # CPU 抽象化 (Arch / Lazy FPU PendSV / タスク別動的 PMSAv8 MPU / SysTickTickless)
-│   ├── sunshow-kernel/        # スケジューラ・WaitQueue/PriorityMutex/AsyncChannel・TimerTable・Fault/診断
-│   ├── sunshow-hal/           # 型状態ピン所有権・同期/非同期 UART, SPI, I2C, NorFlash, Watchdog 抽象トレイト
+│   ├── sunshow-arch/          # CPU 抽象化 (Arch / AVR / Lazy FPU PendSV / 動的 PMSAv8 MPU / SysTickTickless)
+│   ├── sunshow-avr-mega0/     # ATmega4809 汎用 HAL ドライバ (GPIO, USART, SPI, TWI, TCB, RTC, WDT, Reset, ADC, EEPROM)
+│   ├── sunshow-kernel/        # スケジューラ・WaitQueue/PriorityMutex/AsyncChannel・select2/join2・TimerTable・Fault/診断
+│   ├── sunshow-hal/           # 型状態ピン所有権・同期/非同期 UART, SPI, I2C, NorFlash, ADC, EEPROM, Watchdog, Reset 抽象
 │   ├── sunshow-journal/       # EEPROM の循環記録・CRC・検証付きバイト書込み
 │   ├── sunshow-config/        # TOML ボード定義＋Overlay 合成・ピン/パーティション検証・Rust/リンカコード生成
-│   ├── sunshow-subsys/        # DI Shell（履歴・カーソル編集対応）・ps 診断・ゼロスピン AsyncUart/共有バス・電源断安全 NVS/RingLog・CRC32/OTA
-│   ├── sunshow-drivers/       # MCU 非依存の外部デバイスドライバ（モデム電源シーケンサ・LM75 温度センサ・JEDEC SPI Flash）
+│   ├── sunshow-subsys/        # DI Shell・BootDiagnostics/ps 診断・probe_mailbox・AsyncUart/共有バス・NVS/RingLog・OTA
+│   ├── sunshow-drivers/       # MCU 非依存の外部デバイスドライバ（BG95 セルラーモデム・LM75 温度センサ・JEDEC SPI Flash）
 │   ├── sunshow-mps2/          # Arm MPS2+ (非ブロッキング対応 CMSDK APB UART・QEMU Semihosting) HAL ドライバ
-│   ├── sunshow-stm32f4/       # STM32F4 シリーズ汎用 HAL ドライバ (GPIO, EXTI, USART, SPI, I2C, IWDG, 内蔵 NorFlash)
-│   └── sunshow-stm32u5/       # STM32U5 シリーズ汎用 HAL ドライバ (GPIO, EXTI, USART, FIFO SPI, AUTOEND I2C, IWDG, ECC 内蔵 NorFlash)
+│   ├── sunshow-stm32f4/       # STM32F4 シリーズ汎用 HAL ドライバ (GPIO, EXTI, USART, SPI, I2C, IWDG, Reset, 内蔵 NorFlash)
+│   └── sunshow-stm32u5/       # STM32U5 シリーズ汎用 HAL ドライバ (GPIO, EXTI, USART, FIFO SPI, AUTOEND I2C, IWDG, Reset, ECC 内蔵 NorFlash)
 ├── examples/                  # OS 汎用リファレンスサンプル
+│   ├── atmega4809_app/        # ATmega4809 向け最小プリエンプティブ制御＆probe_mailbox/boot 診断サンプル
 │   ├── minimal/               # TOML+Overlay 生成・ハイブリッド実行・最小サイズ検証ターゲット
 │   ├── nucleo_f401re_app/     # 4層クリーンアーキテクチャ構成の NUCLEO-F401RE / F446RE 汎用サンプル
 │   └── qemu_mpu_demo/         # 実機不要の Cortex-M33 MPU/PSPLIM/Watchdog 障害封じ込め＆自動復旧デモ
+├── tools/
+│   └── updi/                  # プローブ非依存 mailbox.py プロトコル層＋PICkit 4/UPDI 診断クライアント
 ├── templates/
 │   └── app-starter/           # OS 本体を Fork せずに外部リポジトリで開発を始めるスターターテンプレート
 └── xtask/                     # 開発ワークフロー CLI（一括検証・サイズ監視・バージョン管理）

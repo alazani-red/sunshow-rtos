@@ -146,7 +146,10 @@ pub mod adapter {
     use crate::usecase::{DeviceController, StatusLedPort};
     use sunshow_hal::{DigitalOutput, HalError, SerialPort};
     use sunshow_kernel::{Arch, KernelCell};
-    use sunshow_subsys::{ShellCommand, write_kernel_diagnostics, write_u32_dec, write_u64_dec};
+    use sunshow_subsys::{
+        BootDiagnostics, ShellCommand, write_boot_diagnostics, write_kernel_diagnostics,
+        write_u32_dec, write_u64_dec,
+    };
 
     /// Active-Low 結線の物理 LED 出力ピン（`PF5` 等）を論理 `set_lit(bool)` ポートへ適合させる。
     pub struct PolarityLedAdapter<O: DigitalOutput> {
@@ -171,6 +174,7 @@ pub mod adapter {
     pub struct ShellContext<'a, A: Arch + 'static, L: StatusLedPort, const NT: usize, const NM: usize> {
         pub kernel: &'a KernelCell<A, NT, NM>,
         pub controller: &'a mut DeviceController<L>,
+        pub boot: BootDiagnostics,
     }
 
     pub fn cmd_version<A: Arch + 'static, L: StatusLedPort, const NT: usize, const NM: usize>(
@@ -259,8 +263,16 @@ pub mod adapter {
         write_kernel_diagnostics(io, &summary, &snaps[..count])
     }
 
+    pub fn cmd_boot<A: Arch + 'static, L: StatusLedPort, const NT: usize, const NM: usize>(
+        ctx: &mut ShellContext<'_, A, L, NT, NM>,
+        _args: &[&str],
+        io: &mut dyn SerialPort,
+    ) -> Result<(), HalError> {
+        write_boot_diagnostics(io, &ctx.boot)
+    }
+
     pub fn shell_commands<A: Arch + 'static, L: StatusLedPort, const NT: usize, const NM: usize>(
-    ) -> [ShellCommand<ShellContext<'static, A, L, NT, NM>>; 5] {
+    ) -> [ShellCommand<ShellContext<'static, A, L, NT, NM>>; 6] {
         [
             ShellCommand {
                 name: "version",
@@ -287,6 +299,11 @@ pub mod adapter {
                 summary: "Show task stack watermarks and CPU usage",
                 handler: cmd_ps,
             },
+            ShellCommand {
+                name: "boot",
+                summary: "Show reset reason and prior crash diagnostics",
+                handler: cmd_boot,
+            },
         ]
     }
 }
@@ -308,8 +325,18 @@ pub mod bootstrap {
     };
     #[cfg(all(feature = "bare-metal", not(test)))]
     use sunshow_kernel::{Priority, PrivilegeLevel};
+    #[cfg(all(
+        any(sunshow_probe_mailbox_shell, sunshow_updi_shell),
+        sunshow_shell_diagnostics
+    ))]
+    use sunshow_avr_mega0::Mega0Reset;
     #[cfg(any(sunshow_probe_mailbox_shell, sunshow_updi_shell))]
     use sunshow_subsys::probe_mailbox::{DeviceInfo, Mailbox, Server};
+    #[cfg(all(
+        any(sunshow_probe_mailbox_shell, sunshow_updi_shell),
+        sunshow_shell_diagnostics
+    ))]
+    use sunshow_subsys::BootDiagnostics;
 
     pub const MAX_TASKS: usize = board::kernel_config::MAX_TASKS;
     pub const MAX_TIMERS: usize = board::kernel_config::MAX_TIMERS;
@@ -409,6 +436,16 @@ pub mod bootstrap {
             unsafe { Server::attach(&raw mut MAILBOX) }
         };
 
+        #[cfg(all(
+            any(sunshow_probe_mailbox_shell, sunshow_updi_shell),
+            sunshow_shell_diagnostics
+        ))]
+        let boot = {
+            // SAFETY: ATmega4809 実機上で起動時に一度だけ RSTCTRL を排他取得してリセット要因を採取する。
+            let mut reset = unsafe { Mega0Reset::new() };
+            BootDiagnostics::capture(&mut reset, None)
+        };
+
         loop {
             let _ = controller.step_heartbeat();
             wdt.feed();
@@ -423,7 +460,9 @@ pub mod bootstrap {
                     tick_hz: board::kernel_config::TICK_HZ,
                 };
                 #[cfg(sunshow_shell_diagnostics)]
-                shell.poll_with_kernel(&INFO, &KERNEL, || controller.state().led_on);
+                shell.poll_with_kernel_and_boot(&INFO, &KERNEL, &boot, || {
+                    controller.state().led_on
+                });
                 #[cfg(not(sunshow_shell_diagnostics))]
                 shell.poll(&INFO, || (KERNEL.now_ticks(), controller.state().led_on));
             }
@@ -529,7 +568,8 @@ pub mod bootstrap {
 mod tests {
     use super::*;
     use crate::adapter::{
-        PolarityLedAdapter, ShellContext, cmd_board, cmd_led, cmd_ps, cmd_status, cmd_version,
+        PolarityLedAdapter, ShellContext, cmd_board, cmd_boot, cmd_led, cmd_ps, cmd_status,
+        cmd_version,
     };
     use crate::domain::LedMode;
     use crate::usecase::DeviceController;
@@ -539,12 +579,12 @@ mod tests {
     use sunshow_avr_mega0::{
         Mega0GpioOutput, Mega0RtcTickless, Mega0Usart, PortRegs, RtcRegs, UsartRegs,
     };
-    use sunshow_hal::{HalError, SerialPort};
+    use sunshow_hal::{HalError, ResetReason, SerialPort};
     use sunshow_kernel::{
         AsyncChannel, CrashRecord, KernelCell, Priority, PrivilegeLevel, TaskControlBlock,
         TaskWakeBinding, prepare_arch_task_stack,
     };
-    use sunshow_subsys::{InteractiveShell, ShellCommand};
+    use sunshow_subsys::{BootDiagnostics, InteractiveShell, ShellCommand};
 
     struct LoopbackSerial {
         out: [u8; 512],
@@ -701,7 +741,7 @@ mod tests {
         let mut io = LoopbackSerial::new();
         let cmds: [ShellCommand<
             ShellContext<'_, AvrArch, PolarityLedAdapter<Mega0GpioOutput<'F', 5>>, MAX_TASKS, MAX_TIMERS>,
-        >; 5] = [
+        >; 6] = [
             ShellCommand {
                 name: "version",
                 summary: "Show OS version",
@@ -727,11 +767,17 @@ mod tests {
                 summary: "Show kernel diagnostics",
                 handler: cmd_ps,
             },
+            ShellCommand {
+                name: "boot",
+                summary: "Show boot diagnostics",
+                handler: cmd_boot,
+            },
         ];
         let shell: InteractiveShell<'_, _, 48, 4, 2> = InteractiveShell::new(&cmds);
         let mut ctx = ShellContext {
             kernel: &AVR_KERNEL,
             controller: &mut controller,
+            boot: BootDiagnostics::new(ResetReason::POWER_ON | ResetReason::WATCHDOG, None),
         };
 
         shell.execute_line(&mut ctx, "board", &mut io).unwrap();
@@ -748,5 +794,9 @@ mod tests {
         shell.execute_line(&mut ctx, "ps", &mut io).unwrap();
         assert!(io.as_str().contains("[DIAG] uptime=25t"));
         assert!(io.as_str().contains("tickless_saved=25t/1x"));
+
+        io.clear();
+        shell.execute_line(&mut ctx, "boot", &mut io).unwrap();
+        assert!(io.as_str().contains("[BOOT] reset=POR|WDT crash=none"));
     }
 }

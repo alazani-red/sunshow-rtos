@@ -3,7 +3,7 @@
 English | **[日本語 (README.ja.md)](README.ja.md)**
 
 [![CI](https://github.com/alazani-red/sunshow-rtos/actions/workflows/ci.yml/badge.svg)](https://github.com/alazani-red/sunshow-rtos/actions/workflows/ci.yml)
-[![Status: Pre-1.0 (v0.1.0 Alpha)](https://img.shields.io/badge/status-pre--1.0%20(v0.1.0%20alpha)-yellow.svg)](#project-status)
+[![Status: Pre-1.0 (v0.x Alpha)](https://img.shields.io/badge/status-pre--1.0%20(v0.x%20alpha)-yellow.svg)](#project-status)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust: 1.85+ (2024)](https://img.shields.io/badge/rust-1.85%2B%20(2024)-orange.svg)](Cargo.toml)
 
@@ -16,7 +16,7 @@ A **lightweight, resilient, and joyful** general-purpose embedded Real-Time Oper
 ## Project Status
 
 > [!WARNING]
-> **Pre-1.0 / Alpha (`v0.1.x`) — Under Active Development**
+> **Pre-1.0 / Alpha (`v0.x`) — Under Active Development**
 >
 > `sunshow-rtos` is currently in early active development and **has not yet reached `v1.0.0`**. Please keep the following in mind before adopting it:
 > - **Breaking Changes Expected**: Public kernel/driver APIs, HAL traits, `SVCall` ABI, `board.toml` configuration schemas, and on-flash storage/OTA layouts are not yet frozen and **may change in backwards-incompatible ways without prior notice** as we refine the design toward `1.0`.
@@ -37,11 +37,11 @@ Today's embedded Rust ecosystem leaves a gap between two extremes:
 ## Key Features
 
 - [ATmega4809 UPDI diagnostic shell](docs/avr_updi_shell.md) — Inspect a running application with a PICkit 4, using a 108-byte SRAM mailbox and no dedicated UART. Opt in through `app.overlay.toml`.
-- **Hybrid Execution & Priority-Inheriting IPC**: A minimal priority-based preemptive kernel (`BASEPRI = 0x80` critical sections on ARMv7-M/v8-M leaving `0x00..=0x7F` zero-latency hardware ISRs unmasked) lets each thread run a low-RAM `async/await` executor on top — unified by a priority-ordered, cancellation-safe `WaitQueue`, bidirectional `AsyncChannel` (`send().await` / `recv().await`), multi-waiter `AsyncSignal`, multi-lock `PriorityMutex` (with accurate nested ceiling priority inheritance, cancellation demotion & faulted-task unlock recovery), `TimerTable` (`delay_ticks`, `sleep_until`, `with_timeout`), and deterministic `O(1)` `FixedSlab` pools.
-- **Graduated Security, Per-Task PMSAv8 MPU, Syscall IPC & Lazy FPU**: Trusted Rust tasks run privileged with zero MPU switch overhead, while multiple untrusted boundary tasks run unprivileged inside disjoint per-task dynamic `PMSAv8` regions (`Region 4..7` switched via alias registers in `PendSV`) + `PSPLIM` hardware stack guards — communicating via `svc #0` `TypedIpcChannel` / `TypedIpcSignal` and async syscall timers backed by trusted in-kernel `Waker`s, on-demand Lazy FPU (`S16..S31`) saving, and full Confused-Deputy pointer/PSP validation.
+- **Hybrid Execution & Priority-Inheriting IPC**: A minimal priority-based preemptive kernel (`BASEPRI = 0x80` critical sections on ARMv7-M/v8-M leaving `0x00..=0x7F` zero-latency hardware ISRs unmasked) lets each thread run a low-RAM `async/await` executor on top — unified by a priority-ordered, cancellation-safe `WaitQueue`, bidirectional `AsyncChannel` (`send().await` / `recv().await`), multi-waiter `AsyncSignal`, multi-lock `PriorityMutex` (with accurate nested ceiling priority inheritance, cancellation demotion & faulted-task unlock recovery), `TimerTable` (`delay_ticks`, `sleep_until`, `with_timeout`, plus optimized `MAX_TIMERS = 0` zero-timer builds), `no-alloc` combinators (`select2` / `join2` / `TaskWakeBinding::step_or_wait` / `block_on`), and deterministic `O(1)` `FixedSlab` pools.
+- **Graduated Security, Per-Task PMSAv8 MPU, Syscall IPC, Lazy FPU & Software Stack Canary**: Trusted Rust tasks run privileged with zero MPU switch overhead, while multiple untrusted boundary tasks run unprivileged inside disjoint per-task dynamic `PMSAv8` regions (`Region 4..7` switched via alias registers in `PendSV`) + `PSPLIM` hardware stack guards. Non-PSPLIM targets (Cortex-M0+/M4, AVR, etc.) gain O(1) software stack-canary checking via `TaskStackInit::new_painted`. Communicates via `svc #0` `TypedIpcChannel` / `TypedIpcSignal` and async syscall timers backed by trusted in-kernel `Waker`s, on-demand Lazy FPU (`S16..S31`) saving, and full Confused-Deputy pointer/PSP validation.
 - **Zero-Spin Async HAL, Tickless Idle & Internal/External Drivers**: Race-free sub-tick drift-compensated `SysTickTickless` (`WFI` sleep), interrupt-driven `AsyncUartPort` & `InterruptEdgePin` (`EXTI`), priority-inheriting `SharedSpiDevice` & `SharedI2cBus`, register-level STM32F4 / STM32U5 GPIO, EXTI, UART, SPI, I2C, IWDG, and internal `NorFlash` drivers (STM32U5 128-bit ECC quad-word / 8 KB dual-bank & STM32F4 sector erase), plus generic `Lm75TempSensor` and cooperative-yielding `JedecSpiFlash` (`JedecFlashVolume`).
 - **Power-Fail-Safe Flash Storage, Signed OTA Hook & Bootloader Handoff**: Bounds-checked `FlashPartition`, compact 64-byte-ROM nibble-table IEEE `CRC-32`, 16-byte ECC-Flash-compatible `NvsStore` (with power-fail-safe GC compaction) and circular `FlashRingLog`, `OtaSlotManager` (anti-downgrade check, streaming staging, Flash read-back CRC-32 + streaming `OtaSignatureVerifier` hook, one-shot test boot, and automatic rollback), and Cortex-M bootloader `validate_boot_vector_table` / `relocate_vtor_and_jump`.
-- **Declarative Board Config (`TOML + Overlay`), Linker Guards & `ps` Diagnostics**: Pure-Rust zero-dependency build-time validation of GPIO (`gpio_config` pull/polarity/EXTI metadata), UART, SPI, I2C (open-drain enforced), Watchdog, `status = "disabled"` overrides, Flash `[partition.*]` overlap/capacity checks, OTA slot `memory.x` relocation (`boot_partition`), and link-time MSP exception-stack overflow `ASSERT` — alongside CRC-32-verified `.uninit` `CrashRecord` and `core::fmt`-free `ps` diagnostics.
+- **Declarative Board Config (`TOML + Overlay`), Linker Guards & Boot/Runtime Diagnostics**: Pure-Rust zero-dependency build-time validation of GPIO (`gpio_config` pull/polarity/EXTI metadata), UART, SPI, I2C (open-drain enforced), Watchdog, `status = "disabled"` overrides, Flash `[partition.*]` overlap/capacity checks, OTA slot `memory.x` relocation (`boot_partition`), and link-time MSP exception-stack overflow `ASSERT` — alongside common `ResetController` / `ResetReason` (ATmega4809, STM32F4, STM32U5), CRC-32-verified `.uninit` `CrashRecord`, `BootDiagnostics` (`boot` command), `core::fmt`-free `ps` diagnostics, and transport-agnostic `probe_mailbox`.
 
 *(For deep architectural details, see [docs/development_policy.md](docs/development_policy.md) — currently in Japanese.)*
 
@@ -119,25 +119,30 @@ sunshow-rtos/
 ├── Cargo.toml                 # Cargo workspace & size-optimized release profile
 ├── VERSION                    # Version definition (MAJOR.MINOR.PATCH+BUILD)
 ├── boards/                    # Generic evaluation board definitions (TOML)
+│   ├── atmega4809_curiosity_nano/ # ATmega4809 Curiosity Nano (AVR megaAVR 0-series)
 │   ├── nucleo_f401re/         # NUCLEO-F401RE (STM32F401RE / Cortex-M4F)
 │   ├── nucleo_f446re/         # NUCLEO-F446RE (STM32F446RE / Cortex-M4F)
 │   ├── nucleo_u5a5zj_q/       # NUCLEO-U5A5ZJ-Q (STM32U5A5 / Cortex-M33F)
 │   └── qemu_mps2_an505/       # QEMU Arm MPS2+ AN505 (Cortex-M33F + PMSAv8 MPU)
 ├── crates/                    # Product-agnostic OS core & generic drivers (zero external deps)
-│   ├── sunshow-arch/          # CPU abstraction (Arch, Lazy FPU PendSV, per-task PMSAv8 MPU, SysTickTickless)
-│   ├── sunshow-kernel/        # Preemptive scheduler, WaitQueue/PriorityMutex/AsyncChannel, TimerTable & diag
-│   ├── sunshow-hal/           # Typestate pin ownership & sync/async UART, SPI, I2C, NorFlash, Watchdog traits
+│   ├── sunshow-arch/          # CPU abstraction (Arch, AVR, Lazy FPU PendSV, per-task PMSAv8 MPU, SysTickTickless)
+│   ├── sunshow-avr-mega0/     # Register-level ATmega4809 HAL (GPIO, USART, SPI, TWI, TCB, RTC, WDT, Reset, ADC, EEPROM)
+│   ├── sunshow-kernel/        # Preemptive scheduler, WaitQueue/PriorityMutex/AsyncChannel, select2/join2, TimerTable & diag
+│   ├── sunshow-hal/           # Typestate pin ownership & sync/async UART, SPI, I2C, NorFlash, ADC, EEPROM, Watchdog, Reset
 │   ├── sunshow-journal/       # Rotating EEPROM records, CRC and verified byte writes
 │   ├── sunshow-config/        # TOML board + overlay parser, pin/partition validator & Rust/linker codegen
-│   ├── sunshow-subsys/        # DI Shell (history & cursor edit), ps diag, AsyncUart/SharedBus, NVS/RingLog & OTA
-│   ├── sunshow-drivers/       # MCU-agnostic device drivers (modem sequencer, LM75 I2C temp, JEDEC SPI Flash)
+│   ├── sunshow-subsys/        # DI Shell, BootDiagnostics/ps diag, probe_mailbox, AsyncUart/SharedBus, NVS/RingLog & OTA
+│   ├── sunshow-drivers/       # MCU-agnostic device drivers (BG95 modem, LM75 I2C temp, JEDEC SPI Flash)
 │   ├── sunshow-mps2/          # Register-level Arm MPS2+ (non-blocking CMSDK UART & QEMU Semihosting) HAL
-│   ├── sunshow-stm32f4/       # Register-level STM32F4 HAL (GPIO, EXTI, USART, SPI, I2C, IWDG, internal NorFlash)
-│   └── sunshow-stm32u5/       # Register-level STM32U5 HAL (GPIO, EXTI, USART, FIFO SPI, AUTOEND I2C, IWDG, ECC NorFlash)
+│   ├── sunshow-stm32f4/       # Register-level STM32F4 HAL (GPIO, EXTI, USART, SPI, I2C, IWDG, Reset, internal NorFlash)
+│   └── sunshow-stm32u5/       # Register-level STM32U5 HAL (GPIO, EXTI, USART, FIFO SPI, AUTOEND I2C, IWDG, Reset, ECC NorFlash)
 ├── examples/                  # Reference firmware examples
+│   ├── atmega4809_app/        # ATmega4809 preemptive control & probe_mailbox/boot diagnostic sample
 │   ├── minimal/               # TOML+Overlay codegen, hybrid scheduler & minimal footprint target
 │   ├── nucleo_f401re_app/     # 4-layer Clean Architecture firmware for NUCLEO-F401RE / F446RE
 │   └── qemu_mpu_demo/         # Zero-hardware Cortex-M33 MPU/PSPLIM/Watchdog fault-recovery interactive demo
+├── tools/
+│   └── updi/                  # Transport-agnostic mailbox.py protocol & PICkit 4/UPDI diagnostic client
 ├── templates/
 │   └── app-starter/           # Standalone out-of-tree project template (use without forking sunshow-rtos)
 ├── docs/                      # Architecture & design specifications

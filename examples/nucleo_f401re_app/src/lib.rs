@@ -27,9 +27,9 @@ mod tests {
     use crate::usecase::DemoControlPort;
     use std::vec::Vec;
     use sunshow_arch::cortex_m::SysTickRegs;
-    use sunshow_hal::{HalError, SerialPort};
+    use sunshow_hal::{HalError, ResetReason, SerialPort};
     use sunshow_kernel::{CrashRecord, FaultKind, TaskId};
-    use sunshow_stm32f4::{GpioRegs, RccRegs, UsartRegs};
+    use sunshow_stm32f4::{F4Reset, GpioRegs, RccRegs, UsartRegs};
 
     struct CaptureSerial(Vec<u8>);
     impl SerialPort for CaptureSerial {
@@ -51,6 +51,7 @@ mod tests {
         let mut systick: SysTickRegs = unsafe { core::mem::zeroed() };
 
         unsafe {
+            core::ptr::write_volatile(&raw mut rcc.csr, F4Reset::CSR_IWDGRSTF | F4Reset::CSR_PINRSTF);
             core::ptr::write_volatile(&raw mut usart2.sr, UsartRegs::SR_TXE);
             core::ptr::write_volatile(&raw mut gpioc.idr, 1 << 13); // B1 released (High)
         }
@@ -73,6 +74,12 @@ mod tests {
         };
 
         assert_eq!(rcc.ahb1enr, (1 << 0) | (1 << 2));
+        assert_eq!(
+            sys.boot.reset_reason,
+            ResetReason::EXTERNAL_PIN | ResetReason::WATCHDOG
+        );
+        assert!(sys.boot.is_abnormal_boot());
+        assert_ne!(rcc.csr & F4Reset::CSR_RMVF, 0);
         assert_eq!(systick.rvr, 15_999);
         assert_eq!(usart2.brr, 0x008B);
         assert_eq!(sys.usecase.led_mode(), LedPatternMode::Heartbeat);
@@ -134,5 +141,10 @@ mod tests {
         assert!(status_str.contains("presses=4"));
         assert!(status_str.contains("bg=on"));
         assert!(status_str.contains("last_crash_pc=0x08004321"));
+
+        term.0.clear();
+        sys.execute_shell_line("boot", &mut term).unwrap();
+        let boot_str = core::str::from_utf8(&term.0).unwrap();
+        assert!(boot_str.contains("[BOOT] reset=PIN|WDT crash=Task#0(HardFault) pc=0x08004321"));
     }
 }

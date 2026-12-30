@@ -12,7 +12,9 @@ use core::future::Future;
 use sunshow_arch::Arch;
 use sunshow_hal::{DigitalInput, DigitalOutput, HalError, SerialPort};
 use sunshow_kernel::{AsyncChannel, AsyncSignal};
-use sunshow_subsys::{ShellCommand, str_eq, write_u32_dec, write_u32_hex};
+use sunshow_subsys::{
+    BootDiagnostics, ShellCommand, str_eq, write_boot_diagnostics, write_u32_dec, write_u32_hex,
+};
 
 /// Active-Low 物理ボタン（押下時 Low）を論理的な `ButtonSensorPort` へ変換するアダプタ。
 pub struct ActiveLowButtonAdapter<I: DigitalInput> {
@@ -91,6 +93,7 @@ impl<A: Arch> AsyncEventSourcePort<u32> for SignalMonitorAdapter<'_, A> {
 /// Shell コマンドアダプタへ注入するボード静的メタデータ＋ユースケース参照コンテキスト。
 pub struct ShellAdapterContext<'a, U: DemoControlPort> {
     pub usecase: &'a mut U,
+    pub boot: BootDiagnostics,
     pub os_version: &'static str,
     pub board_name: &'static str,
     pub mcu_name: &'static str,
@@ -222,9 +225,17 @@ fn cmd_aux<U: DemoControlPort>(
     }
 }
 
+fn cmd_boot<U: DemoControlPort>(
+    ctx: &mut ShellAdapterContext<'_, U>,
+    _args: &[&str],
+    io: &mut dyn SerialPort,
+) -> Result<(), HalError> {
+    write_boot_diagnostics(io, &ctx.boot)
+}
+
 /// 任意のライフタイム `'a` を持つ `ShellAdapterContext<'a, U>` に対してコマンドを実行するディスパッチャ構成。
 pub fn build_demo_commands<'a, U: DemoControlPort>()
--> [ShellCommand<ShellAdapterContext<'a, U>>; 6] {
+-> [ShellCommand<ShellAdapterContext<'a, U>>; 7] {
     [
         ShellCommand {
             name: "version",
@@ -255,6 +266,11 @@ pub fn build_demo_commands<'a, U: DemoControlPort>()
             name: "aux",
             summary: "Control auxiliary PC6 output (aux on|off)",
             handler: cmd_aux::<U>,
+        },
+        ShellCommand {
+            name: "boot",
+            summary: "Show reset reason and prior crash diagnostics",
+            handler: cmd_boot::<U>,
         },
     ]
 }

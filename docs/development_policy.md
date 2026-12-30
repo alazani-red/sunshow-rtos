@@ -3,7 +3,7 @@
 本ドキュメントは、Rust 製組み込みリアルタイム OS **sunshow-rtos** の目的、設計哲学、コアアーキテクチャ、および初期開発ロードマップを定義します。
 
 > [!IMPORTANT]
-> **現在の開発段階（Pre-1.0 / `v0.1.x` 開発途上）について**：
+> **現在の開発段階（Pre-1.0 / `v0.x` 開発途上）について**：
 > `sunshow-rtos` は現在 `v1.0.0` 到達前の初期開発フェーズ（Alpha）にあります。`v1.0.0` 安定版のリリースまでは、後方互換性の維持よりも安全性不変条件・最小フットプリント・アーキテクチャの洗練を優先するため、公開 API・システムコール境界・`board.toml` スキーマ・Flash 保存データ形式等に破壊的変更が入る場合があります。また、第三者セキュリティ監査や長期フィールド実績は未完了であるため、商用量産・ミッションクリティカル／安全クリティカル用途への適用にあたっては十分な独自検証が必要です。
 
 ---
@@ -49,6 +49,7 @@ M0+ は既存の最小計測と同じ F401RE のリンク設定を使い、ARMv6
 | クラス | 代表ターゲット | CPU アーキテクチャ | 主な役割・検証内容 |
 | :--- | :--- | :--- | :--- |
 | **最小基準ライン** | 小型 Cortex-M0+ 相当 | ARMv6-M (`thumbv6m-none-eabi`) | 最小 ROM/RAM サイズ監視、CAS 命令非依存の検証 |
+| **8-bit 極小マイコン** | **ATmega4809 Curiosity Nano** | AVR (`megaAVR 0-series`, 48KB Flash / 6KB RAM) | ソフトウェア・スタックカナリア、ADC/EEPROM、`probe_mailbox` 診断検証 |
 | **標準ターゲット** | **NUCLEO-F401RE** (STM32F401RE) | ARMv7E-M (Cortex-M4, 512KB Flash / 96KB RAM) | 第1実機ブリングアップ、基本ドライバ・Shell 実証 |
 | **高機能 IoT / 制御** | **NUCLEO-U5A5ZJ-Q** (STM32U5A5) | ARMv8-M Mainline (Cortex-M33, 4MB Flash / 2.5MB RAM) | MPU タスク隔離、ネットワーク通信・リアルタイム制御等の実践運用 |
 
@@ -96,7 +97,9 @@ flowchart TD
   - 優先度順起床（同優先度は FIFO）・`Future` 途中キャンセル時のバトンパス（Cancellation Safety）・ウェイタ満杯時の最低優先度 Spurious Wake 退去（Lost-Wakeup ゼロ保証）を備えた共通 `WaitQueue` を基盤とする。
   - 双方向バックプレッシャ（`send().await` / `recv().await`）対応の `AsyncChannel`、マルチウェイタ `AsyncSignal`、および OS スケジューラの優先度継承（Priority Inheritance：`base_priority` と実効 `priority` の自動昇格・復元、フォルト停止タスクからの `force_unlock_faulted_task` 救出）と直結した `PriorityMutex` により、優先度逆転（Priority Inversion）を防止しつつ共有バスや状態を型安全に調停する。
 - **非同期タイマとハードウェア連動 Tickless Idle 省電力制御**：カーネル時刻と統合された `no-alloc` `TimerTable` により、同一タスク内での複数並行 `delay_ticks` / 定周期 `sleep_until` / 任意の非同期処理へのデッドライン付与 `with_timeout` を提供し、スレッドスリープと非同期タイマ双方から次の最短起床残りティック数（`next_wake_ticks`）を算出する。さらに `TicklessClock` 抽象および Cortex-M 24-bit `SysTickTickless`（サブティック端数補償・`ICSR.PENDSTCLR` 二重加算防止付き）と連動した `KernelCell::step_tickless_idle`（`Arch::wait_for_interrupt_in_critical` によるクリティカル内原子的スリープ＋アンマスク後の `pend_context_switch` 実行）により、不要な周期割り込みを動的抑制して `WFI` 省電力滞在時間を最大化する。
-- **ゼロスピン割り込み駆動 HAL と優先度継承付き共有バス調停**：`sunshow-hal`（`embedded-hal` v1.0 / `embedded-hal-async` セマンティクス互換の同期・非同期 UART / SPI / I2C / EXTI エッジ待機 / `AdcOneShot`・`NonBlockingAdc` / `ByteEeprom` / `HardwareWatchdog`）と `sunshow-subsys::io`（TX 空き割り込み自動マスク付き `InterruptUartPipe` / `AsyncUartPort`、エラー時 CS 自動デアサート保証＆優先度継承付きの `SharedSpiDevice` / `SharedI2cBus`）、およびデバッグプローブ経由のアーキテクチャ中立な診断メールボックス（`sunshow-subsys::probe_mailbox`）を組み合わせ、ビジーポーリングを排した並行デバイス I/O と MCU 非依存ドライバ（`sunshow-drivers` の I2C 温度センサ / JEDEC SPI NOR Flash / セルラーモデム等）を実現する。
+- **ゼロスピン割り込み駆動 HAL と優先度継承付き共有バス調停**：`sunshow-hal`（`embedded-hal` v1.0 / `embedded-hal-async` セマンティクス互換の同期・非同期 UART / SPI / I2C / EXTI エッジ待機 / `AdcOneShot`・`NonBlockingAdc` / `ByteEeprom` / `HardwareWatchdog` / `ResetController`・`ResetReason`）と `sunshow-subsys::io`（TX 空き割り込み自動マスク付き `InterruptUartPipe` / `AsyncUartPort`、エラー時 CS 自動デアサート保証＆優先度継承付きの `SharedSpiDevice` / `SharedI2cBus`）、起動診断 `BootDiagnostics`（`diag` / `probe_mailbox` 統合）、およびデバッグプローブ経由のアーキテクチャ中立な診断メールボックス（`sunshow-subsys::probe_mailbox`）を組み合わせ、ビジーポーリングを排した並行デバイス I/O と MCU 非依存ドライバ（`sunshow-drivers` の I2C 温度センサ / JEDEC SPI NOR Flash / セルラーモデム等）を実現する。
+- **`no-alloc` 非同期コンビネータと統一タスクランナ**：`select2` / `join2`（`Either`）と `TaskWakeBinding::step_or_wait` / `block_on` により、特権・非特権（`syscall`）・`PrivilegedKernelCell` の違いを意識せず 1 タスク内で複数イベント（受信・通知・タイムアウト）を多重待機できる。また `MAX_TIMERS = 0` のゼロタイマ構成を公式最適化し、`advance_ticks`・`step_tickless_idle_with` でのタイマ走査を完全スキップする。
+- **非 PSPLIM 向け O(1) ソフトウェア・スタックカナリア監視**：`TaskStackInit::new_painted` によりペイント済み実メモリスタックを識別し、Cortex-M0+/M4・AVR・RISC-V 等の非 PSPLIM 環境でも `save_previous` で下端 1 バイトのカナリア破壊（一過性オーバーフロー）を `O(1)` 検知する。
 
 ### 3.2 選択的 MPU メモリ隔離（段階的セキュリティ保護）
 - **基本領域（ゼロコスト安全）**：安全な Rust（`unsafe` 禁止）で記述される通常の特権タスク・ドライバは、コンパイラの所有権・借用チェックによってメモリ安全性を保証し、`MPU_CTRL.PRIVDEFENA = 1` によりコンテキストスイッチ時の MPU レジスタ書き換えコストゼロで高速に動作させる。

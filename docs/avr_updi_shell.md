@@ -38,7 +38,7 @@ Linux、Python 3.11 以降、libusb と AVR モードの PICkit 4 を使用す�
 python3 -m venv target/updi-env
 target/updi-env/bin/python -m pip install -r tools/updi/requirements.txt
 target/updi-env/bin/python tools/updi/shell.py -c ping -c version -c status
-target/updi-env/bin/python tools/updi/shell.py -c ps -c stack -c cpu -c fault
+target/updi-env/bin/python tools/updi/shell.py -c ps -c stack -c cpu -c fault -c boot
 target/updi-env/bin/python tools/updi/shell.py
 ```
 
@@ -61,6 +61,7 @@ target/updi-env/bin/python tools/updi/shell.py
 | `stack` | タスクごとの有効容量、観測した最大使用量、残りの余裕（バイト） |
 | `cpu` | 累積の CPU 使用率、非 Idle と Idle の tick 数、Idle の秒数 |
 | `fault` | 現在の障害停止タスク数と累積の隔離件数。監督タスク向けの通知は消費しない |
+| `boot` | 起動時に採取したリセット要因（`POR`/`BOR`/`PIN`/`WDT`/`SW`/`DBG`/`LPWR`/`OBL` 等）と前回のクラッシュ記録 |
 
 `stack` はガードを除く容量から、退避した最小 SP と塗りつぶし領域の走査で得た使用量の大きい方を引く。
 容量不明は `stack=n/a`。診断自体のスタック消費も観測に含まれる。未実行経路や割り込みの重なりまで含む最大値は保証しない。
@@ -80,7 +81,7 @@ CRC が正しい「不正要求」応答を受けた場合だけ操作 5 で基�
 - アプリの `build.rs` で `sunshow_config::build_firmware_config` にボードと overlay を渡す。
 - `#[cfg(sunshow_probe_mailbox_shell)]`（AVR では従来の `sunshow_updi_shell` も有効） の内側だけで `Mailbox::EMPTY` を静的に 1 個確保し、初期化後に 1 タスクから `Server::attach` で公開する。ISR や別タスクから共有領域を操作しない。
 - 周期処理で `Server::poll` に公開可能な `DeviceInfo` と、現在 tick と LED の論理点灯指示（bool）を返すクロージャを渡す。名前は表示可能な ASCII。バージョンは 93 B まで、ボード名と MCU 名は合計 84 B まで。
-- `#[cfg(sunshow_shell_diagnostics)]` のときは `Server::poll_with_kernel(&info, &kernel, || led_on)` を使う。通常版と特権専用版で共用できる。全体の集計時はスタックを走査せず、タスクの診断時は 1 タスクずつ排他して取得する。
+- `#[cfg(sunshow_shell_diagnostics)]` のときは `Server::poll_with_kernel(&info, &kernel, || led_on)` または起動診断付きの `Server::poll_with_kernel_and_boot(&info, &kernel, &boot, || led_on)` を使う。`boot` は起動時に `BootDiagnostics::capture(&mut reset, prior_crash)` で 1 回だけ採取する。通常版と特権専用版で共用できる。全体の集計時はスタックを走査せず、タスクの診断時は 1 タスクずつ排他して取得する。
 - 1 回の呼出しで最大 1 件を処理し、ホストの入力を待たない。サンプルでは LED 更新・WDT フィードと同じ 500 tick ごと（既定 1 kHz で約 0.5 秒）。ホストは生存確認を最大 1.5 秒、要求の応答を最大 2 秒待つ。無効時も LED、WDT、スリープはそのまま動作する。
 
 ## 共有 SRAM の形式 1
@@ -103,12 +104,17 @@ CRC が正しい「不正要求」応答を受けた場合だけ操作 5 で基�
 
 ### 拡張操作の形式
 
-操作 1〜6 の引数長は 0。操作 7 は引数長 1 で開始 ID（u8、初回 0）を指定する。
-操作 6 と 7 は診断を有効にした場合のみ受理する。共有領域の長さは変わらない。
+操作 1〜6 および 8 の引数長は 0。操作 7 は引数長 1 で開始 ID（u8、初回 0）を指定する。
+操作 6・7・8 は診断を有効にした場合のみ受理する（操作 8 は `poll_with_kernel_and_boot` 使用時のみ）。共有領域の長さは変わらない。
 
 - 操作 6（`status` / `cpu` / `fault`）はタスク数とタイマー数の設定が各 255 枠以下の構成で使える。本文は操作 5 の 13 B、タスク数・使用中タイマー数・障害停止数（各 u8）、累積隔離件数（u32）、非 Idle・Idle の累積 tick 数（各 u64）の計 36 B。
 - 操作 7（`ps` / `stack`）は次の開始 ID（u8、0 で完了）の後に、開始 ID から 4 枠のうち登録済みのタスクを ID 順に返す。PC は完了までページを読み進める。各行は取得時点の値であり、行間でタスク状態が変わり得る。
 - 各行は ID、状態（0 Ready / 1 Running / 2 Blocked / 3 Sleeping / 4 Faulted）、実効優先度、Idle フラグ、障害種別（`FaultKind` の番号、通常 0）が各 u8。続くディスパッチ回数、実行 tick 数、スタック有効容量、観測最大使用量が各 u32。1 行は 21 B で、4 行でも CRC 込み 88 B に収まる。
+- 操作 8（`boot`）の応答本文は 21 B 固定：リセット要因ビット（`ResetReason` の u16）、クラッシュ有無（u8: 0 なし / 1 あり）、`task_id`（u8）、`fault_kind`（u8）、`program_counter`・`link_register`・`fault_addr`・`cfsr`（各 u32 LE）。クラッシュなし時は詳細フィールドがすべて 0。
+
+### ホストツールの構成
+
+`tools/updi/` はプローブ・MCU 非依存のプロトコル層 [`tools/updi/mailbox.py`](../tools/updi/mailbox.py)（`MemoryWindow`・`crc8`・`request`・`decode`・`discover`・`Terminal`）と、PICkit 4 / UPDI 固有の転送層 [`tools/updi/pickit4.py`](../tools/updi/pickit4.py)（`ATMEGA4809_WINDOW`・USB ガード・`session`）に分離されている。[`tools/updi/shell.py`](../tools/updi/shell.py) はこれらを組み合わせる薄い CLI エントリポイントであり、将来の SWD / JTAG バックエンドからも `mailbox.py` をそのまま再利用できる。
 
 ## 実機なしの検証
 

@@ -24,11 +24,12 @@ use sunshow_kernel::{
 #[cfg(target_arch = "arm")]
 use sunshow_kernel::{CriticalCell, cortex_m_idle_task};
 use sunshow_stm32f4::{
-    F4GpioInput, F4GpioOutput, F4Usart, GpioRegs, HSI_CLOCK_HZ, PullMode, RccRegs, UsartRegs,
+    F4GpioInput, F4GpioOutput, F4Reset, F4Usart, GpioRegs, HSI_CLOCK_HZ, PullMode, RccRegs,
+    UsartRegs,
 };
 use sunshow_subsys::{
-    LineEditOutcome, LineEditor, LogLevel, ShellCommand, TaskWatchdog, dispatch_shell_line,
-    write_log, write_u32_dec,
+    BootDiagnostics, LineEditOutcome, LineEditor, LogLevel, ShellCommand, TaskWatchdog,
+    dispatch_shell_line, write_boot_diagnostics, write_log, write_u32_dec,
 };
 
 pub const OS_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -136,6 +137,7 @@ pub enum F401BootError {
 /// Composition Root で組み立てられた NUCLEO-F4 システムコンテナ。
 pub struct NucleoF401System {
     pub usecase: DemoControlUseCase,
+    pub boot: BootDiagnostics,
     pub button_adapter: ActiveLowButtonAdapter<F4GpioInput<'C', 13>>,
     pub indicator_adapter: HalIndicatorAdapter<F4GpioOutput<'A', 5>, F4GpioOutput<'C', 6>>,
     pub console: F4Usart<'A', 2, 'A', 3, 7>,
@@ -247,6 +249,10 @@ impl NucleoF401System {
         while CONSOLE_RX_CH.try_recv().is_ok() {}
         SHELL_WAKE.bind_task(shell_task);
 
+        // SAFETY: 呼び出し元が mmio ポインタ群の妥当性を保証している。`BootDiagnostics::capture` は `RCC_CSR` のみ読み書きし、`aircr` へはアクセスしない。
+        let mut reset = unsafe { F4Reset::from_raw(mmio.rcc, F4Reset::SCB_AIRCR_ADDR as *mut u32) };
+        let boot = BootDiagnostics::capture(&mut reset, prior_crash);
+
         let line_editor = LineEditor::new();
         let _ = write_log(
             &mut console,
@@ -254,11 +260,13 @@ impl NucleoF401System {
             "boot",
             "sunshow-rtos STM32F4 preemptive kernel ready (press B1 to cycle LD2 mode)",
         );
+        let _ = write_boot_diagnostics(&mut console, &boot);
         let _ = line_editor.print_prompt(&mut console);
 
         Ok(Self {
             // 通常点滅 500ms, 高速点滅 100ms, 物理スイッチデバウンス 25ms
             usecase: DemoControlUseCase::new(500, 100, 25, prior_crash),
+            boot,
             button_adapter,
             indicator_adapter,
             console,
@@ -278,7 +286,7 @@ impl NucleoF401System {
         line: &str,
         io: &mut dyn SerialPort,
     ) -> Result<(), HalError> {
-        dispatch_shell_command(&mut self.usecase, line, io)
+        dispatch_shell_command(&mut self.usecase, self.boot, line, io)
     }
 
     /// 1 ティック分の統合カーネルランタイム模擬ステップ（ホスト単体テスト用）。
@@ -358,30 +366,38 @@ impl NucleoF401System {
 
     /// 割り込みリングチャネル（`CONSOLE_RX_CH`）および UART レジスタから最大 32 バイト取り出して処理する。
     pub fn drain_rx_inputs(&mut self) -> Result<(), HalError> {
-        drain_console_bytes(&mut self.usecase, &mut self.line_editor, &mut self.console)
+        drain_console_bytes(
+            &mut self.usecase,
+            self.boot,
+            &mut self.line_editor,
+            &mut self.console,
+        )
     }
 }
 
 fn dispatch_shell_command(
     usecase: &mut DemoControlUseCase,
+    boot: BootDiagnostics,
     line: &str,
     io: &mut dyn SerialPort,
 ) -> Result<(), HalError> {
-    let cmds: [ShellCommand<ShellAdapterContext<'_, DemoControlUseCase>>; 6] =
+    let cmds: [ShellCommand<ShellAdapterContext<'_, DemoControlUseCase>>; 7] =
         build_demo_commands();
     let mut ctx = ShellAdapterContext {
         usecase,
+        boot,
         os_version: OS_VERSION,
         board_name: board::BOARD_NAME,
         mcu_name: board::MCU_NAME,
         flash_kb: board::FLASH_KB,
         ram_kb: board::RAM_KB,
     };
-    dispatch_shell_line::<_, 6>(&cmds, &mut ctx, line, io)
+    dispatch_shell_line::<_, 7>(&cmds, &mut ctx, line, io)
 }
 
 fn drain_console_bytes(
     usecase: &mut DemoControlUseCase,
+    boot: BootDiagnostics,
     editor: &mut LineEditor<64>,
     console: &mut F4Usart<'A', 2, 'A', 3, 7>,
 ) -> Result<(), HalError> {
@@ -399,7 +415,7 @@ fn drain_console_bytes(
 
         if let LineEditOutcome::Submitted(len) = editor.feed_byte(byte, true, console)? {
             if let Some(line) = editor.take_submitted(len) {
-                dispatch_shell_command(usecase, line, console)?;
+                dispatch_shell_command(usecase, boot, line, console)?;
             }
             editor.print_prompt(console)?;
         }
@@ -450,6 +466,7 @@ fn take_prior_crash() -> Option<CrashRecord> {
 #[cfg(target_arch = "arm")]
 struct F4SharedState {
     usecase: DemoControlUseCase,
+    boot: BootDiagnostics,
     watchdog: TaskWatchdog<{ board::kernel_config::MAX_TASKS }>,
     ctrl_task: TaskId,
     shell_task: TaskId,
@@ -514,6 +531,8 @@ fn arm_shell_task_entry() -> ! {
             "boot",
             "sunshow-rtos STM32F4 preemptive kernel ready (press B1 to cycle LD2 mode)",
         );
+        let boot = F4_SHARED.with(|slot| slot.as_ref().map(|st| st.boot).unwrap_or(BootDiagnostics::EMPTY));
+        let _ = write_boot_diagnostics(console, &boot);
         let _ = editor.print_prompt(console);
     }
 
@@ -581,7 +600,7 @@ fn arm_shell_task_entry() -> ! {
                     if let Some(line) = editor.take_submitted(len) {
                         F4_SHARED.with(|slot| {
                             if let Some(st) = slot.as_mut() {
-                                let _ = dispatch_shell_command(&mut st.usecase, line, console);
+                                let _ = dispatch_shell_command(&mut st.usecase, st.boot, line, console);
                             }
                         });
                     }
@@ -610,6 +629,9 @@ fn arm_main() -> ! {
         }
     };
     let prior_crash = take_prior_crash();
+    // SAFETY: STM32F4 実機上で起動時に一度だけ RCC_CSR を排他取得してリセット要因を採取・クリアする。
+    let mut reset = unsafe { F4Reset::from_hardware() };
+    let boot = BootDiagnostics::capture(&mut reset, prior_crash);
 
     let Ok((button_adapter, indicator_adapter, mut console)) =
         (unsafe { init_f4_peripherals(F401MmioMap::hardware(), res) })
@@ -672,6 +694,7 @@ fn arm_main() -> ! {
     F4_SHARED.with(|slot| {
         *slot = Some(F4SharedState {
             usecase: DemoControlUseCase::new(500, 100, 25, prior_crash),
+            boot,
             watchdog,
             ctrl_task,
             shell_task,
